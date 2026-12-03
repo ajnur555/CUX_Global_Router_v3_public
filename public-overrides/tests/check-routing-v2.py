@@ -1,0 +1,276 @@
+"""Portable policy/profile contract checks; run in an isolated DEV snapshot."""
+import json
+import pathlib
+import re
+import tomllib
+import hashlib
+
+root = pathlib.Path(__file__).resolve().parents[1]
+registry = json.loads((root / 'cux-v3/registry.json').read_text(encoding='utf-8-sig'))
+assert registry['routing_policy']['max_concurrent_subagents'] == 2
+assert registry['routing_policy']['external_route_order'] == []
+assert registry['routing_policy']['external_routes_require_current_task_authorization'] is True
+assert registry['routing_policy']['nested_subagents_allowed'] is False
+execution = registry['routing_policy']
+assert execution['spawn_fork_turns'] == 'none' and execution['fork_turns_all_allowed'] is False
+assert execution['model_step_caps_per_run'] == {
+    'luna': 60, 'terra': 60, 'sol_high_code': 100, 'sol_xhigh_code': 100,
+    'sol_high_xhigh_audit': 30, 'astra_high_xhigh_audit': 40,
+}
+assert execution['audit_read_budget_cumulative_per_stage'] == 20
+assert execution['model_step_counter'] == 'actual_runtime_metadata_excludes_user_turns_and_tool_calls'
+assert execution['cap_carries_across_compaction_resume'] is True
+assert execution['main_stops_own_agent_at_cap'] is True
+assert execution['new_work_after_cap_allowed'] is False
+assert execution['native_hard_interception_claimed'] is False
+profiles = list((root / 'agents').glob('*.toml'))
+assert len(profiles) == 25, 'Public snapshot must contain exactly 25 agent profiles'
+for path in profiles:
+    profile = tomllib.loads(path.read_text(encoding='utf-8-sig'))
+    assert not profile['model'].startswith('gpt-5'), path.name
+    assert profile['name'] == path.stem, path.name
+    required_keys = {'name', 'description', 'model', 'model_reasoning_effort', 'developer_instructions'}
+    assert required_keys <= set(profile) <= required_keys | {'sandbox_mode'}, path.name
+    if 'sandbox_mode' in profile:
+        assert profile['sandbox_mode'] == 'read-only', path.name
+    instructions = profile['developer_instructions']
+    assert 'fork_turns=none' in instructions and 'fork_turns=all' in instructions, path.name
+    if profile['model'] == 'gpt-6-luna':
+        assert profile['model_reasoning_effort'] == 'max', path.name
+        assert '60 model steps/run' in instructions, path.name
+    if '_sol_' in path.name:
+        assert profile['model'] == 'gpt-6.2-sol', path.name
+    if 'coordinator' in path.name:
+        assert any(word in profile['developer_instructions'] for word in ('двух', 'два')), path.name
+medium = tomllib.loads((root / 'agents/cux_v3_sol_medium_coordinator.toml').read_text(encoding='utf-8'))
+assert medium['model'] == registry['profiles']['cux_v3_sol_medium_coordinator']['model'] == 'gpt-6.2-sol'
+assert medium['model_reasoning_effort'] == 'medium'
+luna = tomllib.loads((root / 'agents/cux_v3_luna_max_code_worker.toml').read_text(encoding='utf-8'))
+assert luna['model'] == 'gpt-6-luna' and luna['model_reasoning_effort'] == 'max'
+agents = (root / 'AGENTS.md').read_text(encoding='utf-8')
+assert agents.count('<!-- BEGIN CUX_GLOBAL_POLICY_V3 -->') == 1
+assert agents.count('<!-- END CUX_GLOBAL_POLICY_V3 -->') == 1
+start = agents.index('<!-- BEGIN CUX_GLOBAL_POLICY_V3 -->')
+end_marker = '<!-- END CUX_GLOBAL_POLICY_V3 -->'
+end = agents.index(end_marker) + len(end_marker)
+global_core = agents[start:end]
+assert len(global_core.encode('utf-8')) < 14000, 'CUX core grew beyond compact budget'
+assert 'Luna' in agents and 'Terra High' in agents and 'Sol High/XHigh' in agents
+assert 'двух активных субагентов' in agents and 'без вложенного spawn' in agents
+assert 'аудит нужен только финальным шагом утверждённого checkpoint' in agents.lower()
+assert 'Проектный `AGENTS.md` сохраняется' in agents
+quality = (root / 'cux-v3/policies/QUALITY_LOG.md').read_text(encoding='utf-8')
+assert 'quality-log.txt' in agents
+for required in ('240', '200', '64 KiB', 'unknown', 'not-run', 'последние 20', 'эксклюзивной', 'stage-id', 'один writer', 'не публикуется в GitHub'):
+    assert required in quality, required
+sample = (root / 'templates/quality-log.example.txt').read_text(encoding='utf-8').splitlines()
+assert 'EXAMPLE ONLY' in sample[0]
+for row in sample[2:]:
+    fields = row.split(' | ')
+    assert len(row) <= 240 and len(fields) == 9, row
+    assert fields[4] in ('accepted', 'failed', 'blocked')
+    assert fields[5] in ('pass', 'partial', 'fail', 'not-run', 'unknown')
+    assert fields[8] == 'unknown', 'No unobserved zero-regression claims in examples'
+ignore = (root / '.gitignore').read_text(encoding='utf-8')
+assert 'quality-log.txt' in ignore.splitlines()
+assert '.quality-log.archive/' in ignore.splitlines()
+for rel in ('scripts/validate-task-state.ps1', 'cux-v3/tools/validate-task-state.ps1'):
+    text = (root / rel).read_text(encoding='utf-8-sig')
+    assert 'Assert-CuxRouteSelection $inference $externalRoute $state.approvals_scope' in text
+    assert 'Assert-CuxAntigravityFirst $inference' not in text
+for rel in ('scripts/Cux.Common.ps1', 'cux-v3/tools/Cux.Common.ps1'):
+    text = (root / rel).read_text(encoding='utf-8-sig')
+    assert 'inference work must route to antigravity_cli first' not in text
+    assert 'External route requires exactly one explicit current-task approval' in text
+release_policy = (root / 'cux-v3/policies/GITHUB_RELEASE.md').read_text(encoding='utf-8')
+publisher = tomllib.loads((root / 'agents/cux_v3_sol_max_release_worker.toml').read_text(encoding='utf-8'))
+assert publisher['model'] == 'gpt-6.2-sol'
+assert publisher['model_reasoning_effort'] == 'max'
+release = registry['routing_policy']['github_release']
+assert registry['routing_policy']['coordination_default'] == 'gpt-6.2-sol'
+assert registry['routing_policy']['coordination_default_effort'] == 'xhigh'
+assert 'release_default_effort' not in registry['routing_policy']
+assert 'release_default' not in registry['routing_policy']
+assert release['profile'] == publisher['name']
+assert release['model'] == publisher['model'] and release['effort'] == 'max'
+assert release['executor'] == 'subagent' and release['automatic_fallback_allowed'] is False
+review = registry['routing_policy']['astra_release_review']
+assert set(review['triggers']) == {'architecture_release', 'explicit_human_request'}
+assert review['approved_checkpoint_final_step_required'] is True
+assert review['max_still_requires_user_confirmation'] is True
+assert review['xhigh_requires_high_insufficiency_evidence'] is True
+assert review['xhigh_condition_required_in_approved_checkpoint'] is True
+assert review['read_only'] is True and review['compact_delta_only'] is True
+for effort in ('high', 'xhigh'):
+    reviewer = tomllib.loads((root / f'agents/cux_v3_astra_{effort}_release_review.toml').read_text(encoding='utf-8'))
+    assert reviewer['model'] == 'gpt-6.2-astra' and reviewer['model_reasoning_effort'] == effort
+    assert 'reviewer' in reviewer['developer_instructions']
+    assert 'Не меняй файлы' in reviewer['developer_instructions']
+    assert 'не запускай агентов' in reviewer['developer_instructions']
+for word in ('defect_id', 'revision', 'не полный', 'двух', 'финальный пункт', 'Astra Max'):
+    assert word.lower() in release_policy.lower(), word
+assert 'GITHUB_RELEASE.md' in agents
+assert registry['routing_policy']['max_concurrent_subagents'] == 2
+
+audit_policy = (root / 'cux-v3/policies/AUDITS.md').read_text(encoding='utf-8')
+audit = registry['routing_policy']['independent_audit']
+assert audit['minimum_reasoning_effort'] == audit['default_effort'] == 'high'
+assert audit['default_model'] == 'gpt-6.2-sol'
+assert audit['reject_author_model_effort_pair'] is True
+assert audit['verify_actual_runtime'] is True
+assert audit['automatic_medium_fallback_allowed'] is False
+assert audit['reuse_revision_bound_review'] is True
+assert 'минимум High' in audit_policy and 'Low/Medium' in audit_policy
+assert 'минимум High' in agents
+
+manifest = json.loads((root / 'manifest.json').read_text(encoding='utf-8-sig'))
+assert manifest['schema_version'] == 1 and manifest['kit_version'] == '3.0.0'
+manifest_paths = {entry['path'] for entry in manifest['files']}
+assert 'manifest.json' not in manifest_paths
+assert not any(path.startswith(('.git/', 'public-overrides/', 'artifacts/', 'backups/')) for path in manifest_paths)
+for excluded in ('cux-v3/policies/DEV_CENTER_RECONCILIATION.md', 'cux-v3/policies/CURRENT_TASK_MIGRATION.md'):
+    assert not (root / excluded).exists(), excluded
+assert not (root / 'artifacts').exists()
+assert not (root / 'backups').exists()
+efficiency = registry['routing_policy']['efficiency']
+assert efficiency['output_max_chars'] == 8000
+assert efficiency['review_stage_extra_read_budget'] == 20
+assert efficiency['native_tool_interception'] is False
+assert efficiency['capability_requires_explicit_human_approval'] is True
+assert efficiency['success_output_only_compact'] is True
+assert efficiency['failure_diagnostics_unabridged'] is True
+assert efficiency['final_release_requires_fresh_checks'] is True
+assert efficiency['final_release_flag_supported'] is True
+assert efficiency['luna_max_code_preapproved'] is True
+assert efficiency['publisher_stage_extra_read_budget'] == 25
+assert efficiency['publisher_read_budget_cumulative_across_resume'] is True
+assert efficiency['reuse_default_deterministic_read_only_checks'] is True
+assert efficiency['reuse_requires_exact_source_environment_sha256'] is True
+assert efficiency['reuse_provider_mutation_fail_closed'] is True
+assert efficiency['reuse_disabled_for_publisher_capability'] is True
+assert efficiency['reuse_never_on_final_release'] is True
+assert 'luna_high_xhigh_code_preapproved' not in efficiency
+assert registry['adaptive_routing']['coding_fallback'] == luna['name']
+luna_route = registry['routing_policy']['luna_coding']
+assert luna_route['model'] == 'gpt-6-luna' and luna_route['effort'] == 'max'
+assert luna_route['default_profile'] == luna['name']
+assert luna_route['all_ordinary_code_scopes_start_here'] is True
+assert luna_route['scope_includes_any_file_count_and_functions_scripts_adapters_ui_fixtures_tests'] is True
+assert luna_route['max_model_steps_per_run'] == 60
+assert luna_route['after_first_failed_code_attempt'] == 'terra_initial_exact_scope_attempt_plus_one_focused_repair'
+for compat in luna_route['compatibility_profiles']:
+    profile = tomllib.loads((root / f'agents/{compat}.toml').read_text(encoding='utf-8'))
+    assert profile['model'] == 'gpt-6-luna' and profile['model_reasoning_effort'] == 'max'
+publisher = tomllib.loads((root / 'agents/cux_v3_sol_max_release_worker.toml').read_text(encoding='utf-8'))
+assert 'не более 25 дополнительных read-вызовов' in publisher['developer_instructions']
+assert 'cumulative ledger' in publisher['developer_instructions']
+assert 'missing_context_request' in publisher['developer_instructions']
+assert 'не исследуй проект автономно' in publisher['developer_instructions']
+assert 'EFFICIENCY.md' in agents
+for rel in ('cux_runner.py', 'cux_packet.py', 'cux_launch.py'):
+    assert (root / 'cux-v3/tools' / rel).is_file()
+verify_script = (root / 'scripts/verify.ps1').read_text(encoding='utf-8-sig')
+active_models = "'gpt-6.2-sol','gpt-6-luna','gpt-6.2-astra','gpt-6.1-terra'"
+assert verify_script.count(active_models) == 2, 'Verifier profile and registry whitelists must match active model IDs'
+assert "notin @('gpt-6-sol'" not in verify_script, 'Verifier must not reject the current gpt-6.2-sol profile ID'
+for rel in ('scripts/Cux.Common.ps1', 'cux-v3/tools/Cux.Common.ps1'):
+    common = (root / rel).read_text(encoding='utf-8-sig')
+    assert 'Get-Item -LiteralPath $target -Force' in common, f'Manifest verifier must read hidden file sizes: {rel}'
+    assert 'Get-ChildItem -LiteralPath $ProjectRoot -Recurse -File -Force' in common, f'Manifest inventory must include hidden files: {rel}'
+for profile in (root / 'agents').glob('*astra*capability*.toml'):
+    assert 'явное согласие человека' in profile.read_text(encoding='utf-8')
+for entry in manifest['files']:
+    path = (root / entry['path']).resolve()
+    assert path.is_relative_to(root), entry['path']
+    data = path.read_bytes()
+    assert len(data) == entry['size'], entry['path']
+    assert hashlib.sha256(data).hexdigest() == entry['sha256'], entry['path']
+
+terra = registry['routing_policy']['terra']
+assert terra['context_window'] == 500000 and set(terra['modalities']) == {'text', 'image'}
+assert terra['capability_source'] == 'user_declared_not_provider_verified'
+assert terra['implementation_triggers'] == ['first_failed_luna_code_scope']
+assert terra['luna_code_failure_repair_attempts'] == 1
+assert terra['sol_high_after_luna_repair_failure'] == 'after_two_terra_attempts_exact_narrow_nontrivial_defect_no_retry'
+assert set(terra['direct_entry_triggers']) == {
+    'heavy_crossmodule_migration_gt_5_related_files',
+    'complex_external_api_integration',
+    'deep_contract_changing_refactor',
+}
+assert terra['direct_terra_repair_attempts_after_initial_failure'] == 1
+assert terra['sol_high_after_terra_failure'] == 'direct_path_second_failed_iteration_or_luna_path_second_terra_attempt_narrow_nontrivial_defect'
+assert terra['max_model_steps_per_run'] == 60
+assert terra['retry_other_terra_effort_after_failure'] is False
+assert 'ordinary_review_default' not in terra and 'ordinary_review_escalation' not in terra
+assert terra['sensitive_audit_minimum'] == 'sol_high'
+assert terra['real_ui_account_auth_owner'] == 'current_task_main'
+for effort in ('high', 'xhigh'):
+    name = f'cux_v3_terra_{effort}_worker'
+    instruction = tomllib.loads((root / f'agents/{name}.toml').read_text(encoding='utf-8'))['developer_instructions']
+    assert 'Ordinary local/standard code defaults to Luna Max' in instruction, name
+    after_luna, direct = instruction.split('AFTER_LUNA: ', 1)[1].split('DIRECT_TERRA: ', 1)
+    assert 'after a failed Luna attempt, perform the initial exact-scope implementation and one focused repair using compact diff/error/test evidence' in after_luna, name
+    assert 'Only after both failed Terra attempts may Sol High/XHigh receive the narrow unresolved nontrivial architectural/logical defect' in after_luna, name
+    for scope in ('heavy cross-module migrations >5 related files', 'complex external API integration', 'deep contract-changing refactor'):
+        assert scope in direct, (name, scope)
+    assert 'A direct code route gets one initial attempt plus one same-profile repair' in direct, name
+    assert 'only the second failure may escalate the narrow nontrivial defect to Sol High/XHigh' in direct, name
+    assert 'Do not switch Terra effort to retry' in direct, name
+    for stale in ('Выполняй назначенную многофайловую реализацию', 'Если первая итерация Terra', 'Исполняй только назначенную реализацию/интеграцию/миграцию/repair'):
+        assert stale not in instruction, (name, stale)
+sol_worker = tomllib.loads((root / 'agents/cux_v3_sol_high_worker.toml').read_text(encoding='utf-8'))
+assert 'Code role: work only on the exact narrow nontrivial defect after failed Luna Max then two failed Terra High/XHigh attempts (initial exact-scope implementation plus one focused repair), or after two failed direct Terra attempts (initial attempt plus one same-profile repair)' in sol_worker['developer_instructions']
+assert '100 model steps/run' in sol_worker['developer_instructions']
+assert 'audit' in sol_worker['developer_instructions'] and '30 model steps/run' in sol_worker['developer_instructions']
+assert 'cumulative read_budget<=12' in sol_worker['developer_instructions']
+sol_xhigh = tomllib.loads((root / 'agents/cux_v3_sol_xhigh_coordinator.toml').read_text(encoding='utf-8'))
+assert sol_xhigh['model'] == 'gpt-6.2-sol' and sol_xhigh['model_reasoning_effort'] == 'xhigh'
+xhigh_instruction = sol_xhigh['developer_instructions']
+code_role, audit_role = xhigh_instruction.split('CODE_REPAIR: ', 1)[1].split('AUDIT: ', 1)
+audit_role, coordinator_role = audit_role.split('COORDINATOR_REPLACEMENT: ', 1)
+assert 'failed Luna Max then two failed Terra High/XHigh attempts (initial exact-scope implementation plus one focused repair), or after two failed direct Terra attempts (initial attempt plus one same-profile repair)' in code_role
+assert 'cap 100 model steps/run' in code_role and 'Never start the whole project, take coordinator ownership' in code_role
+for requirement in ('ready goal/changed diff/invariants/tests-readbacks packet', 'read-only, no code edits or agent launches', 'delta-only', 'cap 30 model steps/run', 'cumulative read_budget<=12'):
+    assert requirement in audit_role, requirement
+for requirement in ('explicit human replacement permission', 'complete state handoff', 'explicit prior-owner release', 'sole ownership with no overlap'):
+    assert requirement in coordinator_role, requirement
+assert 'The profile name grants no coordinator ownership' in xhigh_instruction
+assert 'Ordinary main defaults to GPT-6.2 Sol XHigh' in xhigh_instruction
+assert 'Ты единственный persistent coordinator' not in xhigh_instruction
+assert registry['profiles'][sol_xhigh['name']]['capabilities'] == ['narrow_code_repair', 'independent_audit', 'explicit_human_replacement_coordination']
+for rel in ('AGENTS.md', 'AGENTS.override.md', 'developer-instructions.txt', 'cux-v3/policies/EFFICIENCY.md', 'cux-v3/policies/ROUTING.md'):
+    path = root / rel
+    if rel == 'AGENTS.override.md' and not path.exists():
+        continue
+    assert 'Sol High/XHigh code' in path.read_text(encoding='utf-8'), rel
+sol_audit = registry['routing_policy']['independent_audit']
+assert sol_audit['read_only'] is True and sol_audit['ready_packet_only'] is True
+assert sol_audit['max_model_steps_per_run'] == 30 and sol_audit['cumulative_read_budget_per_stage'] == 12
+assert sol_audit['required_packet_sections'] == ['approved_checkpoint', 'criteria', 'goal', 'changed_diff', 'invariants', 'tests_readbacks']
+astra_release = registry['routing_policy']['astra_release_review']
+assert astra_release['read_only'] is True and astra_release['ready_packet_only'] is True
+assert astra_release['max_model_steps_per_run'] == 40 and astra_release['cumulative_read_budget_per_stage'] == 20
+assert astra_release['required_packet_sections'] == ['approved_checkpoint', 'criteria', 'goal', 'changed_diff', 'invariants', 'tests_readbacks']
+for effort in ('high', 'xhigh'):
+    reviewer = tomllib.loads((root / f'agents/cux_v3_astra_{effort}_release_review.toml').read_text(encoding='utf-8'))
+    assert '40 model steps/run' in reviewer['developer_instructions']
+    assert 'cumulative read_budget<=20' in reviewer['developer_instructions']
+    assert 'Не меняй файлы' in reviewer['developer_instructions']
+for path in profiles:
+    if path.name.startswith(('cux_v3_astra_high_', 'cux_v3_astra_xhigh_')):
+        instructions = tomllib.loads(path.read_text(encoding='utf-8-sig'))['developer_instructions']
+        assert '40 model steps/run' in instructions, path.name
+        assert 'cumulative read_budget<=20' in instructions, path.name
+high_reviewer = (root / 'agents/cux_v3_astra_high_release_review.toml').read_text(encoding='utf-8')
+internal_id = re.compile(r'\b(?:r\d{4,}-[a-z0-9-]+-\d{8}|inc\d{3,}-id\d+-[a-z0-9-]+|01a[0-9a-f]{5}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b', re.IGNORECASE)
+assert not internal_id.search(high_reviewer), 'Public reviewer profile must not contain internal identifiers'
+for effort in ('medium', 'high', 'xhigh'):
+    name = f'cux_v3_terra_{effort}_worker'
+    profile = tomllib.loads((root / f'agents/{name}.toml').read_text(encoding='utf-8'))
+    assert profile['model'] == registry['profiles'][name]['model'] == 'gpt-6.1-terra'
+    assert profile['model_reasoning_effort'] == registry['profiles'][name]['effort'] == effort
+    assert '60 model steps/run' in profile['developer_instructions']
+assert not any(name.startswith('cux_v3_terra_') and not name.endswith('_worker') for name in registry['profiles'])
+assert not list((root / 'agents').glob('cux_v3_terra_*_review.toml'))
+
+print(json.dumps({'status': 'PASS', 'scope': 'policy/profile/validator contract', 'profiles': len(profiles), 'cux_core_bytes': len(global_core.encode('utf-8'))}))

@@ -1,0 +1,7 @@
+# Optional root-table values for an explicitly approved custom configuration.
+# Merge these keys into an existing config.toml; do not replace that file,
+# duplicate keys, copy credentials, or override managed requirements.
+# Saved values do not prove that an active chat loaded them.
+sandbox_mode = "danger-full-access"
+approval_policy = "on-request"
+approvals_reviewer = "auto_review"

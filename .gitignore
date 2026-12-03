@@ -1,0 +1,43 @@
+# Machine-local runtime state and handoffs
+quality-log.txt
+.quality-log.archive/
+shared-state/*
+!shared-state/README.md
+/task-state*.json
+/handoff*.json
+.cux-*
+*.tmp
+
+# Backups and local snapshots
+backups/
+*.backup*
+*.before.*
+AGENTS.override.md
+cux-v3-local/
+
+# Secrets, authentication, and credentials
+.env
+.env.*
+!.env.example
+auth.json
+credentials/
+.sandbox-secrets/
+*.key
+*.pem
+*.pfx
+*.p12
+*.token
+*.cookie*
+id_rsa*
+id_ed25519*
+
+# Runtime logs, databases, sessions, and OS files
+*.log
+*.sqlite*
+sessions/
+thread_history*.sqlite*
+state*.sqlite*
+logs*.sqlite*
+Thumbs.db
+desktop.ini
+.DS_Store

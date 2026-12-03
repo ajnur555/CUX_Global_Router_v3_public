@@ -1,0 +1,703 @@
+{
+  "schema_version": 3,
+  "kit_version": "3.0.0",
+  "status": "portable_candidate",
+  "runtime_hooks": "not_installed",
+  "ultra_allowed": false,
+  "paid_ai_api_allowed": true,
+  "generative_ai_api_allowed": true,
+  "ai_api_scope": "already_connected_free_prepaid_or_credited_only",
+  "new_credit_purchase_allowed": false,
+  "auto_top_up_allowed": false,
+  "plan_upgrade_allowed": false,
+  "account_or_region_change_allowed": false,
+  "non_ai_service_api_allowed": true,
+  "fast_default": false,
+  "profiles": {
+    "cux_v3_sol_medium_coordinator": {
+      "model": "gpt-6.2-sol",
+      "effort": "medium",
+      "capabilities": [
+        "coordination"
+      ],
+      "availability": "host_schema_confirmed_pending_profile_smoke"
+    },
+    "cux_v3_sol_high_coordinator": {
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "capabilities": [
+        "coordination"
+      ],
+      "availability": "host_schema_confirmed"
+    },
+    "cux_v3_sol_xhigh_coordinator": {
+      "model": "gpt-6.2-sol",
+      "effort": "xhigh",
+      "capabilities": [
+        "narrow_code_repair",
+        "independent_audit",
+        "explicit_human_replacement_coordination"
+      ],
+      "availability": "host_schema_confirmed_pending_profile_smoke"
+    },
+    "cux_v3_sol_max_coordinator": {
+      "model": "gpt-6.2-sol",
+      "effort": "max",
+      "capabilities": [
+        "coordination",
+        "critical_only"
+      ],
+      "availability": "requested_and_completed_current_session_not_independently_attested"
+    },
+    "cux_v3_astra_medium_coordinator": {
+      "model": "gpt-6.2-astra",
+      "effort": "medium",
+      "capabilities": [
+        "coordination"
+      ],
+      "availability": "host_schema_confirmed_pending_profile_smoke"
+    },
+    "cux_v3_astra_high_coordinator": {
+      "model": "gpt-6.2-astra",
+      "effort": "high",
+      "capabilities": [
+        "coordination"
+      ],
+      "availability": "host_schema_confirmed_pending_profile_smoke"
+    },
+    "cux_v3_astra_xhigh_coordinator": {
+      "model": "gpt-6.2-astra",
+      "effort": "xhigh",
+      "capabilities": [
+        "coordination"
+      ],
+      "availability": "host_schema_confirmed"
+    },
+    "cux_v3_astra_max_coordinator": {
+      "model": "gpt-6.2-astra",
+      "effort": "max",
+      "capabilities": [
+        "coordination",
+        "critical_only"
+      ],
+      "availability": "host_schema_confirmed"
+    },
+    "cux_v3_luna_medium_worker": {
+      "model": "gpt-6-luna",
+      "effort": "max",
+      "capabilities": [
+        "worker",
+        "coding"
+      ],
+      "availability": "host_schema_confirmed_pending_profile_smoke"
+    },
+    "cux_v3_luna_high_code_worker": {
+      "model": "gpt-6-luna",
+      "effort": "max",
+      "capabilities": [
+        "worker",
+        "coding"
+      ],
+      "availability": "host_schema_confirmed_pending_profile_smoke"
+    },
+    "cux_v3_luna_xhigh_code_worker": {
+      "model": "gpt-6-luna",
+      "effort": "max",
+      "capabilities": [
+        "worker",
+        "coding"
+      ],
+      "availability": "host_schema_confirmed_pending_profile_smoke"
+    },
+    "cux_v3_luna_max_code_worker": {
+      "model": "gpt-6-luna",
+      "effort": "max",
+      "capabilities": [
+        "worker",
+        "coding"
+      ],
+      "availability": "configured_pending_runtime_metadata"
+    },
+    "cux_v3_sol_high_worker": {
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "capabilities": [
+        "worker",
+        "complex_implementation"
+      ],
+      "availability": "observed_current_session"
+    },
+    "cux_v3_astra_low_capability_worker": {
+      "model": "gpt-6.2-astra",
+      "effort": "low",
+      "capabilities": [
+        "capability_worker"
+      ],
+      "availability": "tool_capability_pending"
+    },
+    "cux_v3_astra_medium_capability_worker": {
+      "model": "gpt-6.2-astra",
+      "effort": "medium",
+      "capabilities": [
+        "capability_worker"
+      ],
+      "availability": "tool_capability_pending"
+    },
+    "cux_v3_astra_high_capability_worker": {
+      "model": "gpt-6.2-astra",
+      "effort": "high",
+      "capabilities": [
+        "capability_worker"
+      ],
+      "availability": "tool_capability_pending"
+    },
+    "cux_v3_astra_xhigh_capability_worker": {
+      "model": "gpt-6.2-astra",
+      "effort": "xhigh",
+      "capabilities": [
+        "capability_worker"
+      ],
+      "availability": "tool_capability_pending"
+    },
+    "cux_v3_astra_max_capability_worker": {
+      "model": "gpt-6.2-astra",
+      "effort": "max",
+      "capabilities": [
+        "capability_worker"
+      ],
+      "availability": "tool_capability_pending"
+    },
+    "cux_v3_astra_max_review": {
+      "model": "gpt-6.2-astra",
+      "effort": "max",
+      "capabilities": [
+        "review"
+      ],
+      "availability": "host_schema_confirmed"
+    },
+    "cux_v3_sol_max_release_worker": {
+      "model": "gpt-6.2-sol",
+      "effort": "max",
+      "capabilities": [
+        "github_release",
+        "publisher",
+        "release_only"
+      ],
+      "availability": "configured_pending_runtime_metadata"
+    },
+    "cux_v3_astra_high_release_review": {
+      "model": "gpt-6.2-astra",
+      "effort": "high",
+      "capabilities": [
+        "independent_review",
+        "read_only",
+        "architecture_security_release_only"
+      ],
+      "availability": "configured_pending_runtime_metadata"
+    },
+    "cux_v3_astra_xhigh_release_review": {
+      "model": "gpt-6.2-astra",
+      "effort": "xhigh",
+      "capabilities": [
+        "independent_review",
+        "read_only",
+        "architecture_security_release_only"
+      ],
+      "availability": "configured_pending_runtime_metadata"
+    },
+    "cux_v3_terra_medium_worker": {
+      "model": "gpt-6.1-terra",
+      "effort": "medium",
+      "capabilities": [
+        "worker",
+        "implementation",
+        "isolated_dev_headless",
+        "ui_analysis"
+      ],
+      "availability": "profile_preflight_passed_native_type_not_hotloaded"
+    },
+    "cux_v3_terra_high_worker": {
+      "model": "gpt-6.1-terra",
+      "effort": "high",
+      "capabilities": [
+        "worker",
+        "implementation",
+        "isolated_dev_headless",
+        "ui_analysis"
+      ],
+      "availability": "profile_preflight_passed_native_type_not_hotloaded"
+    },
+    "cux_v3_terra_xhigh_worker": {
+      "model": "gpt-6.1-terra",
+      "effort": "xhigh",
+      "capabilities": [
+        "worker",
+        "implementation",
+        "isolated_dev_headless",
+        "ui_analysis"
+      ],
+      "availability": "profile_preflight_passed_native_type_not_hotloaded"
+    }
+  },
+  "browser_execution": {
+    "execution_owner": "current_task_main",
+    "subagent_browser_calls_allowed": false,
+    "availability_scope": "per_runtime_session",
+    "child_iab_failure_disables_global_browser": false,
+    "strategy_owner": "current_task_main",
+    "auth_lifecycle": [
+      "unknown",
+      "authenticated",
+      "auth_lost",
+      "paused_auth_required",
+      "restored_pending_recheck"
+    ],
+    "auth_lost_action": "stop_and_request_owner_login_without_credentials",
+    "parallel_browser_executors_allowed": false,
+    "subagent_browser_calls_scope": "builtin_authenticated_ui_cua_tools",
+    "headless_dev_subprocesses_allowed": true
+  },
+  "external_routes": {
+    "chatgpt_browser": {
+      "status": "verified_conditional",
+      "enabled": true,
+      "capabilities": [
+        "text"
+      ],
+      "verified_machine_id": "94396039040d8d180c288bcd",
+      "last_verified_at": "2026-09-20T13:50:00Z",
+      "last_smoke_result": "passed",
+      "required_per_use_gate": {
+        "browser_inventory_available": true,
+        "authenticated_iab_tab_visible": true,
+        "selector_status_visible": true,
+        "included_entitlement_visible": true,
+        "quota_not_blocked": true,
+        "paywall_absent": true,
+        "credit_purchase_absent": true
+      },
+      "limitations": [
+        "Verified in the main Codex IAB session; all browser execution remains with the current task main and child executors return main_browser_execution_required",
+        "Visible selector was Instant on the signed-in Pro account",
+        "Images, uploads, search and video are not enabled by this smoke",
+        "Fresh selector, entitlement, quota and paywall checks remain mandatory per use"
+      ]
+    },
+    "gemini_browser": {
+      "status": "authenticated_selector_visible_pending_text_smoke",
+      "enabled": false,
+      "capabilities": [],
+      "limitations": [
+        "Main Codex IAB access and signed-in Gemini Pro UI are visible",
+        "Text submission smoke has not yet been completed"
+      ]
+    },
+    "deepseek_browser": {
+      "status": "authenticated_modes_visible_pending_text_smoke",
+      "enabled": false,
+      "capabilities": [],
+      "limitations": [
+        "Main Codex IAB access and signed-in DeepThink/Search controls are visible",
+        "Text submission smoke has not yet been completed"
+      ]
+    },
+    "perplexity_browser": {
+      "status": "authenticated_free_plan_selector_visible_pending_search_smoke",
+      "enabled": false,
+      "capabilities": [],
+      "limitations": [
+        "Main Codex IAB access and signed-in Free plan UI are visible",
+        "Premium model selector is upgrade-gated",
+        "Ultra options are forbidden",
+        "Search submission smoke has not yet been completed"
+      ]
+    },
+    "antigravity_cli": {
+      "status": "verified_smoke_passed",
+      "enabled": true,
+      "capabilities": [
+        "text_proposal",
+        "code_proposal",
+        "review_proposal",
+        "research_proposal"
+      ],
+      "role": "external_worker",
+      "execution_owner": "current_task_main",
+      "verified_machine_id": "94396039040d8d180c288bcd",
+      "last_verified_at": "2026-09-23T14:41:43.829Z",
+      "last_smoke_result": "agy 1.2.9 gemini-3.8-flash-low returned exact CONNECTION_OK; catalog refresh passed",
+      "available_models": [
+        "gemini-3.8-flash-high",
+        "gemini-3.8-flash-medium",
+        "gemini-3.8-flash-low",
+        "gemini-3.7-flash-high",
+        "gemini-3.7-flash-medium",
+        "gemini-3.7-flash-low",
+        "gemini-3.6-flash-high",
+        "gemini-3.6-flash-medium",
+        "gemini-3.6-flash-low",
+        "gemini-3.1-pro-high",
+        "gemini-3.1-pro-low",
+        "claude-sonnet-4-6",
+        "claude-opus-4-6-thinking",
+        "gpt-oss-120b-medium"
+      ],
+      "coordinator_replacement_allowed": false,
+      "browser_ui_account_actions_allowed": false,
+      "automatic_bulk_export_allowed": false,
+      "project_source_tree_access_allowed": true,
+      "billing_scope": "existing_free_prepaid_or_credited_quota_only",
+      "model_source": "fresh_agy_models",
+      "required_per_use_gate": {
+        "official_cli_verified": true,
+        "selected_model_available": true,
+        "capability_verified": true,
+        "auth_verified": true,
+        "included_or_prepaid_entitlement_verified": true,
+        "quota_not_blocked": true,
+        "approved_project_workspace_verified": true,
+        "full_unfiltered_project_access_authorized": true,
+        "non_sensitive_non_high_stakes": true,
+        "sandbox_plan_json_verified": true
+      },
+      "limitations": [
+        "Fresh agy models catalog passed on the recorded machine at 2026-09-21T15:24:29Z; only gemini-3.8-flash-low retains a completed inference smoke",
+        "Use AI Credits is not a required gate; existing free, included, prepaid, or credited entitlement may be used without purchasing or auto-topping-up credits",
+        "Full unfiltered read access is authorized for all files inside the explicitly selected project root",
+        "Codex coordinator and verifier retained; current task main invokes CLI",
+        "No browser/UI/account actions or automatic bulk export",
+        "Route requirements are not evidence that a particular invocation passed"
+      ]
+    },
+    "gemini_ai_studio_api": {
+      "status": "verified_smoke_passed",
+      "enabled": true,
+      "capabilities": [
+        "text",
+        "analysis",
+        "code",
+        "documents",
+        "research",
+        "multimodal_analysis"
+      ],
+      "verified_machine_id": "94396039040d8d180c288bcd",
+      "last_verified_at": "2026-09-23T14:41:43.829Z",
+      "last_smoke_result": "gemini-3.1-flash-lite returned exact AI_STUDIO_TEXT_OK; image and Veo media routes returned confirmed quota limit 0 / RESOURCE_EXHAUSTED",
+      "provider": "ai_studio",
+      "billing_scope": "existing_free_prepaid_or_credited_quota_only",
+      "required_per_use_gate": {
+        "plugin_available": true,
+        "auth_configured": true,
+        "selected_model_current": true,
+        "included_or_prepaid_entitlement_verified": true,
+        "quota_not_blocked": true,
+        "no_new_credit_purchase": true,
+        "sensitive_data_filtered": true,
+        "output_verification_required": true
+      },
+      "limitations": [
+        "Text generateContent smoke passed with current GEMINI_API_KEY",
+        "Image generation and Veo media currently have zero AI Studio free-tier quota; recheck quota before media use",
+        "No purchase, auto top-up, tariff upgrade, account change or region change is authorized",
+        "Codex remains coordinator and independently verifies material output"
+      ]
+    },
+    "gemini_vertex_api": {
+      "status": "verified_smoke_passed",
+      "enabled": true,
+      "capabilities": [
+        "text",
+        "analysis",
+        "code",
+        "documents",
+        "research",
+        "multimodal_analysis",
+        "image_generation",
+        "video_generation"
+      ],
+      "provider": "google_cloud",
+      "verified_machine_id": "94396039040d8d180c288bcd",
+      "last_verified_at": "2026-09-23T14:41:43.829Z",
+      "last_smoke_result": "Vertex ON_DEMAND passed text, Gemini 3.1 Flash Image 1:1 and 16:9, Veo 3.1 Fast text-to-video, and image-to-video; saved outputs passed readback",
+      "billing_scope": "existing_free_prepaid_or_credited_quota_only",
+      "required_per_use_gate": {
+        "plugin_available": true,
+        "auth_configured": true,
+        "selected_model_current": true,
+        "included_or_prepaid_entitlement_verified": true,
+        "quota_not_blocked": true,
+        "no_new_credit_purchase": true,
+        "sensitive_data_filtered": true,
+        "output_verification_required": true
+      },
+      "limitations": [
+        "Google Cloud API authentication confirmed without revealing credentials",
+        "Use GA Veo model ids veo-3.1-fast-generate-001 or veo-3.1-generate-001 in us-central1; deprecated preview ids must not be used",
+        "Model availability, quota and supported actions must be refreshed before each material use",
+        "No purchase, auto top-up, tariff upgrade, account change or region change is authorized",
+        "Codex remains coordinator and independently verifies material output"
+      ]
+    },
+    "google_veo_api": {
+      "status": "verified_smoke_passed",
+      "enabled": true,
+      "capabilities": [
+        "video_generation"
+      ],
+      "provider": "google_cloud",
+      "models": [
+        "veo-3.1-fast-generate-001",
+        "veo-3.1-generate-001"
+      ],
+      "verified_machine_id": "94396039040d8d180c288bcd",
+      "last_verified_at": "2026-09-23T14:41:43.829Z",
+      "last_smoke_result": "Vertex Veo 3.1 Fast 4-second text-to-video and image-to-video both completed, returned inline MP4 bytes, and passed Gemini video readback",
+      "billing_scope": "existing_free_prepaid_or_credited_quota_only",
+      "required_per_use_gate": {
+        "plugin_available": true,
+        "auth_configured": true,
+        "selected_model_current": true,
+        "included_or_prepaid_entitlement_verified": true,
+        "quota_not_blocked": true,
+        "no_new_credit_purchase": true,
+        "output_verification_required": true,
+        "sensitive_data_filtered": true
+      },
+      "limitations": [
+        "Google Cloud/Vertex is the working media provider and consumes existing Cloud credits",
+        "AI Studio Veo returned RESOURCE_EXHAUSTED and remains unavailable until a fresh quota check passes",
+        "No purchase, auto top-up, tariff upgrade, account change or region change is authorized"
+      ]
+    },
+    "sora_browser": {
+      "status": "unavailable_sunset",
+      "enabled": false,
+      "capabilities": []
+    },
+    "google_video_browser": {
+      "status": "pending_entitlement_and_generation_smoke",
+      "enabled": false,
+      "capabilities": []
+    },
+    "blender_desktop": {
+      "status": "verified_smoke_passed",
+      "enabled": true,
+      "capabilities": [
+        "background_python",
+        "cycles_cpu_render",
+        "visual_output_inspection"
+      ],
+      "verified_machine_id": "94396039040d8d180c288bcd",
+      "last_verified_at": "2026-09-20T13:00:00Z",
+      "version": "5.2.1 LTS",
+      "verification_scope": "recorded_machine_only",
+      "required_per_use_gate": {
+        "local_executable_exists": true,
+        "local_version_matches": true,
+        "preserve_originals": true,
+        "output_separate": true,
+        "visual_qa_required": true
+      },
+      "limitations": [
+        "Native GUI control not verified",
+        "GPU render not verified",
+        "Add-ons and complex external scenes not verified"
+      ]
+    }
+  },
+  "adaptive_routing": {
+    "mode": "advisory_only",
+    "minimum_comparable_examples_per_route": 10,
+    "minimum_total_events": 30,
+    "objective_metrics": [
+      "outcome",
+      "tests_passed",
+      "rework_count",
+      "regression_count",
+      "attempts"
+    ],
+    "subjective_quality_is_sufficient": false,
+    "internal_default": "cux_v3_sol_medium_coordinator",
+    "coding_fallback": "cux_v3_luna_max_code_worker",
+    "age_decay_days": 90,
+    "per_machine_append_only": true,
+    "shared_event_directory": "shared-state/routing-events",
+    "aggregate_is_regenerated": true,
+    "self_modify_policy": false,
+    "secrets_allowed": false
+  },
+  "multi_machine": {
+    "master": "Yandex Disk portable project",
+    "sync_codex_home": false,
+    "sync_auth_or_sessions": false,
+    "one_writer_per_active_task": true,
+    "conflict_action": "stop_and_manual_reconcile"
+  },
+  "routing_policy": {
+    "mode": "enabled_all_projects",
+    "external_route_order": [],
+    "external_routes_require_current_task_authorization": true,
+    "max_concurrent_subagents": 2,
+    "nested_subagents_allowed": false,
+    "spawn_fork_turns": "none",
+    "fork_turns_all_allowed": false,
+    "model_step_caps_per_run": {
+      "luna": 60,
+      "terra": 60,
+      "sol_high_code": 100,
+      "sol_xhigh_code": 100,
+      "sol_high_xhigh_audit": 30,
+      "astra_high_xhigh_audit": 40
+    },
+    "audit_read_budget_cumulative_per_stage": 20,
+    "model_step_counter": "actual_runtime_metadata_excludes_user_turns_and_tool_calls",
+    "cap_carries_across_compaction_resume": true,
+    "main_stops_own_agent_at_cap": true,
+    "new_work_after_cap_allowed": false,
+    "native_hard_interception_claimed": false,
+    "coordination_default": "gpt-6.2-sol",
+    "coordination_default_effort": "xhigh",
+    "coordinator_model_fallback": "none_report_unavailable",
+    "coding_default": "gpt-6-luna",
+    "luna_coding": {
+      "model": "gpt-6-luna",
+      "effort": "max",
+      "default_profile": "cux_v3_luna_max_code_worker",
+      "all_ordinary_code_scopes_start_here": true,
+      "scope_includes_any_file_count_and_functions_scripts_adapters_ui_fixtures_tests": true,
+      "max_model_steps_per_run": 60,
+      "after_first_failed_code_attempt": "terra_initial_exact_scope_attempt_plus_one_focused_repair",
+      "compatibility_profiles": [
+        "cux_v3_luna_medium_worker",
+        "cux_v3_luna_high_code_worker",
+        "cux_v3_luna_xhigh_code_worker"
+      ]
+    },
+    "quality_guardrails": [
+      "independent_risk_audit",
+      "exact_hash_test_reuse",
+      "rework_and_regressions"
+    ],
+    "github_release": {
+      "profile": "cux_v3_sol_max_release_worker",
+      "model": "gpt-6.2-sol",
+      "effort": "max",
+      "executor": "subagent",
+      "main_effort_unchanged": true,
+      "automatic_fallback_allowed": false
+    },
+    "astra_release_review": {
+      "triggers": [
+        "architecture_release",
+        "explicit_human_request"
+      ],
+      "default_profile": "cux_v3_astra_high_release_review",
+      "escalation_profile": "cux_v3_astra_xhigh_release_review",
+      "approved_checkpoint_final_step_required": true,
+      "xhigh_requires_high_insufficiency_evidence": true,
+      "xhigh_condition_required_in_approved_checkpoint": true,
+      "max_still_requires_user_confirmation": true,
+      "read_only": true,
+      "compact_delta_only": true,
+      "max_model_steps_per_run": 40,
+      "cumulative_read_budget_per_stage": 20,
+      "ready_packet_only": true,
+      "required_packet_sections": [
+        "approved_checkpoint",
+        "criteria",
+        "goal",
+        "changed_diff",
+        "invariants",
+        "tests_readbacks"
+      ],
+      "result_contract": "PASS_or_defect_id_location_minimal_remediation_scope_or_missing_context_request"
+    },
+    "independent_audit": {
+      "minimum_reasoning_effort": "high",
+      "default_model": "gpt-6.2-sol",
+      "default_effort": "high",
+      "reject_author_model_effort_pair": true,
+      "verify_actual_runtime": true,
+      "automatic_medium_fallback_allowed": false,
+      "reuse_revision_bound_review": true,
+      "read_only": true,
+      "ready_packet_only": true,
+      "max_model_steps_per_run": 30,
+      "cumulative_read_budget_per_stage": 12,
+      "required_packet_sections": [
+        "approved_checkpoint",
+        "criteria",
+        "goal",
+        "changed_diff",
+        "invariants",
+        "tests_readbacks"
+      ],
+      "result_contract": "PASS_or_defect_id_location_minimal_remediation_scope_or_missing_context_request"
+    },
+    "efficiency": {
+      "launcher": "cux-v3/tools/cux_launch.py",
+      "output_max_chars": 8000,
+      "output_max_lines": 120,
+      "model_visible_wait_max_seconds": 60,
+      "review_stage_extra_read_budget": 20,
+      "capability_requires_explicit_human_approval": true,
+      "native_tool_interception": false,
+      "reuse_requires_source_environment_conditions": true,
+      "success_output_only_compact": true,
+      "failure_diagnostics_unabridged": true,
+      "final_release_requires_fresh_checks": true,
+      "final_release_flag_supported": true,
+      "luna_max_code_preapproved": true,
+      "publisher_stage_extra_read_budget": 25,
+      "publisher_read_budget_cumulative_across_resume": true,
+      "reuse_default_deterministic_read_only_checks": true,
+      "reuse_requires_exact_source_environment_sha256": true,
+      "reuse_provider_mutation_fail_closed": true,
+      "reuse_disabled_for_publisher_capability": true,
+      "reuse_never_on_final_release": true
+    },
+    "terra": {
+      "model": "gpt-6.1-terra",
+      "context_window": 500000,
+      "modalities": [
+        "text",
+        "image"
+      ],
+      "capability_source": "user_declared_not_provider_verified",
+      "implementation_default": "cux_v3_terra_high_worker",
+      "implementation_escalation": "cux_v3_terra_xhigh_worker",
+      "implementation_triggers": [
+        "first_failed_luna_code_scope"
+      ],
+      "luna_code_failure_repair_attempts": 1,
+      "sol_high_after_luna_repair_failure": "after_two_terra_attempts_exact_narrow_nontrivial_defect_no_retry",
+      "direct_entry_triggers": [
+        "heavy_crossmodule_migration_gt_5_related_files",
+        "complex_external_api_integration",
+        "deep_contract_changing_refactor"
+      ],
+      "direct_terra_repair_attempts_after_initial_failure": 1,
+      "sol_high_after_terra_failure": "direct_path_second_failed_iteration_or_luna_path_second_terra_attempt_narrow_nontrivial_defect",
+      "max_model_steps_per_run": 60,
+      "headless_dev_browser_default": "cux_v3_terra_high_worker",
+      "headless_dev_browser_alternative": "cux_v3_terra_medium_worker",
+      "iab_analysis_profiles": [
+        "cux_v3_terra_medium_worker",
+        "cux_v3_terra_high_worker"
+      ],
+      "real_ui_account_auth_owner": "current_task_main",
+      "sensitive_audit_minimum": "sol_high",
+      "sensitive_audit_scopes": [
+        "money",
+        "ads",
+        "pricing",
+        "payments",
+        "economics",
+        "permissions",
+        "critical_logic"
+      ],
+      "initial_effort_selection": "high_or_xhigh_only_for_direct_entry_or_first_luna_repair",
+      "retry_other_terra_effort_after_failure": false
+    }
+  }
+}

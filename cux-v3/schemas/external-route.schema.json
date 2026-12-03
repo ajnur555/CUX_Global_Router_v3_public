@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CUX 3 external browser route evidence",
+  "type": "object",
+  "required": ["task_id", "main_agent_id", "execution_owner", "identity_verified", "provider", "base_class", "task_flags", "capability", "desired_tier", "auth_status", "visible_model", "visible_mode", "selector_reinspected", "selector_status", "entitlement_status", "quota_status", "paywall_visible", "credit_purchase_required", "reason", "result_validation", "allowed", "timestamp"],
+  "properties": {
+    "task_id": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,120}$"},
+    "main_agent_id": {"type": "string", "maxLength": 160},
+    "execution_owner": {"const": "current_task_main"},
+    "identity_verified": {"type": "boolean"},
+    "provider": {"enum": ["chatgpt_browser", "gemini_browser", "deepseek_browser", "perplexity_browser", "sora_browser", "google_video_browser"]},
+    "base_class": {"enum": ["simple", "standard", "complex", "critical"]},
+    "task_flags": {"type": "array", "items": {"enum": ["bulk", "long", "ambiguous", "high_risk"]}, "uniqueItems": true, "maxItems": 4},
+    "capability": {"type": "string", "pattern": "^[a-z0-9_.-]{2,80}$"},
+    "desired_tier": {"type": "string", "maxLength": 80},
+    "auth_status": {"enum": ["unknown", "authenticated", "auth_lost", "paused_auth_required", "restored_pending_recheck"]},
+    "visible_model": {"type": ["string", "null"]},
+    "visible_mode": {"type": ["string", "null"]},
+    "selector_reinspected": {"type": "boolean"},
+    "selector_status": {"enum": ["visible", "missing", "unclear", "changed"]},
+    "entitlement_status": {"enum": ["unknown", "included", "free_allowance", "paid", "unavailable"]},
+    "quota_status": {"type": ["string", "null"]},
+    "paywall_visible": {"type": "boolean"},
+    "credit_purchase_required": {"type": "boolean"},
+    "reason": {"type": "string", "maxLength": 500},
+    "result_validation": {"enum": ["pending_coordinator", "accepted", "rejected", "blocked"]},
+    "allowed": {"type": "boolean"},
+    "timestamp": {"type": "string", "format": "date-time"},
+    "evidence_note": {"type": "string", "maxLength": 500}
+  },
+  "allOf": [
+    {
+      "if": {
+        "anyOf": [
+          {"properties": {"auth_status": {"not": {"const": "authenticated"}}}},
+          {"properties": {"selector_reinspected": {"const": false}}},
+          {"properties": {"selector_status": {"not": {"const": "visible"}}}},
+          {"properties": {"identity_verified": {"const": false}}},
+          {"properties": {"entitlement_status": {"enum": ["unknown", "paid", "unavailable"]}}},
+          {"properties": {"paywall_visible": {"const": true}}},
+          {"properties": {"credit_purchase_required": {"const": true}}}
+        ]
+      },
+      "then": {"properties": {"allowed": {"const": false}}}
+    }
+  ],
+  "additionalProperties": false
+}

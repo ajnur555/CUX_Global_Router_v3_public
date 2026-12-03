@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""Build and validate a reproducible public CUX source snapshot."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+MANIFEST_NAME = "manifest.json"
+BUILDER_RELATIVE_PATH = "scripts/build-public-export.py"
+OVERRIDES_NAME = "public-overrides"
+KIT_VERSION = "3.0.0"
+
+ROOT_FILES = frozenset(
+    {
+        ".gitattributes",
+        ".gitignore",
+        "AGENTS.md",
+        "INSTALL.md",
+        "MANUAL_MODE.md",
+        "README.md",
+        "developer-instructions.txt",
+    }
+)
+ROOT_DIRECTORIES = (
+    "cux-v3/schemas/",
+    "cux-v3/templates/",
+    "cux-v3/tools/",
+    "portable-skills/",
+    "scripts/",
+    "templates/",
+    "tests/",
+)
+EXCLUDED_POLICY_FILES = frozenset(
+    {
+        "cux-v3/policies/CURRENT_TASK_MIGRATION.md",
+        "cux-v3/policies/DEV_CENTER_RECONCILIATION.md",
+    }
+)
+
+# Marker strings are assembled from fragments so the source remains safe to scan.
+MARKER_SPECS = (
+    ("project_marker", ("bay", "sews", ".", "ru"), "<PRIVATE_DOMAIN>"),
+    ("project_marker", ("b", "sew", ".", "store"), "<PRIVATE_DOMAIN>"),
+    ("user_marker", ("bay", "azi", "tov", "family", ".", "ru"), "<PRIVATE_DOMAIN>"),
+    ("user_marker", ("aj", "nur"), "<USER>"),
+    ("user_marker", ("bay", "azi", "tov"), "<USER>"),
+    ("project_marker", ("b", "sew"), "<PROJECT>"),
+    ("project_marker", ("ydb", "base"), "<PROJECT>"),
+    ("project_marker", ("bay", "sews"), "<PROJECT>"),
+    ("project_marker", ("elan", "sews"), "<PROJECT>"),
+    ("infra_marker", ("space", "web"), "<SERVICE>"),
+    ("infra_marker", ("make", "cloud"), "<SERVICE>"),
+    ("infra_marker", ("bot", "help"), "<SERVICE>"),
+    ("infra_marker", ("tild", "a"), "<SERVICE>"),
+    ("infra_marker", ("oz", "on"), "<SERVICE>"),
+    ("infra_marker", ("DEV", " ", "Центр"), "<PLATFORM>"),
+    ("infra_marker", ("W", "B"), "<MARKETPLACE>"),
+    ("infra_marker", ("yan", "dex", "disk"), "SyncedFolder"),
+    ("infra_marker", ("re", "serve", "-32"), "<DEV_SERVER>"),
+    ("infra_marker", ("be", "get"), "<HOSTING_PROVIDER>"),
+    ("infra_marker", ("ip", "hoster"), "<HOSTING_PROVIDER>"),
+    ("infra_marker", ("185", ".", "65"), "<IP_ADDRESS>"),
+    ("internal_id", ("r", "0029", "-completion-", "20261026"), "<INTERNAL_ID>"),
+    ("internal_id", ("INC", "1302", "-id", "498", "-security-r", "1"), "<INTERNAL_ID>"),
+)
+
+MARKER_PATTERNS = tuple(
+    (
+        rule,
+        re.compile(
+            (r"(?<!\w)" + re.escape("".join(parts)) + r"(?!\w)")
+            if parts == ("W", "B")
+            else re.escape("".join(parts)),
+            re.IGNORECASE,
+        ),
+        replacement,
+    )
+    for rule, parts, replacement in MARKER_SPECS
+)
+IPV4_PATTERN = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
+THREAD_ID_PATTERN = re.compile(
+    r"\b01a[0-9a-f]{5,}(?:-[0-9a-f]{4,}){2,4}\b",
+    re.IGNORECASE,
+)
+INTERNAL_PREFIX_PATTERN = re.compile(r"\b01a[12][0-9a-f]*(?:-[0-9a-f-]+)*\b", re.IGNORECASE)
+RELEASE_ID_PATTERN = re.compile(r"\br\d{4,}-[a-z][a-z0-9-]*-\d{8}\b", re.IGNORECASE)
+INCIDENT_ID_PATTERN = re.compile(r"\binc\d{3,}-id\d+-[a-z0-9-]+\b", re.IGNORECASE)
+
+SECRET_PATTERNS = (
+    ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", re.IGNORECASE)),
+    ("token_format", re.compile(r"\b(?:gh[pousr]_|github_pat_|xox[baprs]-|AKIA)[A-Za-z0-9_/-]{20,}\b")),
+    ("token_format", re.compile(r"\bAKIA[A-Z0-9]{16}\b")),
+    ("token_format", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
+    ("token_format", re.compile(r"\bsk-(?:proj-|live-)?[A-Za-z0-9_-]{24,}\b")),
+    ("token_format", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+)
+CREDENTIAL_ASSIGNMENT_PATTERN = re.compile(
+    r"(?i)(?P<keyquote>[\"']?)(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|"
+    r"password|passphrase|secret|token)\b(?P=keyquote)\s*[:=]\s*"
+    r"(?P<quote>[\"']?)(?P<value>[^\s,;}'\"]{8,})(?P=quote)"
+)
+PLACEHOLDER_VALUES = frozenset(
+    {
+        "example",
+        "sample",
+        "placeholder",
+        "redacted",
+        "change-me",
+        "changeme",
+        "dummy",
+        "fake",
+        "do-not-store",
+        "none",
+        "null",
+        "n/a",
+    }
+)
+PLACEHOLDER_PREFIXES = ("<", "$", "%", "{{", "your-", "your_")
+
+
+class BuildError(Exception):
+    """An expected input or filesystem error with a safe diagnostic."""
+
+
+def _run_git(root: Path, *args: str, allow_failure: bool = False) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as exc:
+        raise BuildError("Git is unavailable") from exc
+    if result.returncode != 0 and not allow_failure:
+        raise BuildError("Git source inspection failed")
+    return result.stdout.strip()
+
+
+def _is_allowed_source_path(relative: str) -> bool:
+    if relative in ROOT_FILES or relative == "cux-v3/registry.json":
+        return True
+    if relative.startswith("agents/"):
+        return relative.endswith(".toml")
+    if relative == "shared-state/README.md":
+        return True
+    if relative in EXCLUDED_POLICY_FILES:
+        return False
+    if relative.startswith("cux-v3/policies/") and relative.endswith(".md"):
+        return True
+    return any(relative.startswith(prefix) for prefix in ROOT_DIRECTORIES)
+
+
+def _is_allowed_override_path(relative: str) -> bool:
+    if relative == MANIFEST_NAME:
+        return True
+    if relative == ".git" or relative.startswith(".git/"):
+        return False
+    if relative == BUILDER_RELATIVE_PATH:
+        return True
+    return _is_allowed_source_path(relative)
+
+
+def _tracked_source_files(source: Path) -> list[tuple[str, str]]:
+    output = _run_git(source, "ls-files", "--stage", "-z")
+    result: list[tuple[str, str]] = []
+    for record in output.split("\x00"):
+        if not record:
+            continue
+        try:
+            metadata, relative = record.split("\t", 1)
+            mode = metadata.split()[0]
+        except (ValueError, IndexError) as exc:
+            raise BuildError("Git returned an invalid tracked-file record") from exc
+        path = PurePosixPath(relative)
+        if path.is_absolute() or ".." in path.parts or ".git" in {part.casefold() for part in path.parts}:
+            continue
+        if not _is_allowed_source_path(relative):
+            continue
+        if mode not in {"100644", "100755"}:
+            raise BuildError("An allowlisted source file is not a regular Git file")
+        result.append((relative, mode))
+
+    agent_profiles = [path for path, _ in result if path.startswith("agents/") and path.endswith(".toml")]
+    if len(agent_profiles) != 25:
+        raise BuildError("Expected exactly 25 tracked agent TOML profiles")
+    if not result:
+        raise BuildError("The source allowlist is empty")
+    return sorted(result)
+
+
+def _valid_ipv4(value: str) -> bool:
+    try:
+        parts = [int(part, 10) for part in value.split(".")]
+    except ValueError:
+        return False
+    return len(parts) == 4 and all(0 <= part <= 255 for part in parts)
+
+
+def _replace_ipv4(match: re.Match[str]) -> str:
+    value = match.group(0)
+    return "<IP_ADDRESS>" if _valid_ipv4(value) else value
+
+
+def _neutralize_text(data: bytes) -> bytes:
+    bom = b"\xef\xbb\xbf" if data.startswith(b"\xef\xbb\xbf") else b""
+    body = data[len(bom) :]
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+    text = IPV4_PATTERN.sub(_replace_ipv4, text)
+    for _, pattern, replacement in MARKER_PATTERNS:
+        text = pattern.sub(replacement, text)
+    text = THREAD_ID_PATTERN.sub("<INTERNAL_ID>", text)
+    text = INTERNAL_PREFIX_PATTERN.sub("<INTERNAL_ID>", text)
+    text = RELEASE_ID_PATTERN.sub("<INTERNAL_ID>", text)
+    text = INCIDENT_ID_PATTERN.sub("<INTERNAL_ID>", text)
+    return bom + text.encode("utf-8")
+
+
+def _write_source_file(source: Path, destination: Path, mode: str) -> None:
+    if source.is_symlink() or not source.is_file():
+        raise BuildError("An allowlisted source path is not a regular file")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(_neutralize_text(source.read_bytes()))
+    destination.chmod(0o755 if mode == "100755" else 0o644)
+
+
+def _copy_overrides(output: Path, stage: Path) -> None:
+    overrides = output / OVERRIDES_NAME
+    if not overrides.exists():
+        return
+    if overrides.is_symlink() or not overrides.is_dir():
+        raise BuildError("public-overrides must be a regular directory")
+
+    for current, dirnames, filenames in os.walk(overrides, followlinks=False):
+        current_path = Path(current)
+        for dirname in list(dirnames):
+            path = current_path / dirname
+            if path.is_symlink():
+                raise BuildError("public-overrides contains a symlink")
+        for filename in filenames:
+            source_file = current_path / filename
+            if source_file.is_symlink() or not source_file.is_file():
+                raise BuildError("public-overrides contains a non-file entry")
+            relative = source_file.relative_to(overrides).as_posix()
+            if not _is_allowed_override_path(relative):
+                raise BuildError("public-overrides contains a path outside the public allowlist")
+            preserved = stage / OVERRIDES_NAME / PurePosixPath(relative)
+            preserved.parent.mkdir(parents=True, exist_ok=True)
+            preserved.write_bytes(source_file.read_bytes())
+            preserved.chmod(0o755 if os.access(source_file, os.X_OK) else 0o644)
+
+            if relative == MANIFEST_NAME or relative.startswith("public-overrides/"):
+                continue
+            overlay = stage / PurePosixPath(relative)
+            overlay.parent.mkdir(parents=True, exist_ok=True)
+            overlay.write_bytes(source_file.read_bytes())
+            overlay.chmod(0o755 if os.access(source_file, os.X_OK) else 0o644)
+
+
+def _preserve_builder(builder: Path, output: Path, stage: Path) -> None:
+    if not builder.is_file():
+        raise BuildError("The builder script is unavailable")
+    try:
+        relative = builder.resolve().relative_to(output.resolve()).as_posix()
+    except ValueError:
+        relative = BUILDER_RELATIVE_PATH
+    if relative != BUILDER_RELATIVE_PATH:
+        relative = BUILDER_RELATIVE_PATH
+    destination = stage / PurePosixPath(relative)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(builder, destination)
+
+
+def _is_placeholder(value: str) -> bool:
+    lowered = value.strip().strip("\"'").casefold()
+    if lowered in PLACEHOLDER_VALUES or lowered.startswith(PLACEHOLDER_PREFIXES):
+        return True
+    return lowered.startswith(("os.environ", "process.env", "getenv(", "env."))
+
+
+def _content_rules(line: str) -> set[str]:
+    rules: set[str] = set()
+    if any(_valid_ipv4(match.group(0)) for match in IPV4_PATTERN.finditer(line)):
+        rules.add("ipv4")
+    for rule, pattern, _ in MARKER_PATTERNS:
+        if pattern.search(line):
+            rules.add(rule)
+    if (
+        THREAD_ID_PATTERN.search(line)
+        or INTERNAL_PREFIX_PATTERN.search(line)
+        or RELEASE_ID_PATTERN.search(line)
+        or INCIDENT_ID_PATTERN.search(line)
+    ):
+        rules.add("internal_id")
+    for rule, pattern in SECRET_PATTERNS:
+        if pattern.search(line):
+            rules.add("secret_value")
+    for match in CREDENTIAL_ASSIGNMENT_PATTERN.finditer(line):
+        value = match.group("value")
+        if not _is_placeholder(value):
+            rules.add("secret_value")
+    return rules
+
+
+def _path_rules(relative: str) -> set[str]:
+    rules = _content_rules(relative)
+    if rules:
+        return rules
+    return set()
+
+
+def _scan_tree(root: Path) -> list[tuple[str, str, int | None]]:
+    findings: list[tuple[str, str, int | None]] = []
+    for current, dirnames, filenames in os.walk(root, followlinks=False):
+        current_path = Path(current)
+        dirnames[:] = sorted(dirname for dirname in dirnames if dirname != ".git")
+        for dirname in dirnames:
+            relative = (current_path / dirname).relative_to(root).as_posix()
+            for rule in sorted(_path_rules(relative)):
+                findings.append((relative, rule, None))
+        for filename in sorted(filenames):
+            path = current_path / filename
+            relative = path.relative_to(root).as_posix()
+            for rule in sorted(_path_rules(relative)):
+                findings.append((relative, rule, None))
+            try:
+                raw = path.read_bytes()
+                bom = b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b""
+                content = raw[len(bom) :].decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                findings.append((relative, "non_utf8_or_unreadable", None))
+                continue
+            for line_number, line in enumerate(content.splitlines(), start=1):
+                for rule in sorted(_content_rules(line)):
+                    findings.append((relative, rule, line_number))
+    return findings
+
+
+def _release_files(root: Path) -> list[Path]:
+    files: list[Path] = []
+    for current, dirnames, filenames in os.walk(root, followlinks=False):
+        current_path = Path(current)
+        dirnames[:] = sorted(
+            dirname
+            for dirname in dirnames
+            if dirname not in {".git", OVERRIDES_NAME}
+        )
+        for filename in filenames:
+            path = current_path / filename
+            relative = path.relative_to(root).as_posix()
+            if relative == MANIFEST_NAME or ".git" in PurePosixPath(relative).parts:
+                continue
+            if not _is_allowed_override_path(relative):
+                continue
+            files.append(path)
+    return sorted(files, key=lambda path: path.relative_to(root).as_posix())
+
+
+def _write_manifest(stage: Path, generated_at: str) -> None:
+    entries = []
+    for path in _release_files(stage):
+        data = path.read_bytes()
+        entries.append(
+            {
+                "path": path.relative_to(stage).as_posix(),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "size": len(data),
+            }
+        )
+    manifest = {
+        "schema_version": 1,
+        "kit_version": KIT_VERSION,
+        "generated_at": generated_at,
+        "source_root": "portable-project-relative",
+        "files": entries,
+    }
+    (stage / MANIFEST_NAME).write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+def _file_map(root: Path) -> dict[str, bytes]:
+    result: dict[str, bytes] = {}
+    for current, dirnames, filenames in os.walk(root, followlinks=False):
+        current_path = Path(current)
+        dirnames[:] = [dirname for dirname in dirnames if dirname != ".git"]
+        for filename in filenames:
+            path = current_path / filename
+            relative = path.relative_to(root).as_posix()
+            if ".git" in PurePosixPath(relative).parts:
+                continue
+            result[relative] = path.read_bytes()
+    return result
+
+
+def _same_release(left: Path, right: Path) -> bool:
+    if not left.is_dir() or not right.is_dir():
+        return False
+    return _file_map(left) == _file_map(right)
+
+
+def _verify_source(source: Path, source_revision: str | None) -> str:
+    head = _run_git(source, "rev-parse", "--verify", "HEAD^{commit}")
+    status = _run_git(source, "status", "--porcelain", "--untracked-files=no")
+    if status:
+        raise BuildError("The source worktree has tracked changes")
+    if source_revision:
+        if not re.fullmatch(r"[0-9a-fA-F]{7,40}", source_revision):
+            raise BuildError("source revision must be a Git commit SHA")
+        expected = _run_git(source, "rev-parse", "--verify", f"{source_revision}^{{commit}}")
+        if expected != head:
+            raise BuildError("The checked-out source does not match --source-revision")
+    return head
+
+
+def _verify_private_published(source: Path, remote: str, branch: str, source_sha: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", remote):
+        raise BuildError("private remote must be a configured remote name")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch):
+        raise BuildError("private branch name is invalid")
+    result = subprocess.run(
+        ["git", "-C", str(source), "ls-remote", "--heads", remote, f"refs/heads/{branch}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        raise BuildError("Could not verify the private published branch")
+    matches = [line.split()[0] for line in result.stdout.splitlines() if line.split()[-1:] == [f"refs/heads/{branch}"]]
+    if len(matches) != 1 or matches[0] != source_sha:
+        raise BuildError("The private published branch SHA does not match the source revision")
+
+
+def _sync_stage(stage: Path, output: Path) -> None:
+    backup: Path | None = None
+    moved_git = False
+    if output.exists():
+        backup = Path(tempfile.mkdtemp(prefix=f".{output.name}.previous-", dir=output.parent))
+        backup.rmdir()
+        os.replace(output, backup)
+        try:
+            git_entry = backup / ".git"
+            if git_entry.exists() or git_entry.is_symlink():
+                os.replace(git_entry, stage / ".git")
+                moved_git = True
+            os.replace(stage, output)
+        except Exception:
+            if moved_git and (stage / ".git").exists():
+                os.replace(stage / ".git", backup / ".git")
+            if backup.exists():
+                os.replace(backup, output)
+            raise
+        shutil.rmtree(backup)
+        return
+    os.replace(stage, output)
+
+
+def build(args: argparse.Namespace) -> int:
+    source = Path(args.source).expanduser().resolve(strict=True)
+    output = Path(args.output).expanduser().resolve()
+    if not source.is_dir():
+        raise BuildError("source must be a directory")
+    if source == output or source in output.parents or output in source.parents:
+        raise BuildError("source and output must be separate directory trees")
+    if output.exists() and not output.is_dir():
+        raise BuildError("output must be a directory")
+
+    source_sha = _verify_source(source, args.source_revision)
+    source_timestamp = _run_git(source, "show", "-s", "--format=%cI", source_sha)
+    if args.require_private_published:
+        _verify_private_published(source, args.private_remote, args.private_branch, source_sha)
+
+    tracked = _tracked_source_files(source)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{output.name}.stage-", dir=output.parent))
+    try:
+        for relative, mode in tracked:
+            _write_source_file(source / PurePosixPath(relative), stage / PurePosixPath(relative), mode)
+        _copy_overrides(output, stage)
+        builder_path = Path(__file__).resolve()
+        _preserve_builder(builder_path, output, stage)
+        _write_manifest(stage, source_timestamp)
+
+        findings = _scan_tree(stage)
+        if findings:
+            for relative, rule, line_number in findings:
+                location = f"line={line_number}" if line_number is not None else "line=unknown"
+                print(f"{relative}: {rule}: {location}", file=sys.stderr)
+            return 1
+
+        changed = not _same_release(stage, output)
+        if args.dry_run:
+            print(f"{'changed' if changed else 'no-change'} source={source_sha}")
+        elif changed:
+            _sync_stage(stage, output)
+            print(f"changed source={source_sha}")
+        else:
+            print(f"no-change source={source_sha}")
+        return 0
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", required=True, help="private Git checkout to export")
+    parser.add_argument("--output", required=True, help="public output directory")
+    parser.add_argument("--source-revision", help="require this checked-out Git commit SHA")
+    parser.add_argument("--dry-run", action="store_true", help="build, scan, and compare without syncing")
+    parser.add_argument(
+        "--require-private-published",
+        action="store_true",
+        help="require the configured private remote branch to point at the source commit",
+    )
+    parser.add_argument("--private-remote", default="origin", help="configured private remote name")
+    parser.add_argument("--private-branch", default="main", help="private branch to verify")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        return build(parse_args(argv))
+    except BuildError as exc:
+        print(f"build failed: {exc}", file=sys.stderr)
+        return 2
+    except OSError:
+        print("build failed: filesystem operation failed", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

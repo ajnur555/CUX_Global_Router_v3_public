@@ -1,0 +1,321 @@
+"""Rotation sensor and named-agent validation tests; execute on DEV."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'cux-v3' / 'tools'))
+import cux_rotation
+import cux_launch
+
+
+class RotationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.home = self.root / 'codex'
+        self.sessions = self.home / 'sessions' / '2026' / '10'
+        self.sessions.mkdir(parents=True)
+        self.sid = '01234567-89ab-cdef-0123-456789abcdef'
+        self.session_file = self.sessions / f'rollout-{self.sid}.jsonl'
+        self.state = self.root / 'rotation-state'
+
+    def session_request(self, **metrics):
+        return {'session': {'id': self.sid, 'file': str(self.session_file),
+                            'codex_home': str(self.home), **metrics},
+                'rotation_state_dir': str(self.state)}
+
+    def inspect(self, request):
+        return cux_rotation.inspect_rotation(
+            request, environ={'CODEX_THREAD_ID': self.sid, 'CODEX_HOME': str(self.home)})
+
+    def write_records(self, records):
+        self.session_file.write_text(''.join(json.dumps(record) + '\n' for record in records), encoding='utf-8')
+
+    def test_explicit_thresholds_are_independent_and_inclusive(self):
+        result = cux_rotation.inspect_rotation({'session': {'input_tokens': 500000}})
+        self.assertTrue(result['rotation_required'])
+        self.assertEqual(result['rotation']['reasons'], ['latest_step_input_tokens>=500000'])
+        self.assertIsNone(result['rotation']['metrics']['modelsteps'])
+        below = cux_rotation.inspect_rotation({'session': {'input_tokens': 499999}})
+        self.assertFalse(below['rotation_required'])
+        self.assertEqual(below['rotation']['reasons'], [])
+        steps = cux_rotation.inspect_rotation({'session': {'modelsteps': 450}})
+        self.assertEqual(steps['rotation']['reasons'], ['modelsteps>=450'])
+
+    def test_verified_file_metadata_counts_distinct_progress_and_latest_input(self):
+        self.write_records([
+            {'type': 'session_meta', 'payload': {'id': self.sid}},
+            {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {
+                'last_token_usage': {'input_tokens': 21}, 'total_token_usage': {
+                    'input_tokens': 21, 'cached_input_tokens': 0, 'output_tokens': 5,
+                    'reasoning_output_tokens': 2, 'total_tokens': 26}}}},
+            {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {
+                'last_token_usage': {'input_tokens': 21}, 'total_token_usage': {
+                    'input_tokens': 21, 'cached_input_tokens': 0, 'output_tokens': 5,
+                    'reasoning_output_tokens': 2, 'total_tokens': 26}}}},
+            {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {
+                'last_token_usage': {'input_tokens': 37}, 'total_token_usage': {
+                    'input_tokens': 37, 'cached_input_tokens': 0, 'output_tokens': 8,
+                    'reasoning_output_tokens': 3, 'total_tokens': 45}}}},
+        ])
+        request = self.session_request()
+        del request['session']['file']
+        result = self.inspect(request)
+        metrics = result['rotation']['metrics']
+        self.assertEqual(metrics['latest_step_input_tokens'], 37)
+        self.assertEqual(metrics['modelsteps'], 2)
+        self.assertEqual(result['rotation']['coverage']['usage_scan'], 'complete')
+        with patch.object(Path, 'rglob', side_effect=AssertionError('repeat filename walk')):
+            cached = self.inspect(request)
+        self.assertEqual(cached['rotation']['metrics']['modelsteps'], 2)
+
+    def test_rotation_flag_is_sticky_for_verified_session_id(self):
+        self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}}])
+        first = self.inspect(self.session_request(input_tokens=500000))
+        self.assertTrue(first['rotation_required'])
+        (self.state / f'{self.sid}.json').write_text('{broken', encoding='utf-8')
+        later = self.inspect(self.session_request(input_tokens=12))
+        self.assertTrue(later['rotation_required'])
+        self.assertIn('latest_step_input_tokens>=500000', later['rotation']['reasons'])
+
+    def test_requested_old_session_cannot_read_or_cache_against_actual_thread(self):
+        request = self.session_request(input_tokens=500000)
+        different = 'fedcba98-7654-3210-fedc-ba9876543210'
+        with patch.object(cux_rotation, '_state_dir', side_effect=AssertionError('state access')), \
+                patch.object(cux_rotation, '_state_path', side_effect=AssertionError('state path')), \
+                patch.object(cux_rotation, '_load_state', side_effect=AssertionError('state read')), \
+                patch.object(cux_rotation, '_resolve_session', side_effect=AssertionError('session read')):
+            result = cux_rotation.inspect_rotation(
+                request, environ={'CODEX_THREAD_ID': different, 'CODEX_HOME': str(self.home)})
+        self.assertEqual(result['rotation']['coverage']['session_identity'], 'requested_id_mismatch')
+        self.assertIsNone(result['rotation']['metrics']['session_file_bytes'])
+        self.assertTrue(result['rotation_required'])
+
+    def test_large_session_threshold_uses_stat_without_usage_scan(self):
+        self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}}])
+        with self.session_file.open('ab') as stream:
+            stream.truncate(cux_rotation.FILE_LIMIT)
+        with patch.object(cux_rotation, '_scan_usage', side_effect=AssertionError('body scan')):
+            result = self.inspect(self.session_request())
+        self.assertTrue(result['rotation_required'])
+        self.assertEqual(result['rotation']['coverage']['usage_scan'], 'skipped_file_threshold')
+
+    def test_overlong_output_line_is_skipped_across_bounded_calls(self):
+        header = json.dumps({'type': 'session_meta', 'payload': {'id': self.sid}}) + '\n'
+        record = {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {
+            'last_token_usage': {'input_tokens': 4}, 'total_token_usage': {
+                'input_tokens': 4, 'cached_input_tokens': 0, 'output_tokens': 1,
+                'reasoning_output_tokens': 0, 'total_tokens': 5}}}}
+        self.session_file.write_text(header + ('x' * 700000) + '\n' + json.dumps(record) + '\n', encoding='utf-8')
+        result = self.inspect(self.session_request())
+        self.assertEqual(result['rotation']['coverage']['usage_scan'], 'lower_bound')
+        self.assertIsNotNone(result['rotation']['coverage'].get('scanned_bytes'))
+        # A subsequent bounded pass skips the remainder and reaches the next metadata line.
+        result = self.inspect(self.session_request())
+        self.assertEqual(result['rotation']['metrics']['latest_step_input_tokens'], 4)
+
+    def test_usage_scan_catches_up_to_snapshot_eof_in_one_call(self):
+        header = json.dumps({'type': 'session_meta', 'payload': {'id': self.sid}}) + '\n'
+        filler = json.dumps({'type': 'other', 'padding': 'x' * 32000}) + '\n'
+        record = {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {
+            'last_token_usage': {'input_tokens': 19}, 'total_token_usage': {
+                'input_tokens': 19, 'cached_input_tokens': 0, 'output_tokens': 2,
+                'reasoning_output_tokens': 0, 'total_tokens': 21}}}}
+        self.session_file.write_text(header + filler * 24 + json.dumps(record) + '\n', encoding='utf-8')
+
+        result = self.inspect(self.session_request())
+
+        self.assertEqual(result['rotation']['metrics']['modelsteps'], 1)
+        self.assertEqual(result['rotation']['metrics']['latest_step_input_tokens'], 19)
+        self.assertEqual(result['rotation']['coverage']['usage_scan'], 'complete')
+        state = cux_rotation._load_state(self.state / f'{self.sid}.json', self.sid)
+        self.assertEqual(state['offset'], self.session_file.stat().st_size)
+
+    def test_existing_rotation_lock_is_never_probed_or_removed(self):
+        lock = self.state / f'{self.sid}.lock'
+        lock.parent.mkdir(parents=True)
+        lock.write_text('owner-pid', encoding='ascii')
+        with patch.object(cux_rotation.os, 'kill', side_effect=AssertionError('process probe')) as kill:
+            self.assertIsNone(cux_rotation._try_lock(lock))
+        kill.assert_not_called()
+        self.assertEqual(lock.read_text(encoding='ascii'), 'owner-pid')
+
+    def test_stale_scan_snapshot_cannot_clear_concurrent_rotation_latch(self):
+        self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}}])
+        self.state.mkdir(parents=True)
+        state_path = self.state / f'{self.sid}.json'
+        stale = {'session_id': self.sid, 'sticky_rotation_required': False,
+                 'sticky_reasons': [], 'offset': 0, 'steps': 0}
+        state_path.write_text(json.dumps(stale), encoding='utf-8')
+        latched = cux_rotation._latch_reasons(
+            state_path, self.sid, dict(stale), ['latest_step_input_tokens>=500000'])
+        self.assertTrue(latched['sticky_rotation_required'])
+        # Simulate a scan that captured state before the latch, then writes after it.
+        cux_rotation._scan_usage(self.session_file, self.sid, state_path, dict(stale))
+        final_state = cux_rotation._load_state(state_path, self.sid)
+        self.assertTrue(final_state['sticky_rotation_required'])
+        self.assertIn('latest_step_input_tokens>=500000', final_state['sticky_reasons'])
+
+    def test_stale_latch_merges_existing_and_new_reasons(self):
+        self.state.mkdir(parents=True)
+        state_path = self.state / f'{self.sid}.json'
+        existing_reason = 'latest_step_input_tokens>=500000'
+        new_reason = 'modelsteps>=450'
+        persisted = {'session_id': self.sid, 'sticky_rotation_required': True,
+                     'sticky_reasons': [existing_reason]}
+        state_path.write_text(json.dumps(persisted), encoding='utf-8')
+        (self.state / f'{self.sid}.sticky.json').write_text(json.dumps(persisted), encoding='utf-8')
+        stale = {'session_id': self.sid, 'sticky_rotation_required': False,
+                 'sticky_reasons': []}
+        cux_rotation._latch_reasons(state_path, self.sid, stale, [new_reason])
+        final_state = cux_rotation._load_state(state_path, self.sid)
+        self.assertTrue(final_state['sticky_rotation_required'])
+        self.assertEqual(set(final_state['sticky_reasons']), {existing_reason, new_reason})
+
+    def test_file_threshold_and_session_identity_gate(self):
+        self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}}])
+        with self.session_file.open('ab') as stream:
+            stream.truncate(cux_rotation.FILE_LIMIT)
+        result = self.inspect(self.session_request(input_tokens=0, modelsteps=0))
+        self.assertTrue(result['rotation_required'])
+        self.assertIn('session_file_bytes>=500MiB', result['rotation']['reasons'])
+        self.assertEqual(result['rotation']['coverage']['session_identity'], 'verified')
+        wrong = self.session_request()
+        wrong['session']['file'] = str(self.root / f'other-{self.sid}.jsonl')
+        result = self.inspect(wrong)
+        self.assertEqual(result['rotation']['coverage']['session_identity'], 'session_file_identity_mismatch')
+        self.assertEqual(result['rotation']['metrics']['session_file_bytes'], None)
+
+    def test_legacy_180k_reason_recalculates_at_500k_and_preserves_other_reasons_and_progress(self):
+        self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}}])
+        with self.session_file.open('ab') as stream:
+            stream.truncate(cux_rotation.FILE_LIMIT)
+        self.state.mkdir(parents=True)
+        state_path = self.state / f'{self.sid}.json'
+        old_reason = 'latest_step_input_tokens>=180000'
+        new_reason = 'latest_step_input_tokens>=500000'
+        file_reason = 'session_file_bytes>=500MiB'
+        steps_reason = 'modelsteps>=450'
+        saved = {'session_id': self.sid, 'sticky_rotation_required': True,
+                 'sticky_reasons': [old_reason, file_reason, steps_reason],
+                 'steps': 432, 'offset': 123, 'checkpoint_hash': 'keep'}
+        state_path.write_text(json.dumps(saved), encoding='utf-8')
+        (self.state / f'{self.sid}.sticky.json').write_text(json.dumps(saved), encoding='utf-8')
+
+        below = self.inspect(self.session_request(input_tokens=499999, modelsteps=0))
+        self.assertTrue(below['rotation_required'])
+        self.assertEqual(set(below['rotation']['reasons']), {file_reason, steps_reason})
+        migrated = cux_rotation._load_state(state_path, self.sid)
+        self.assertEqual(set(migrated['sticky_reasons']), {file_reason, steps_reason})
+        self.assertTrue(migrated['sticky_rotation_required'])
+        self.assertEqual((migrated['steps'], migrated['offset'], migrated['checkpoint_hash']), (432, 123, 'keep'))
+
+        saved.update(sticky_rotation_required=True,
+                     sticky_reasons=[old_reason, file_reason, steps_reason])
+        state_path.write_text(json.dumps(saved), encoding='utf-8')
+        (self.state / f'{self.sid}.sticky.json').write_text(json.dumps(saved), encoding='utf-8')
+        at_threshold = self.inspect(self.session_request(input_tokens=500000, modelsteps=0))
+        self.assertTrue(at_threshold['rotation_required'])
+        self.assertEqual(set(at_threshold['rotation']['reasons']), {new_reason, file_reason, steps_reason})
+        migrated = cux_rotation._load_state(state_path, self.sid)
+        self.assertEqual(set(migrated['sticky_reasons']), {new_reason, file_reason, steps_reason})
+        self.assertEqual((migrated['steps'], migrated['offset'], migrated['checkpoint_hash']), (432, 123, 'keep'))
+
+    def test_legacy_50mib_reason_migrates_without_clearing_other_reasons_or_progress(self):
+        self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}}])
+        previous_size = 301_624_750
+        with self.session_file.open('ab') as stream:
+            stream.truncate(previous_size)
+        self.state.mkdir(parents=True)
+        state_path = self.state / f'{self.sid}.json'
+        old_reason = 'session_file_bytes>=50MiB'
+        input_reason = 'latest_step_input_tokens>=500000'
+        saved = {'session_id': self.sid, 'sticky_rotation_required': True,
+                 'sticky_reasons': [old_reason], 'steps': 432, 'offset': 123}
+        state_path.write_text(json.dumps(saved), encoding='utf-8')
+        (self.state / f'{self.sid}.sticky.json').write_text(json.dumps(saved), encoding='utf-8')
+        with patch.object(cux_rotation, '_scan_usage', return_value=(
+                {'latest_step_input_tokens': None, 'modelsteps': None},
+                {'usage_scan': 'lower_bound'}, cux_rotation._load_state(state_path, self.sid))):
+            result = self.inspect(self.session_request())
+        migrated = cux_rotation._load_state(state_path, self.sid)
+        self.assertLess(previous_size, 500 * 1024 * 1024)
+        self.assertFalse(result['rotation_required'])
+        self.assertFalse(migrated['sticky_rotation_required'])
+        self.assertEqual(migrated['sticky_reasons'], [])
+        self.assertEqual(migrated['steps'], 432)
+        self.assertEqual(migrated['offset'], 123)
+
+        saved.update(sticky_rotation_required=True,
+                     sticky_reasons=[old_reason, input_reason])
+        state_path.write_text(json.dumps(saved), encoding='utf-8')
+        (self.state / f'{self.sid}.sticky.json').write_text(json.dumps(saved), encoding='utf-8')
+        with patch.object(cux_rotation, '_scan_usage', return_value=(
+                {'latest_step_input_tokens': None, 'modelsteps': None},
+                {'usage_scan': 'lower_bound'}, cux_rotation._load_state(state_path, self.sid))):
+            result = self.inspect(self.session_request(input_tokens=2))
+        self.assertTrue(result['rotation_required'])
+        self.assertEqual(result['rotation']['reasons'], [input_reason])
+
+    def test_previous_260k_and_300mib_reasons_recalculate_at_500k_and_500mib(self):
+        self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}}])
+        with self.session_file.open('ab') as stream:
+            stream.truncate(cux_rotation.FILE_LIMIT - 1)
+        self.state.mkdir(parents=True)
+        state_path = self.state / f'{self.sid}.json'
+        old_input_reason = 'latest_step_input_tokens>=260000'
+        old_file_reason = 'session_file_bytes>=300MiB'
+        new_input_reason = 'latest_step_input_tokens>=500000'
+        new_file_reason = 'session_file_bytes>=500MiB'
+        steps_reason = 'modelsteps>=450'
+        progress = {'steps': 432, 'offset': 123, 'checkpoint_hash': 'keep'}
+        saved = {'session_id': self.sid, 'sticky_rotation_required': True,
+                 'sticky_reasons': [old_input_reason, old_file_reason, steps_reason], **progress}
+        state_path.write_text(json.dumps(saved), encoding='utf-8')
+        sticky_path = self.state / f'{self.sid}.sticky.json'
+        sticky_path.write_text(json.dumps(saved), encoding='utf-8')
+        lock = state_path.with_suffix('.lock')
+        lock.write_text('owned-by-another-scan', encoding='ascii')
+
+        below = self.inspect(self.session_request(input_tokens=499999, modelsteps=0))
+        self.assertTrue(below['rotation_required'])
+        self.assertEqual(below['rotation']['metrics']['session_file_bytes'], cux_rotation.FILE_LIMIT - 1)
+        self.assertEqual(set(below['rotation']['reasons']), {steps_reason})
+        migrated = cux_rotation._load_state(state_path, self.sid)
+        self.assertEqual(migrated['sticky_reasons'], [steps_reason])
+        self.assertTrue(migrated['sticky_rotation_required'])
+        self.assertEqual({key: migrated[key] for key in progress}, progress)
+        self.assertEqual(lock.read_text(encoding='ascii'), 'owned-by-another-scan')
+
+        lock.unlink()
+        with self.session_file.open('ab') as stream:
+            stream.truncate(cux_rotation.FILE_LIMIT)
+        at_threshold = self.inspect(self.session_request(input_tokens=500000, modelsteps=0))
+        self.assertTrue(at_threshold['rotation_required'])
+        self.assertEqual(at_threshold['rotation']['metrics']['session_file_bytes'], cux_rotation.FILE_LIMIT)
+        self.assertEqual(set(at_threshold['rotation']['reasons']), {
+            new_input_reason, new_file_reason, steps_reason,
+        })
+        migrated = cux_rotation._load_state(state_path, self.sid)
+        self.assertEqual(set(migrated['sticky_reasons']), {
+            new_input_reason, new_file_reason, steps_reason,
+        })
+        self.assertEqual({key: migrated[key] for key in progress}, progress)
+        self.assertFalse(lock.exists())
+
+    def test_named_agent_profile_requires_actual_declared_model_and_effort(self):
+        profile = cux_launch.validate_agent_profile('cux_v3_sol_high_worker', 'gpt-6.2-sol', 'high')
+        self.assertEqual(profile['status'], 'validated')
+        self.assertEqual(len(profile['profile_sha256']), 64)
+        with self.assertRaises(cux_launch.RequestError):
+            cux_launch.validate_agent_profile('high', 'gpt-6.2-sol', 'high')
+        with self.assertRaises(cux_launch.RequestError):
+            cux_launch.validate_agent_profile('cux_v3_sol_high_worker', 'gpt-6.2-sol', 'xhigh')
+
+
+if __name__ == '__main__':
+    unittest.main()

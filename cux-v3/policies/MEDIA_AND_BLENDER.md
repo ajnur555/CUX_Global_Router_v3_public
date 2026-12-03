@@ -1,0 +1,9 @@
+# Media and Blender
+
+Image/video routes are selected for the actual task and applicable tool/skill requirements. There is no mandatory external-first chain. Browser AI, Antigravity and Google API calls require a direct user request or separate current-task selection authorization. After authorization verify capability/entitlement/quota; no duplicate fan-out. Preserve originals and perform visual QA.
+
+For Google API media, choose by fresh capability and quota evidence: the currently verified route is billed Vertex AI for Gemini image generation and Veo video generation; AI Studio media must remain unavailable while its quota reports limit 0 / RESOURCE_EXHAUSTED, though AI Studio text may remain enabled. Use current GA Veo ids `veo-3.1-fast-generate-001` or `veo-3.1-generate-001`, not deprecated preview ids.
+
+Every media capability needs its own smoke. Preserve originals, use copies, log prompt/references/settings/provider/model/mode/attempt/result/feedback, and perform visual QA. Unknown entitlement, auth, quota or billing state stops only that route and triggers the next confirmed fallback; purchasing credits, enabling auto top-up or upgrading a plan still requires separate action-time confirmation.
+
+Blender capability is machine-scoped and must be read from the installed registry. On a matching machine, use only the explicitly verified capabilities; everything else stays pending. A clear standardized procedure with verified special-tool access may use Astra Low/Medium; complex multi-step or ambiguous work may use Astra High/XHigh; Astra Max is allowed only for critical work with a documented reason that lower effort is insufficient. Coordinator may remain Sol. Browser AI is not a Blender operator. Sol may prepare Blender Python, but execution and visual verification require an agent with verified Blender access.

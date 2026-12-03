@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CUX approved Antigravity CLI preflight",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "provider", "execution_owner", "machine_id", "timestamp", "model",
+    "capability", "scope_verified", "official_cli_verified",
+    "selected_model_available", "capability_verified", "auth_verified",
+    "included_or_prepaid_entitlement_verified", "quota_not_blocked",
+    "approved_project_workspace_verified",
+    "full_unfiltered_project_access_authorized",
+    "non_sensitive_non_high_stakes", "sandbox_plan_json_verified"
+  ],
+  "properties": {
+    "provider": {"const": "antigravity_cli"},
+    "execution_owner": {"const": "current_task_main"},
+    "machine_id": {"type": "string", "pattern": "^[a-f0-9]{24}$"},
+    "timestamp": {"type": "string", "format": "date-time"},
+    "model": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{1,100}$"},
+    "capability": {"enum": ["text_proposal", "code_proposal", "review_proposal", "research_proposal"]},
+    "scope_verified": {"const": true},
+    "official_cli_verified": {"const": true},
+    "selected_model_available": {"const": true},
+    "capability_verified": {"const": true},
+    "auth_verified": {"const": true},
+    "included_or_prepaid_entitlement_verified": {"const": true},
+    "quota_not_blocked": {"const": true},
+    "approved_project_workspace_verified": {"const": true},
+    "full_unfiltered_project_access_authorized": {"const": true},
+    "non_sensitive_non_high_stakes": {"const": true},
+    "sandbox_plan_json_verified": {"const": true}
+  }
+}

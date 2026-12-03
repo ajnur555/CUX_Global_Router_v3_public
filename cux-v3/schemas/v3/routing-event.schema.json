@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CUX 3 legacy de-identified routing event (read-only)",
+  "type": "object",
+  "required": ["schema_version", "event_id", "machine_id", "timestamp", "task_signature", "task_class", "coordinator_profile", "outcome", "retries", "quality_score"],
+  "properties": {
+    "schema_version": {"const": 3},
+    "event_id": {"type": "string", "pattern": "^[a-f0-9-]{8,64}$"},
+    "machine_id": {"type": "string", "pattern": "^[a-f0-9]{24}$"},
+    "timestamp": {"type": "string", "format": "date-time"},
+    "task_signature": {"type": "string", "pattern": "^[a-z0-9_.-]{2,80}$"},
+    "task_class": {"enum": ["simple", "bulk", "standard", "complex", "long", "ambiguous", "high_risk", "critical"]},
+    "coordinator_profile": {"type": "string", "pattern": "^(adequate_current_main|cux_v3_[a-z0-9_]{3,80})$"},
+    "worker_profiles": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+    "provider": {"type": ["string", "null"]},
+    "mode": {"type": ["string", "null"]},
+    "capability_verified_at": {"type": ["string", "null"]},
+    "outcome": {"enum": ["success", "partial", "failure", "blocked"]},
+    "retries": {"type": "integer", "minimum": 0, "maximum": 20},
+    "tests_passed": {"type": ["boolean", "null"]},
+    "quality_score": {"type": "integer", "minimum": 1, "maximum": 5},
+    "failure_code": {"type": ["string", "null"]},
+    "fallback_profile": {"type": ["string", "null"]}
+  },
+  "additionalProperties": false
+}

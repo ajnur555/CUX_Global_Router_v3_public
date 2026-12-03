@@ -1,0 +1,1393 @@
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cux-v3/tools"))
+import cux_artifacts as artifacts
+import cux_handoff as handoff
+
+
+SOURCE = "11111111-1111-4111-8111-111111111111"
+SUCCESSOR = "22222222-2222-4222-8222-222222222222"
+OTHER = "33333333-3333-4333-8333-333333333333"
+THIRD = "44444444-4444-4444-8444-444444444444"
+PROJECT = "project-alpha"
+
+
+def windows_os_proxy():
+    return types.SimpleNamespace(**{**vars(os), 'name': 'nt'})
+
+
+class FakeWindowsApi:
+    def __init__(self, known_local, *, family=None, reparse_paths=()):
+        self.known_local = str(known_local)
+        self.family = family
+        self.reparse_paths = {Path(path) for path in reparse_paths}
+        self.closed = []
+
+    def known_local_app_data(self):
+        return self.known_local
+
+    def process_parent_map(self):
+        return {700: 701, 701: 0}
+
+    def open_process(self, pid):
+        return pid
+
+    def process_creation_time(self, handle):
+        return {700: 300, 701: 200}[handle]
+
+    def package_family_name(self, handle):
+        return self.family if handle == 701 else None
+
+    def close_handle(self, handle):
+        self.closed.append(handle)
+
+    def is_reparse_point(self, path):
+        return Path(path) in self.reparse_paths
+
+
+def prepare_request(**overrides):
+    request = {
+        "action": "prepare",
+        "source_thread_id": SOURCE,
+        "project_id": PROJECT,
+        "source_title": "CUX session v1.1",
+        "goal": "Implement safe session succession.",
+        "status": "Helper implementation in progress.",
+        "active_dev_assignments": [],
+        "evidence_hashes": ["a" * 64],
+        "next_action": "Run the scoped DEV checks and inspect cleanup receipts.",
+        "user_constraints": ["Do not create chats from this helper."],
+        "non_goals": ["No provider calls or publication."],
+        "exact_checkout": "C:\\workspaces\\source-repo @ abc123",
+        "changed_files": ["cux-v3/tools/cux_handoff.py", "tests/test_cux_handoff.py"],
+        "dirty_state": "Only these two task-owned files are changed.",
+        "clean_checkpoint": True,
+        "cleanup_confirmed": True,
+        "active_subagents": 0,
+        "pending_operations": [],
+        "admission_closed": True,
+        "main_current_context_reviewed": True,
+        "work_inventory_complete": True,
+        "drain_evidence_ref": "task-ledger-sha256-" + "b" * 64,
+        "drain_status": "complete",
+        "open_started_work": [],
+        "completed_work": ["Implemented helper changes; evidence sha256:" + "a" * 64],
+        "unstarted_backlog": ["No started work remains; carry only explicitly unstarted follow-up."],
+        "project_connection": "not_connected",
+        "canonical_direction": "",
+        "project_readback_confirmed": False,
+        "project_readback_ref": "",
+    }
+    request.update(overrides)
+    return request
+
+
+def transition(action, **extra):
+    return {"action": action, "source_thread_id": SOURCE, **extra}
+
+
+def drained_transition(action, **extra):
+    defaults = {
+        "clean_checkpoint": True,
+        "cleanup_confirmed": True,
+        "active_subagents": 0,
+        "pending_operations": [],
+        "admission_closed": True,
+        "main_current_context_reviewed": True,
+        "work_inventory_complete": True,
+        "drain_evidence_ref": "task-ledger-sha256-" + "b" * 64,
+        "drain_status": "complete",
+        "active_dev_assignments": [],
+        "open_started_work": [],
+        "completed_work": ["Implemented helper changes; evidence sha256:" + "a" * 64],
+        "unstarted_backlog": ["No started work remains; carry only explicitly unstarted follow-up."],
+    }
+    defaults.update(extra)
+    return transition(action, **defaults)
+
+
+def successor_access_preflight(direction="main -> project", **overrides):
+    result = {
+        "project_id": PROJECT,
+        "canonical_direction": direction,
+        "access_mode": "existing_credential",
+        "access_evidence_ref": "access-evidence:owner-readback-17",
+        "continuation_evidence_ref": "continuation-evidence:approval-17",
+    }
+    result.update(overrides)
+    return result
+
+
+class HandoffTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.base = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def call(self, request):
+        runtime_id = SUCCESSOR if request.get("action") in {"accept_ownership", "bootstrap_status"} else request.get("source_thread_id", SOURCE)
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": runtime_id}):
+            return handoff.handle(request, root_override=self.base)
+
+    def checkpoint_hash(self):
+        receipt = json.loads((self.base / SOURCE / "CREATION-RECEIPT.json").read_text(encoding="utf-8"))
+        return receipt["handoff_sha256"]
+
+    def release(self, **overrides):
+        data = {
+            "checkpoint_sha256": self.checkpoint_hash(),
+            "successor_thread_id": SUCCESSOR,
+            "project_id": PROJECT,
+        }
+        data.update(overrides)
+        return self.call(drained_transition("release_ownership", **data))
+
+    def accept(self, **overrides):
+        receipt = json.loads((self.base / SOURCE / "CREATION-RECEIPT.json").read_text(encoding="utf-8"))
+        release = receipt.get("ownership_release") or {}
+        data = {
+            "successor_thread_id": SUCCESSOR,
+            "project_id": PROJECT,
+            "release_id": release.get("release_id", "44444444-4444-4444-8444-444444444444"),
+            "handoff_sha256": receipt.get("handoff_sha256", "a" * 64),
+        }
+        data.update(overrides)
+        return self.call(transition("accept_ownership", **data))
+
+    def bootstrap_request(self, **overrides):
+        receipt = json.loads((self.base / SOURCE / "CREATION-RECEIPT.json").read_text(encoding="utf-8"))
+        data = {
+            "successor_thread_id": SUCCESSOR,
+            "project_id": PROJECT,
+            "operation_id": receipt["operation_id"],
+            "handoff_sha256": receipt["handoff_sha256"],
+        }
+        data.update(overrides)
+        return transition("bootstrap_status", **data)
+
+    def create_successor(self):
+        self.call(prepare_request())
+        self.call(drained_transition("mark_pending_creation"))
+        return self.call(transition(
+            "record_created", successor_thread_id=SUCCESSOR,
+            successor_id_kind="thread_id", project_id=PROJECT,
+            tool_ref="confirmed-successor-readback",
+        ))
+
+    def test_version_increment_is_single_trailing_suffix(self):
+        self.assertEqual(handoff.next_successor_title("CUX session v1.1"), "CUX session v1.2")
+        self.assertEqual(handoff.next_successor_title("CUX session"), "CUX session v1.1")
+        self.assertEqual(handoff.next_successor_title("CUX v1.2 notes"), "CUX v1.2 notes v1.1")
+
+    def test_stale_version_constraints_filter_numerically_and_keep_unrelated_text(self):
+        self.assertEqual(
+            handoff._filter_stale_version_constraints(
+                [
+                    "Сохранить права v1.9",
+                    "Сохранить права v1.10",
+                    "Права v1.11 сохранить.",
+                    "Keep the v1.9 rollout note for context.",
+                    "Keep this unversioned constraint.",
+                ],
+                "CUX session v1.10",
+            ),
+            [
+                "Сохранить права v1.10",
+                "Права v1.11 сохранить.",
+                "Keep the v1.9 rollout note for context.",
+                "Keep this unversioned constraint.",
+            ],
+        )
+        self.assertEqual(
+            handoff._filter_stale_version_constraints(["Сохранить права v1.1"], "CUX session"),
+            ["Сохранить права v1.1"],
+        )
+        self.assertEqual(
+            handoff._filter_stale_version_constraints(["Сохранить права v1.1"], "CUX session v1.2"),
+            [],
+        )
+
+    def test_all_stale_version_constraints_render_and_refresh_as_empty(self):
+        stale = ["Сохранить права v1.1"]
+        self.call(prepare_request(source_title="CUX session v1.2", user_constraints=stale))
+        handoff_path = self.base / SOURCE / "HANDOFF.md"
+        body = handoff_path.read_text(encoding="utf-8")
+        self.assertIn("## User constraints\n- (none supplied)", body)
+        self.assertNotIn(stale[0], body)
+
+        self.call(prepare_request(
+            action="refresh_checkpoint",
+            source_title="CUX session v1.2",
+            status="Refreshed with only stale version constraints.",
+            user_constraints=stale,
+        ))
+        refreshed_body = handoff_path.read_text(encoding="utf-8")
+        self.assertIn("## User constraints\n- (none supplied)", refreshed_body)
+        self.assertNotIn(stale[0], refreshed_body)
+
+    def test_request_path_accepts_cux_root_redirect_within_localappdata(self):
+        local = self.base / "local"
+        package_cache = local / "Packages" / "OpenAI.Codex" / "LocalCache" / "Local"
+        redirected_cux = package_cache / "CUX"
+        (redirected_cux / "tasks").mkdir(parents=True)
+        lexical_cux = local / "CUX"
+        local.mkdir(exist_ok=True)
+        try:
+            lexical_cux.symlink_to(redirected_cux, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlink creation unavailable: {exc}")
+        lexical_request = lexical_cux / "tasks" / "request.json"
+        self.assertEqual(
+            handoff._validate_request_file(lexical_request, local_app_data=str(local)),
+            lexical_request.resolve(),
+        )
+
+    def test_request_path_accepts_ordinary_local_cux_tasks_directory(self):
+        local = self.base / "local"
+        request_path = local / "CUX" / "tasks" / "request.json"
+        request_path.parent.mkdir(parents=True)
+        self.assertEqual(
+            handoff._validate_request_file(request_path, local_app_data=str(local)),
+            request_path.resolve(),
+        )
+
+    def test_request_path_rejects_cux_root_redirect_outside_localappdata(self):
+        local = self.base / "local"
+        outside_cux = self.base / "outside" / "CUX"
+        (outside_cux / "tasks").mkdir(parents=True)
+        local.mkdir()
+        try:
+            (local / "CUX").symlink_to(outside_cux, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlink creation unavailable: {exc}")
+        with self.assertRaises(handoff.HandoffError):
+            handoff._validate_request_file(local / "CUX" / "tasks" / "request.json", local_app_data=str(local))
+
+    def test_request_path_accepts_only_exact_codex_private_tasks_root(self):
+        local = self.base / "local"
+        private_tasks = (
+            local / "Packages" / artifacts._CODEX_PACKAGE_FAMILY_NAME
+            / "LocalCache" / "Local" / "CUX" / "tasks"
+        )
+        request_path = private_tasks / "task-1" / "stage-1" / "request.json"
+        request_path.parent.mkdir(parents=True)
+        api = FakeWindowsApi(local, family=artifacts._CODEX_PACKAGE_FAMILY_NAME)
+        with patch.object(handoff, "os", windows_os_proxy()), \
+                patch.object(artifacts, "_is_windows", return_value=True), \
+                patch.object(artifacts, "_get_windows_api", return_value=api), \
+                patch.object(artifacts.os, "getpid", return_value=700):
+            self.assertEqual(
+                handoff._validate_request_file(request_path, local_app_data=str(local)),
+                request_path.resolve(),
+            )
+            for rejected in (
+                local / "CUXevil" / "tasks" / "request.json",
+                local / "CUX" / "tasks-sibling" / "request.json",
+                local / "CUX" / "Handoffs" / SOURCE / "request.json",
+            ):
+                with self.subTest(path=str(rejected)), self.assertRaises(handoff.HandoffError):
+                    handoff._validate_request_file(rejected, local_app_data=str(local))
+            with self.assertRaises(artifacts.ArtifactPathError):
+                artifacts.validate_artifact_path(
+                    local / "OtherPanel" / "Handoffs" / SOURCE / "request.json",
+                    local_app_data=str(local),
+                )
+        self.assertEqual(api.closed, [700, 701] * 5)
+
+    def test_private_root_resolver_rejects_unlisted_root_names(self):
+        for root_kind in ("CUX/tasks", "handoffs", ("CUX", "tasks")):
+            with self.subTest(root_kind=root_kind), self.assertRaises(artifacts.ArtifactPathError):
+                artifacts._resolve_allowlisted_artifact_root(root_kind, local_app_data=str(self.base))
+
+    def test_verified_codex_redirects_preserve_exact_relative_path(self):
+        local = self.base / "local"
+        nominal = local / "CUX" / "Handoffs"
+        private = (local / "Packages" / artifacts._CODEX_PACKAGE_FAMILY_NAME
+                   / "LocalCache" / "Local" / "CUX" / "Handoffs")
+        real_resolve = artifacts._resolve_path
+        for redirect_at in (nominal, nominal / SOURCE):
+            api = FakeWindowsApi(local, family=artifacts._CODEX_PACKAGE_FAMILY_NAME)
+
+            def resolve(path):
+                path = Path(path)
+                relative = artifacts._path_is_lexically_beneath(path, redirect_at)
+                if relative is not None:
+                    target = private if redirect_at == nominal else private / SOURCE
+                    return target.joinpath(*relative.parts)
+                return real_resolve(path)
+
+            with self.subTest(redirect_at=str(redirect_at)), \
+                    patch.dict(os.environ, {"LOCALAPPDATA": str(local)}), \
+                    patch.object(handoff, "os", windows_os_proxy()), \
+                    patch.object(artifacts, "_is_windows", return_value=True), \
+                    patch.object(artifacts, "_get_windows_api", return_value=api), \
+                    patch.object(artifacts.os, "getpid", return_value=700), \
+                    patch.object(artifacts, "_resolve_path", side_effect=resolve):
+                self.assertEqual(handoff._windows_handoff_root(SOURCE), private / SOURCE)
+                self.assertEqual(handoff._safe_root(nominal / SOURCE), private / SOURCE)
+                self.assertEqual(artifacts._validate_allowlisted_artifact_path(
+                    nominal / SOURCE / "HANDOFF.md", root_kind="cux_handoffs",
+                    local_app_data=str(local)), private / SOURCE / "HANDOFF.md")
+            self.assertTrue(api.closed)
+            self.assertEqual(api.closed, [700, 701] * (len(api.closed) // 2))
+
+    def test_verified_codex_existing_nominal_data_is_not_relocated(self):
+        local = self.base / "local"
+        nominal = local / "CUX" / "Handoffs" / SOURCE
+        nominal.mkdir(parents=True)
+        (nominal / "HANDOFF.md").write_text("existing", encoding="utf-8")
+        api = FakeWindowsApi(local, family=artifacts._CODEX_PACKAGE_FAMILY_NAME)
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}), \
+                patch.object(handoff, "os", windows_os_proxy()), \
+                patch.object(artifacts, "_is_windows", return_value=True), \
+                patch.object(artifacts, "_get_windows_api", return_value=api), \
+                patch.object(artifacts.os, "getpid", return_value=700):
+            self.assertEqual(handoff._windows_handoff_root(SOURCE), nominal)
+            self.assertEqual(handoff._safe_root(nominal), nominal)
+            private = (local / "Packages" / artifacts._CODEX_PACKAGE_FAMILY_NAME
+                       / "LocalCache" / "Local" / "CUX" / "Handoffs" / SOURCE)
+            self.assertEqual(handoff._safe_root(private), private)
+        self.assertEqual((nominal / "HANDOFF.md").read_text(encoding="utf-8"), "existing")
+        self.assertTrue(api.closed)
+        self.assertEqual(api.closed, [700, 701] * (len(api.closed) // 2))
+
+    def test_redirected_parent_keeps_existing_nominal_handoff(self):
+        local = self.base / "local"
+        nominal = local / "CUX" / "Handoffs"
+        private = (local / "Packages" / artifacts._CODEX_PACKAGE_FAMILY_NAME
+                   / "LocalCache" / "Local" / "CUX" / "Handoffs")
+        receipt = nominal / SOURCE / "CREATION-RECEIPT.json"
+        receipt.parent.mkdir(parents=True)
+        receipt.write_text('{"state":"existing"}', encoding="utf-8")
+        api = FakeWindowsApi(local, family=artifacts._CODEX_PACKAGE_FAMILY_NAME)
+        real_resolve = artifacts._resolve_path
+
+        def resolve(path):
+            path = Path(path)
+            return private if path == nominal else real_resolve(path)
+
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}), \
+                patch.object(handoff, "os", windows_os_proxy()), \
+                patch.object(artifacts, "_is_windows", return_value=True), \
+                patch.object(artifacts, "_get_windows_api", return_value=api), \
+                patch.object(artifacts.os, "getpid", return_value=700), \
+                patch.object(artifacts, "_resolve_path", side_effect=resolve):
+            root = handoff._windows_handoff_root(SOURCE)
+            self.assertEqual(root, nominal / SOURCE)
+            self.assertEqual((root / receipt.name).read_text(encoding="utf-8"), '{"state":"existing"}')
+        self.assertFalse((private / SOURCE).exists())
+        self.assertEqual(receipt.read_text(encoding="utf-8"), '{"state":"existing"}')
+
+    def test_tasks_root_redirect_accepts_exact_codex_private_path(self):
+        local = self.base / "local"
+        nominal = local / "CUX" / "tasks"
+        private = (local / "Packages" / artifacts._CODEX_PACKAGE_FAMILY_NAME
+                   / "LocalCache" / "Local" / "CUX" / "tasks")
+        api = FakeWindowsApi(local, family=artifacts._CODEX_PACKAGE_FAMILY_NAME)
+        real_resolve = artifacts._resolve_path
+
+        def resolve(path):
+            path = Path(path)
+            relative = artifacts._path_is_lexically_beneath(path, nominal)
+            return private.joinpath(*relative.parts) if relative is not None else real_resolve(path)
+
+        with patch.object(artifacts, "_is_windows", return_value=True), \
+                patch.object(artifacts, "_get_windows_api", return_value=api), \
+                patch.object(artifacts.os, "getpid", return_value=700), \
+                patch.object(artifacts, "_resolve_path", side_effect=resolve):
+            self.assertEqual(artifacts._resolve_allowlisted_artifact_root(
+                "cux_tasks", local_app_data=str(local)), private)
+            self.assertEqual(handoff._validate_request_file(
+                nominal / "task" / "request.json", local_app_data=str(local)),
+                private / "task" / "request.json")
+        self.assertEqual(api.closed, [700, 701] * 2)
+
+    def test_private_root_rejects_other_redirects_and_tail_changes_before_io(self):
+        local = self.base / "local"
+        nominal = local / "CUX" / "Handoffs"
+        private = (local / "Packages" / artifacts._CODEX_PACKAGE_FAMILY_NAME
+                   / "LocalCache" / "Local" / "CUX" / "Handoffs")
+        real_resolve = artifacts._resolve_path
+        cases = ((nominal, local / "elsewhere" / "Handoffs"),
+                 (nominal, local / "Packages" / "Other.App_family" / "LocalCache" / "Local"
+                  / "CUX" / "Handoffs"),
+                 (nominal / SOURCE, private / OTHER))
+        for source, target in cases:
+            api = FakeWindowsApi(local, family=artifacts._CODEX_PACKAGE_FAMILY_NAME)
+
+            def resolve(path):
+                path = Path(path)
+                relative = artifacts._path_is_lexically_beneath(path, source)
+                return target.joinpath(*relative.parts) if relative is not None else real_resolve(path)
+
+            with self.subTest(target=str(target)), \
+                    patch.dict(os.environ, {"LOCALAPPDATA": str(local)}), \
+                    patch.object(handoff, "os", windows_os_proxy()), \
+                    patch.object(artifacts, "_is_windows", return_value=True), \
+                    patch.object(artifacts, "_get_windows_api", return_value=api), \
+                    patch.object(artifacts.os, "getpid", return_value=700), \
+                    patch.object(artifacts, "_resolve_path", side_effect=resolve), \
+                    patch.object(Path, "mkdir", side_effect=AssertionError("write before guard")) as mkdir, \
+                    patch.object(Path, "open", side_effect=AssertionError("open before guard")) as opened:
+                with self.assertRaises(handoff.HandoffError):
+                    handoff._windows_handoff_root(SOURCE)
+                mkdir.assert_not_called()
+                opened.assert_not_called()
+            self.assertTrue(api.closed)
+            self.assertEqual(api.closed, [700, 701] * (len(api.closed) // 2))
+
+    def test_request_path_blocks_syncedfolder_and_file_read_before_open(self):
+        local = self.base / "SyncedFolder" / "local"
+        request_path = local / "CUX" / "tasks" / "request.json"
+        with patch.object(artifacts, "_is_windows", return_value=False):
+            with self.assertRaises(handoff.HandoffError):
+                handoff._validate_request_file(request_path, local_app_data=str(local))
+
+        ordinary_local = self.base / "ordinary-local"
+        sibling_path = ordinary_local / "CUX" / "tasks-sibling" / "request.json"
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(ordinary_local)}), \
+                patch.object(handoff, "os", windows_os_proxy()), \
+                patch.object(artifacts, "_is_windows", return_value=False), \
+                patch.object(Path, "open", side_effect=AssertionError("request read before path guard")):
+            with self.assertRaises(handoff.HandoffError):
+                handoff._read_request(argparse.Namespace(request_file=str(sibling_path), stdin=False))
+
+    def test_durable_handoff_root_uses_only_verified_codex_private_equivalent(self):
+        local = self.base / "local"
+        expected = (
+            local / "CUX" / "Handoffs" / SOURCE
+        )
+        api = FakeWindowsApi(local, family=artifacts._CODEX_PACKAGE_FAMILY_NAME)
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}), \
+                patch.object(handoff, "os", windows_os_proxy()), \
+                patch.object(artifacts, "_is_windows", return_value=True), \
+                patch.object(artifacts, "_get_windows_api", return_value=api), \
+                patch.object(artifacts.os, "getpid", return_value=700):
+            self.assertEqual(handoff._windows_handoff_root(SOURCE), expected)
+        self.assertEqual(api.closed, [700, 701])
+
+        ordinary_api = FakeWindowsApi(local)
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}), \
+                patch.object(handoff, "os", windows_os_proxy()), \
+                patch.object(artifacts, "_is_windows", return_value=True), \
+                patch.object(artifacts, "_get_windows_api", return_value=ordinary_api), \
+                patch.object(artifacts.os, "getpid", return_value=700):
+            self.assertEqual(
+                handoff._windows_handoff_root(SOURCE),
+                local / "CUX" / "Handoffs" / SOURCE,
+            )
+
+    def test_durable_handoff_root_blocks_foreign_package_and_reparse_before_write(self):
+        local = self.base / "local"
+        private_root = (
+            local / "Packages" / artifacts._CODEX_PACKAGE_FAMILY_NAME / "LocalCache" / "Local"
+            / "CUX" / "Handoffs"
+        )
+        cases = (
+            FakeWindowsApi(local, family="Foreign.App_1234567890abc"),
+            FakeWindowsApi(
+                local,
+                family=artifacts._CODEX_PACKAGE_FAMILY_NAME,
+                reparse_paths=(local / "CUX" / "Handoffs" / SOURCE,),
+            ),
+        )
+        for api in cases:
+            with self.subTest(family=api.family, reparse=bool(api.reparse_paths)), \
+                    patch.dict(os.environ, {"LOCALAPPDATA": str(local), "CODEX_THREAD_ID": SOURCE}), \
+                    patch.object(handoff, "os", windows_os_proxy()), \
+                    patch.object(artifacts, "_is_windows", return_value=True), \
+                    patch.object(artifacts, "_get_windows_api", return_value=api), \
+                    patch.object(artifacts.os, "getpid", return_value=700), \
+                    patch.object(Path, "mkdir", side_effect=AssertionError("handoff write before root guard")) as mkdir:
+                with self.assertRaises(handoff.HandoffError):
+                    handoff.handle(prepare_request(), root_override=None)
+                mkdir.assert_not_called()
+                self.assertFalse((private_root / SOURCE).exists())
+            self.assertTrue(api.closed)
+            self.assertEqual(api.closed, [700, 701] * (len(api.closed) // 2))
+
+    def test_safe_root_rejects_non_uuid_or_nested_handoff_roots(self):
+        local = self.base / "local"
+        handoffs = (
+            local / "Packages" / artifacts._CODEX_PACKAGE_FAMILY_NAME / "LocalCache" / "Local"
+            / "CUX" / "Handoffs"
+        )
+        api = FakeWindowsApi(local, family=artifacts._CODEX_PACKAGE_FAMILY_NAME)
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}), \
+                patch.object(handoff, "os", windows_os_proxy()), \
+                patch.object(artifacts, "_is_windows", return_value=True), \
+                patch.object(artifacts, "_get_windows_api", return_value=api), \
+                patch.object(artifacts.os, "getpid", return_value=700):
+            for rejected in (handoffs / "not-a-uuid", handoffs / "nested" / SOURCE):
+                with self.subTest(path=str(rejected)), self.assertRaises(handoff.HandoffError):
+                    handoff._safe_root(rejected)
+
+    def test_prepare_is_idempotent_for_identical_bytes_and_rejects_mismatch(self):
+        first = self.call(prepare_request())
+        second = self.call(prepare_request())
+        self.assertFalse(first["idempotent"])
+        self.assertTrue(second["idempotent"])
+        body = (self.base / SOURCE / "HANDOFF.md").read_bytes()
+        self.assertLessEqual(len(body.decode("utf-8")), handoff.MAX_HANDOFF_CHARS)
+        self.assertEqual(hashlib.sha256(body).hexdigest(), first["handoff_sha256"])
+        with self.assertRaisesRegex(handoff.HandoffError, "different bytes"):
+            self.call(prepare_request(goal="A changed goal must not reset the checkpoint."))
+
+    def test_prepare_reuse_rejects_checkpoint_byte_tampering(self):
+        self.call(prepare_request())
+        checkpoint = self.base / SOURCE / "HANDOFF.md"
+        checkpoint.write_bytes(checkpoint.read_bytes() + b"\nchanged\n")
+        with self.assertRaisesRegex(handoff.HandoffError, "hash does not match"):
+            self.call(prepare_request())
+
+    def test_transition_tampering_blocks_created_and_archive_receipts(self):
+        self.call(prepare_request())
+        self.call(transition(
+            "mark_pending_creation", **{key: prepare_request()[key] for key in (
+                "clean_checkpoint", "cleanup_confirmed", "active_subagents", "pending_operations",
+                "admission_closed", "main_current_context_reviewed", "work_inventory_complete",
+                "drain_evidence_ref", "drain_status", "active_dev_assignments", "open_started_work",
+                "completed_work", "unstarted_backlog",
+            )},
+        ))
+        root = self.base / SOURCE
+        checkpoint = root / "HANDOFF.md"
+        receipt_path = root / "CREATION-RECEIPT.json"
+        checkpoint.write_bytes(checkpoint.read_bytes() + b"tampered")
+        receipt_before = receipt_path.read_bytes()
+        for request in (
+            transition("record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id", project_id=PROJECT, tool_ref="tool-result"),
+            transition("record_archived", archived_thread_id=SOURCE, tool_ref="archive-result", release_id="44444444-4444-4444-8444-444444444444"),
+            transition("status"),
+        ):
+            with self.assertRaisesRegex(handoff.HandoffError, "hash does not match"):
+                self.call(request)
+            self.assertEqual(receipt_path.read_bytes(), receipt_before)
+
+    def test_transition_rejects_receipt_source_identity_mismatch(self):
+        self.call(prepare_request())
+        receipt_path = self.base / SOURCE / "CREATION-RECEIPT.json"
+        receipt_before = receipt_path.read_bytes()
+        receipt = json.loads(receipt_before.decode("utf-8"))
+        receipt["source_thread_id"] = OTHER
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        tampered_receipt = receipt_path.read_bytes()
+        with self.assertRaisesRegex(handoff.HandoffError, "source identity"):
+            self.call(transition("status"))
+        self.assertEqual(receipt_path.read_bytes(), tampered_receipt)
+
+    def test_pending_creation_requires_all_readiness_assertions(self):
+        self.call(prepare_request())
+        with self.assertRaisesRegex(handoff.HandoffError, "missing request fields"):
+            self.call(transition(
+                "mark_pending_creation", clean_checkpoint=True, cleanup_confirmed=True,
+                active_subagents=0, pending_operations=[],
+            ))
+        incomplete = transition(
+            "mark_pending_creation", clean_checkpoint=True, cleanup_confirmed=False,
+            active_subagents=0, pending_operations=[], admission_closed=True,
+            main_current_context_reviewed=True, work_inventory_complete=True,
+            drain_evidence_ref="task-ledger-sha256-" + "b" * 64,
+            drain_status="complete", active_dev_assignments=[], open_started_work=[],
+            completed_work=[], unstarted_backlog=[],
+        )
+        with self.assertRaisesRegex(handoff.HandoffError, "cleanup_confirmed"):
+            self.call(incomplete)
+        with self.assertRaisesRegex(handoff.HandoffError, "clean_checkpoint"):
+            self.call(transition(
+                "mark_pending_creation", clean_checkpoint=1, cleanup_confirmed=True,
+                active_subagents=0, pending_operations=[], admission_closed=True,
+                main_current_context_reviewed=True, work_inventory_complete=True,
+                drain_evidence_ref="task-ledger-sha256-" + "b" * 64,
+                drain_status="complete", active_dev_assignments=[], open_started_work=[],
+                completed_work=[], unstarted_backlog=[],
+            ))
+        with self.assertRaisesRegex(handoff.HandoffError, "main_current_context_reviewed must be true"):
+            self.call(drained_transition("mark_pending_creation", main_current_context_reviewed=False))
+        with self.assertRaisesRegex(handoff.HandoffError, "drain_evidence_ref"):
+            self.call(drained_transition("mark_pending_creation", drain_evidence_ref=""))
+        pending = drained_transition("mark_pending_creation")
+        self.assertEqual(self.call(pending)["status"], "pending_creation")
+        with self.assertRaisesRegex(handoff.HandoffError, "already pending"):
+            self.call(pending)
+
+    def test_rotation_pending_or_unknown_inventory_cannot_create_successor(self):
+        self.call(prepare_request(
+            drain_status="rotation_pending",
+            open_started_work=["Accepted review is still running; finish it before succession."],
+        ))
+        with self.assertRaisesRegex(handoff.HandoffError, "drain_status must be complete"):
+            self.call(drained_transition(
+                "mark_pending_creation", drain_status="rotation_pending",
+                open_started_work=["Accepted review is still running; finish it before succession."],
+            ))
+        self.call(prepare_request(
+            source_thread_id=OTHER,
+            work_inventory_complete=False,
+            drain_status="rotation_pending",
+            open_started_work=[],
+        ))
+        with self.assertRaisesRegex(handoff.HandoffError, "unknown is not zero"):
+            self.call(drained_transition(
+                "mark_pending_creation", work_inventory_complete=False,
+                drain_status="rotation_pending", source_thread_id=OTHER,
+            ))
+        self.call(prepare_request(
+            source_thread_id=THIRD,
+            active_dev_assignments=["Already accepted DEV assignment remains open."],
+        ))
+        with self.assertRaisesRegex(handoff.HandoffError, "active_dev_assignments must be empty"):
+            self.call(drained_transition(
+                "mark_pending_creation", source_thread_id=THIRD,
+                active_dev_assignments=["Already accepted DEV assignment remains open."],
+            ))
+
+    def test_fresh_checkpoint_refresh_preserves_completed_history_and_gates_creation(self):
+        self.call(prepare_request(
+            completed_work=["Initial completed review; evidence " + "a" * 64],
+            unstarted_backlog=["Already authorized formatting follow-up."],
+        ))
+        with self.assertRaisesRegex(handoff.HandoffError, "inventory changed; refresh_checkpoint"):
+            self.call(drained_transition(
+                "mark_pending_creation",
+                completed_work=["Initial completed review; evidence " + "a" * 64, "New clarification finished; readback ref 42"],
+            ))
+        refreshed = self.call(prepare_request(
+            action="refresh_checkpoint",
+            status="Latest user clarification completed and read back.",
+            completed_work=["New clarification finished; readback ref 42"],
+            drain_evidence_ref="latest-clarification-readback-42",
+            unstarted_backlog=[],
+            next_action="Successor continues the unstarted backlog after release.",
+        ))
+        self.assertTrue(refreshed["refreshed"])
+        receipt = refreshed["receipt"]
+        self.assertEqual(receipt["drain_snapshot"]["completed_work"], [
+            "Initial completed review; evidence " + "a" * 64,
+            "New clarification finished; readback ref 42",
+        ])
+        self.assertEqual(receipt["drain_snapshot"]["unstarted_backlog"], ["Already authorized formatting follow-up."])
+        pending = self.call(drained_transition(
+            "mark_pending_creation",
+            **receipt["drain_snapshot"],
+        ))
+        self.assertEqual(pending["status"], "pending_creation")
+        self.call(transition("record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id", project_id=PROJECT, tool_ref="ready-thread-readback"))
+        release = self.release(**receipt["drain_snapshot"])
+        self.assertTrue(release["ownership_released"])
+        self.assertTrue(self.accept()["ownership_accepted"])
+        handoff_text = (self.base / SOURCE / "HANDOFF.md").read_text(encoding="utf-8")
+        self.assertIn("Initial completed review", handoff_text)
+        self.assertIn("New clarification finished", handoff_text)
+        self.assertIn("Already authorized formatting follow-up", handoff_text)
+        self.assertIn("Latest user clarification completed and read back.", handoff_text)
+        self.assertIn("## Started-work drain status\ncomplete", handoff_text)
+        self.assertIn("## Open started work\n- (none supplied)", handoff_text)
+
+    def test_refresh_rejects_project_binding_changes(self):
+        cases = [
+            (OTHER, {}, {"project_id": "project-beta"}),
+            (THIRD, {}, {
+                "project_connection": "connected",
+                "canonical_direction": "main -> project",
+                "project_readback_confirmed": True,
+                "project_readback_ref": "new-project-readback",
+            }),
+            ("55555555-5555-4555-8555-555555555555", {"canonical_direction": "main -> alpha"}, {
+                "canonical_direction": "main -> beta",
+            }),
+        ]
+        for source_id, initial, changed in cases:
+            with self.subTest(changed=changed):
+                self.call(prepare_request(source_thread_id=source_id, **initial))
+                before = json.loads((self.base / source_id / "CREATION-RECEIPT.json").read_text(encoding="utf-8"))
+                refresh_values = {**initial, **changed}
+                with self.assertRaisesRegex(handoff.HandoffError, "immutable .* binding"):
+                    self.call(prepare_request(action="refresh_checkpoint", source_thread_id=source_id, **refresh_values))
+                after = json.loads((self.base / source_id / "CREATION-RECEIPT.json").read_text(encoding="utf-8"))
+                self.assertEqual(after["handoff_sha256"], before["handoff_sha256"])
+                self.assertEqual(after["project_id"], before["project_id"])
+                self.assertEqual(after["project_connection"], before["project_connection"])
+                self.assertEqual(after["canonical_direction"], before["canonical_direction"])
+
+    def test_rejected_direction_refresh_does_not_bypass_connected_successor_readback_gate(self):
+        self.call(prepare_request(
+            project_connection="connected",
+            canonical_direction="main -> canonical project",
+            project_readback_confirmed=True,
+            project_readback_ref="source-project-readback",
+        ))
+        with self.assertRaisesRegex(handoff.HandoffError, "immutable canonical_direction binding"):
+            self.call(prepare_request(
+                action="refresh_checkpoint",
+                project_connection="connected",
+                canonical_direction="main -> substituted project",
+                project_readback_confirmed=True,
+                project_readback_ref="substituted-project-readback",
+            ))
+        self.call(drained_transition(
+            "mark_pending_creation",
+            successor_access_preflight=successor_access_preflight("main -> canonical project"),
+        ))
+        self.call(transition("record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id", project_id=PROJECT, tool_ref="created-readback"))
+        with self.assertRaisesRegex(handoff.HandoffError, "successor project readback"):
+            self.release()
+        self.call(transition(
+            "mark_project_connected", successor_thread_id=SUCCESSOR, project_id=PROJECT,
+            canonical_direction="main -> canonical project", project_readback_confirmed=True,
+            tool_ref="canonical-successor-project-readback",
+        ))
+        self.assertTrue(self.release()["ownership_released"])
+
+    def test_refresh_preserves_unresolved_started_and_dev_work_until_evidenced_completion(self):
+        started = "Accepted task A remains open."
+        dev_assignment = "Accepted DEV check B remains open."
+        previous_evidence = "initial-drain-ledger-1"
+        self.call(prepare_request(
+            active_dev_assignments=[dev_assignment],
+            open_started_work=[started],
+            completed_work=["Earlier completed review; evidence " + "a" * 64],
+            drain_evidence_ref=previous_evidence,
+        ))
+        with self.assertRaisesRegex(handoff.HandoffError, "fresh drain_evidence_ref"):
+            self.call(prepare_request(
+                action="refresh_checkpoint",
+                active_dev_assignments=[],
+                open_started_work=[],
+                completed_work=[started],
+                drain_evidence_ref=previous_evidence,
+            ))
+
+        refreshed = self.call(prepare_request(
+            action="refresh_checkpoint",
+            active_dev_assignments=[],
+            open_started_work=[],
+            completed_work=["New completed item; evidence ref 17"],
+            drain_evidence_ref="fresh-ledger-after-new-completion-2",
+        ))
+        snapshot = refreshed["receipt"]["drain_snapshot"]
+        self.assertEqual(snapshot["open_started_work"], [started])
+        self.assertEqual(snapshot["active_dev_assignments"], [dev_assignment])
+        self.assertIn("Earlier completed review", "\n".join(snapshot["completed_work"]))
+        with self.assertRaisesRegex(handoff.HandoffError, "open_started_work must be empty"):
+            self.call(drained_transition("mark_pending_creation", **snapshot))
+
+        completed = self.call(prepare_request(
+            action="refresh_checkpoint",
+            active_dev_assignments=[],
+            open_started_work=[],
+            completed_work=[started, dev_assignment],
+            drain_evidence_ref="completion-readback-for-A-and-B",
+        ))
+        completed_snapshot = completed["receipt"]["drain_snapshot"]
+        self.assertEqual(completed_snapshot["open_started_work"], [])
+        self.assertEqual(completed_snapshot["active_dev_assignments"], [])
+        self.assertIn(started, completed_snapshot["completed_work"])
+        self.assertIn(dev_assignment, completed_snapshot["completed_work"])
+        self.call(drained_transition("mark_pending_creation", **completed_snapshot))
+        self.call(transition("record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id", project_id=PROJECT, tool_ref="ready-thread-readback"))
+        self.assertTrue(self.release(**completed_snapshot)["ownership_released"])
+
+    def test_refresh_transfers_matching_started_and_dev_work_through_release_and_acceptance(self):
+        started = "Accepted task A is waiting for a provider response."
+        dev_assignment = "Accepted DEV check B is waiting on another chat."
+        waits = [
+            {
+                "item": started,
+                "waiting_on": "provider",
+                "evidence_ref": "provider-status-readback-1",
+                "next_step": "Successor checks the provider response before continuing.",
+            },
+            {
+                "item": dev_assignment,
+                "waiting_on": "another chat",
+                "evidence_ref": "dev-chat-status-readback-2",
+                "next_step": "Successor resumes the DEV check after the other chat responds.",
+            },
+        ]
+        self.call(prepare_request(
+            active_dev_assignments=[dev_assignment],
+            open_started_work=[started],
+            drain_status="rotation_pending",
+            drain_evidence_ref="initial-open-work-ledger-1",
+        ))
+        refreshed = self.call(prepare_request(
+            action="refresh_checkpoint",
+            active_dev_assignments=[],
+            open_started_work=[],
+            transferred_waits=waits,
+            drain_status="complete",
+            drain_evidence_ref="fresh-external-wait-ledger-2",
+        ))
+        snapshot = refreshed["receipt"]["drain_snapshot"]
+        self.assertEqual(snapshot["active_dev_assignments"], [])
+        self.assertEqual(snapshot["open_started_work"], [])
+        self.assertEqual(snapshot["transferred_waits"], waits)
+
+        without_waits = {key: value for key, value in snapshot.items() if key != "transferred_waits"}
+        with self.assertRaisesRegex(handoff.HandoffError, "inventory changed; refresh_checkpoint first"):
+            self.call(drained_transition("mark_pending_creation", **without_waits))
+        pending = self.call(drained_transition("mark_pending_creation", **snapshot))
+        self.assertEqual(pending["receipt"]["pre_creation_assertions"]["transferred_waits"], waits)
+        self.call(transition("record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id", project_id=PROJECT, tool_ref="ready-thread-readback"))
+        with self.assertRaisesRegex(handoff.HandoffError, "inventory changed; refresh_checkpoint first"):
+            self.release(**without_waits)
+        release = self.release(**snapshot)
+        self.assertTrue(release["ownership_released"])
+        self.assertEqual(release["receipt"]["ownership_release"]["drain_snapshot"]["transferred_waits"], waits)
+        self.assertTrue(self.accept()["ownership_accepted"])
+        handoff_text = (self.base / SOURCE / "HANDOFF.md").read_text(encoding="utf-8")
+        self.assertIn("## Transferred external waits", handoff_text)
+        self.assertIn("provider-status-readback-1", handoff_text)
+        self.assertIn("Successor resumes the DEV check", handoff_text)
+
+    def test_refresh_rejects_backlog_and_completed_as_transferred_waits(self):
+        backlog = "Unstarted follow-up."
+        completed = "Previously completed task."
+        evidence = "existing-ledger-1"
+        self.call(prepare_request(
+            unstarted_backlog=[backlog], completed_work=[completed], drain_evidence_ref=evidence,
+        ))
+        receipt_path = self.base / SOURCE / "CREATION-RECEIPT.json"
+        receipt_before = receipt_path.read_bytes()
+        for item in (backlog, completed):
+            with self.subTest(item=item):
+                wait = {
+                    "item": item, "waiting_on": "provider", "evidence_ref": "old-evidence",
+                    "next_step": "Check the provider response.",
+                }
+                with self.assertRaisesRegex(handoff.HandoffError, "must exactly match prior open work"):
+                    self.call(prepare_request(
+                        action="refresh_checkpoint", unstarted_backlog=[], completed_work=[],
+                        transferred_waits=[wait], drain_evidence_ref=evidence,
+                    ))
+                self.assertEqual(receipt_path.read_bytes(), receipt_before)
+
+    def test_refresh_preserves_omitted_transfers_and_rejects_conflicts_or_stale_resolution(self):
+        item = "Follow up with the provider after its queued response."
+        wait = {
+            "item": item,
+            "waiting_on": "provider",
+            "evidence_ref": "provider-queue-readback-1",
+            "next_step": "Read the provider response and continue the authorized work.",
+        }
+        with self.assertRaisesRegex(handoff.HandoffError, "duplicate item"):
+            self.call(prepare_request(transferred_waits=[wait, {**wait, "next_step": "Conflicting duplicate."}]))
+        self.call(prepare_request(
+            transferred_waits=[wait],
+            drain_evidence_ref="initial-wait-ledger-1",
+        ))
+        omitted = self.call(prepare_request(
+            action="refresh_checkpoint",
+            drain_evidence_ref="unrelated-fresh-ledger-2",
+        ))
+        self.assertEqual(omitted["receipt"]["drain_snapshot"]["transferred_waits"], [wait])
+
+        with self.assertRaisesRegex(handoff.HandoffError, "conflicting completed_work classification"):
+            self.call(prepare_request(
+                action="refresh_checkpoint",
+                transferred_waits=[wait],
+                completed_work=[item],
+                drain_evidence_ref="conflicting-ledger-3",
+            ))
+        with self.assertRaisesRegex(handoff.HandoffError, "fresh drain_evidence_ref"):
+            self.call(prepare_request(
+                action="refresh_checkpoint",
+                completed_work=[item],
+                drain_evidence_ref="unrelated-fresh-ledger-2",
+            ))
+
+        resolved = self.call(prepare_request(
+            action="refresh_checkpoint",
+            completed_work=[item],
+            drain_evidence_ref="provider-completion-readback-4",
+        ))
+        self.assertNotIn("transferred_waits", resolved["receipt"]["drain_snapshot"])
+        self.assertIn(item, resolved["receipt"]["drain_snapshot"]["completed_work"])
+
+    def test_transferred_wait_can_return_to_active_local_work_and_remains_blocked(self):
+        item = "Continue the accepted server-side investigation."
+        wait = {
+            "item": item,
+            "waiting_on": "server",
+            "evidence_ref": "server-readback-1",
+            "next_step": "Resume the investigation when the server response arrives.",
+        }
+        self.call(prepare_request(
+            transferred_waits=[wait],
+            drain_evidence_ref="initial-wait-ledger-1",
+        ))
+        refreshed = self.call(prepare_request(
+            action="refresh_checkpoint",
+            active_dev_assignments=[item],
+            drain_evidence_ref="fresh-return-to-active-ledger-2",
+        ))
+        snapshot = refreshed["receipt"]["drain_snapshot"]
+        self.assertEqual(snapshot["active_dev_assignments"], [item])
+        self.assertNotIn("transferred_waits", snapshot)
+        with self.assertRaisesRegex(handoff.HandoffError, "active_dev_assignments must be empty"):
+            self.call(drained_transition("mark_pending_creation", **snapshot))
+
+    def test_successor_accepts_after_release_without_archive_or_navigation_receipts(self):
+        self.call(prepare_request())
+        self.call(drained_transition("mark_pending_creation"))
+        self.call(transition("record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id", project_id=PROJECT, tool_ref="ready-thread-readback"))
+        release = self.release()
+        self.assertTrue(self.accept()["ownership_accepted"])
+        status = self.call(transition("status"))
+        self.assertEqual(status["status"], "created")
+        self.assertTrue(status["ownership_released"])
+        self.assertTrue(status["successor_accepted"])
+        with self.assertRaisesRegex(handoff.HandoffError, "release authority"):
+            self.accept(release_id="55555555-5555-4555-8555-555555555555")
+        with self.assertRaisesRegex(handoff.HandoffError, "project does not match"):
+            self.accept(project_id="other-project")
+        with self.assertRaisesRegex(handoff.HandoffError, "handoff hash does not match"):
+            self.accept(handoff_sha256="f" * 64)
+
+    def test_acceptance_requires_current_runtime_thread_identity(self):
+        self.call(prepare_request())
+        self.call(drained_transition("mark_pending_creation"))
+        self.call(transition("record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id", project_id=PROJECT, tool_ref="ready-thread-readback"))
+        self.release()
+        receipt = json.loads((self.base / SOURCE / "CREATION-RECEIPT.json").read_text(encoding="utf-8"))
+        release_id = receipt["ownership_release"]["release_id"]
+        request = transition(
+            "accept_ownership", successor_thread_id=SUCCESSOR, project_id=PROJECT,
+            release_id=release_id, handoff_sha256=receipt["handoff_sha256"],
+        )
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": SOURCE}):
+            with self.assertRaisesRegex(handoff.HandoffError, "actual runtime thread ID"):
+                handoff.handle(request, root_override=self.base)
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(handoff.HandoffError, "CODEX_THREAD_ID is unavailable"):
+                handoff.handle(request, root_override=self.base)
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": SUCCESSOR}):
+            self.assertTrue(handoff.handle(request, root_override=self.base)["ownership_accepted"])
+
+    def test_source_release_requires_actual_source_runtime_identity(self):
+        self.call(prepare_request())
+        self.call(drained_transition("mark_pending_creation"))
+        self.call(transition("record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id", project_id=PROJECT, tool_ref="ready-thread-readback"))
+        request = drained_transition(
+            "release_ownership", checkpoint_sha256=self.checkpoint_hash(),
+            successor_thread_id=SUCCESSOR, project_id=PROJECT,
+        )
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": SUCCESSOR}):
+            with self.assertRaisesRegex(handoff.HandoffError, "only the actual source thread"):
+                handoff.handle(request, root_override=self.base)
+        self.assertTrue(self.release()["ownership_released"])
+
+    def test_legacy_receipt_is_readable_but_cannot_claim_drained_or_released(self):
+        self.call(prepare_request())
+        receipt_path = self.base / SOURCE / "CREATION-RECEIPT.json"
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt.update(schema_version=1, state="created", successor_thread_id=SUCCESSOR)
+        receipt.pop("drain_snapshot", None)
+        receipt.pop("ownership_release", None)
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        status = self.call(transition("status"))
+        self.assertEqual(status["status"], "created")
+        self.assertFalse(status["archive_ready"])
+        self.assertFalse(status["ownership_released"])
+        with self.assertRaisesRegex(handoff.HandoffError, "legacy receipt is read-only"):
+            self.release()
+        with self.assertRaisesRegex(handoff.HandoffError, "legacy receipt is read-only"):
+            self.call(transition(
+                "record_archived", archived_thread_id=SOURCE, tool_ref="archive-readback",
+                release_id="44444444-4444-4444-8444-444444444444",
+            ))
+
+    def test_unknown_creation_blocks_second_create_until_actual_readback(self):
+        self.call(prepare_request())
+        self.call(drained_transition("mark_pending_creation"))
+        self.assertEqual(self.call(transition("mark_creation_unknown"))["status"], "creation_unknown")
+        with self.assertRaisesRegex(handoff.HandoffError, "reconcile"):
+            self.call(drained_transition("mark_pending_creation"))
+        self.assertEqual(self.call(transition(
+            "record_no_creation", no_successor_confirmed=True,
+            reconciliation_ref="confirmed-negative-readback-1",
+        ))["status"], "prepared")
+        self.assertEqual(self.call(drained_transition("mark_pending_creation"))["status"], "pending_creation")
+        result = self.call(transition("record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id", project_id=PROJECT, tool_ref="confirmed-readback-1"))
+        self.assertEqual(result["status"], "created")
+
+    def test_creation_archive_navigation_require_distinct_matching_thread_ids(self):
+        self.call(prepare_request())
+        self.call(drained_transition("mark_pending_creation"))
+        with self.assertRaisesRegex(handoff.HandoffError, "distinct"):
+            self.call(transition("record_created", successor_thread_id=SOURCE, successor_id_kind="thread_id", project_id=PROJECT, tool_ref="tool-result-1"))
+        with self.assertRaisesRegex(handoff.HandoffError, "client thread IDs"):
+            self.call(transition("record_created", successor_thread_id=SUCCESSOR, successor_id_kind="client_thread_id", project_id=PROJECT, tool_ref="tool-result-1"))
+        with self.assertRaisesRegex(handoff.HandoffError, "does not match"):
+            self.call(transition("record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id", project_id="other-project", tool_ref="tool-result-1"))
+        created = self.call(transition("record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id", project_id=PROJECT, tool_ref="tool-result-1"))
+        self.assertFalse(created["archive_ready"])
+        self.assertFalse(self.call(transition("record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id", project_id=PROJECT, tool_ref="tool-result-1"))["archive_ready"])
+        with self.assertRaisesRegex(handoff.HandoffError, "before durable source release"):
+            self.accept()
+        with self.assertRaisesRegex(handoff.HandoffError, "ownership-release authority"):
+            self.call(transition("record_archived", archived_thread_id=SOURCE, tool_ref="archive-result", release_id="44444444-4444-4444-8444-444444444444"))
+        release = self.release()
+        self.assertTrue(release["ownership_released"])
+        self.assertTrue(release["archive_ready"])
+        accepted = self.accept()
+        self.assertTrue(accepted["ownership_accepted"])
+        self.assertTrue(self.call(transition("status"))["successor_accepted"])
+        with self.assertRaisesRegex(handoff.HandoffError, "source thread UUID"):
+            self.call(transition("record_archived", archived_thread_id=OTHER, tool_ref="archive-result", release_id=release["release_id"]))
+        self.call(transition("record_archived", archived_thread_id=SOURCE, tool_ref="archive-result", release_id=release["release_id"]))
+        with self.assertRaisesRegex(handoff.HandoffError, "recorded successor"):
+            self.call(transition("record_navigated", navigated_thread_id=OTHER, tool_ref="navigation-result"))
+        result = self.call(transition("record_navigated", navigated_thread_id=SUCCESSOR, tool_ref="navigation-result"))
+        self.assertEqual(result["status"], "navigated")
+
+    def test_bootstrap_status_waits_for_release_and_archive_recording_stays_blocked(self):
+        self.create_successor()
+        receipt_path = self.base / SOURCE / "CREATION-RECEIPT.json"
+        receipt_before = receipt_path.read_bytes()
+
+        result = self.call(self.bootstrap_request())
+
+        self.assertEqual(set(result), {
+            "status", "ownership_released", "successor_accepted", "release_id", "handoff_sha256",
+        })
+        self.assertEqual(result["status"], "created")
+        self.assertFalse(result["ownership_released"])
+        self.assertFalse(result["successor_accepted"])
+        self.assertIsNone(result["release_id"])
+        self.assertEqual(result["handoff_sha256"], self.checkpoint_hash())
+        self.assertNotIn("receipt", result)
+        self.assertNotIn("HANDOFF.md", repr(result))
+        self.assertNotIn("Implement safe session succession.", repr(result))
+        self.assertEqual(receipt_path.read_bytes(), receipt_before)
+
+        with self.assertRaisesRegex(handoff.HandoffError, "before durable source release"):
+            self.accept()
+        with self.assertRaisesRegex(handoff.HandoffError, "ownership-release authority"):
+            self.call(transition(
+                "record_archived", archived_thread_id=SOURCE, tool_ref="archive-result",
+                release_id="44444444-4444-4444-8444-444444444444",
+            ))
+        self.assertEqual(receipt_path.read_bytes(), receipt_before)
+
+    def test_bootstrap_status_reads_existing_nested_release_and_accepts_while_created(self):
+        self.create_successor()
+        release = self.release()
+        receipt_path = self.base / SOURCE / "CREATION-RECEIPT.json"
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        self.assertEqual(receipt["state"], "created")
+        self.assertNotIn("release_id", receipt)
+        receipt_before = receipt_path.read_bytes()
+
+        result = self.call(self.bootstrap_request())
+
+        self.assertEqual(result["status"], "created")
+        self.assertTrue(result["ownership_released"])
+        self.assertFalse(result["successor_accepted"])
+        self.assertEqual(result["release_id"], release["release_id"])
+        self.assertEqual(receipt_path.read_bytes(), receipt_before)
+
+        accepted = self.accept(release_id=result["release_id"])
+        self.assertTrue(accepted["ownership_accepted"])
+        self.assertEqual(accepted["receipt"]["state"], "created")
+        accepted_status = self.call(self.bootstrap_request())
+        self.assertTrue(accepted_status["ownership_released"])
+        self.assertTrue(accepted_status["successor_accepted"])
+        self.assertEqual(accepted_status["release_id"], release["release_id"])
+        self.assertEqual(accepted_status["status"], "created")
+        self.assertNotIn("receipt", accepted_status)
+
+    def test_bootstrap_status_resolves_create_hash_after_created_checkpoint_refresh(self):
+        self.create_successor()
+        receipt_path = self.base / SOURCE / "CREATION-RECEIPT.json"
+        initial_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        create_hash = initial_receipt["handoff_sha256"]
+        operation_id = initial_receipt["operation_id"]
+
+        refreshed = self.call(prepare_request(
+            action="refresh_checkpoint",
+            status="Checkpoint refreshed before source release.",
+        ))
+        current_hash = refreshed["receipt"]["handoff_sha256"]
+        self.assertNotEqual(current_hash, create_hash)
+        self.assertEqual(refreshed["receipt"]["operation_id"], operation_id)
+        self.assertIn(create_hash, refreshed["receipt"]["checkpoint_revisions"])
+        release = self.release()
+        receipt_after_release = receipt_path.read_bytes()
+
+        with self.assertRaisesRegex(handoff.HandoffError, "operation_id does not match"):
+            self.call(self.bootstrap_request(operation_id=OTHER, handoff_sha256=create_hash))
+        with self.assertRaisesRegex(handoff.HandoffError, "create hash is not in the checkpoint revision history"):
+            self.call(self.bootstrap_request(handoff_sha256="b" * 64))
+        self.assertEqual(receipt_path.read_bytes(), receipt_after_release)
+
+        bootstrap = self.call(self.bootstrap_request(handoff_sha256=create_hash))
+        self.assertEqual(bootstrap["status"], "created")
+        self.assertTrue(bootstrap["ownership_released"])
+        self.assertEqual(bootstrap["release_id"], release["release_id"])
+        self.assertEqual(bootstrap["handoff_sha256"], current_hash)
+        accepted = self.accept(
+            release_id=bootstrap["release_id"],
+            handoff_sha256=bootstrap["handoff_sha256"],
+        )
+        self.assertTrue(accepted["ownership_accepted"])
+        self.assertEqual(accepted["receipt"]["successor_acceptance"]["handoff_sha256"], current_hash)
+
+    def test_bootstrap_status_allows_archived_and_navigated_receipts_without_release(self):
+        self.create_successor()
+        receipt_path = self.base / SOURCE / "CREATION-RECEIPT.json"
+        receipt_before = json.loads(receipt_path.read_text(encoding="utf-8"))
+
+        for state in ("archived", "navigated"):
+            with self.subTest(state=state):
+                receipt = dict(receipt_before)
+                receipt["state"] = state
+                receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+                result = self.call(self.bootstrap_request())
+                self.assertEqual(result["status"], state)
+                self.assertFalse(result["ownership_released"])
+                self.assertFalse(result["successor_accepted"])
+                self.assertIsNone(result["release_id"])
+                self.assertNotIn("receipt", result)
+
+        receipt_path.write_text(json.dumps(receipt_before), encoding="utf-8")
+
+    def test_bootstrap_status_rejects_wrong_bindings_tampering_and_invalid_release(self):
+        self.create_successor()
+        receipt_path = self.base / SOURCE / "CREATION-RECEIPT.json"
+        receipt_before = receipt_path.read_bytes()
+
+        for overrides in (
+            {"successor_thread_id": OTHER},
+            {"project_id": "project-beta"},
+            {"handoff_sha256": "b" * 64},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(handoff.HandoffError):
+                self.call(self.bootstrap_request(**overrides))
+            self.assertEqual(receipt_path.read_bytes(), receipt_before)
+
+        for key, value, error in (
+            ("source_thread_id", OTHER, "receipt source identity mismatch"),
+            ("successor_thread_id", OTHER, "bootstrap successor UUID"),
+            ("project_id", "project-beta", "bootstrap project"),
+        ):
+            with self.subTest(receipt_field=key):
+                receipt = json.loads(receipt_before.decode("utf-8"))
+                receipt[key] = value
+                receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+                with self.assertRaisesRegex(handoff.HandoffError, error):
+                    self.call(self.bootstrap_request())
+                receipt_path.write_bytes(receipt_before)
+
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER}):
+            with self.assertRaisesRegex(handoff.HandoffError, "actual runtime thread ID"):
+                handoff.handle(self.bootstrap_request(), root_override=self.base)
+        self.assertEqual(receipt_path.read_bytes(), receipt_before)
+
+        handoff_path = self.base / SOURCE / "HANDOFF.md"
+        handoff_path.write_bytes(handoff_path.read_bytes() + b"tampered")
+        with self.assertRaisesRegex(handoff.HandoffError, "hash does not match receipt"):
+            self.call(self.bootstrap_request())
+
+        handoff_path.write_bytes(handoff_path.read_bytes()[:-len(b"tampered")])
+        receipt = json.loads(receipt_before.decode("utf-8"))
+        receipt["ownership_release"] = {"release_id": "44444444-4444-4444-8444-444444444444"}
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        invalid_release_before = receipt_path.read_bytes()
+        with self.assertRaisesRegex(handoff.HandoffError, "nested ownership release is invalid"):
+            self.call(self.bootstrap_request())
+        self.assertEqual(receipt_path.read_bytes(), invalid_release_before)
+
+        receipt["ownership_release"] = None
+        receipt["checkpoint_revisions"] = ["malformed-hash"]
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        invalid_history_before = receipt_path.read_bytes()
+        with self.assertRaisesRegex(handoff.HandoffError, "checkpoint revision history is invalid"):
+            self.call(self.bootstrap_request())
+        self.assertEqual(receipt_path.read_bytes(), invalid_history_before)
+
+    def test_connected_creation_requires_bound_access_and_continuation_preflight(self):
+        self.call(prepare_request(
+            project_connection="connected",
+            canonical_direction="main -> project",
+            project_readback_confirmed=True,
+            project_readback_ref="source-project-readback",
+        ))
+        receipt_path = self.base / SOURCE / "CREATION-RECEIPT.json"
+        prepared_receipt = receipt_path.read_bytes()
+
+        with self.assertRaisesRegex(handoff.HandoffError, "requires successor_access_preflight"):
+            self.call(drained_transition("mark_pending_creation"))
+        self.assertEqual(receipt_path.read_bytes(), prepared_receipt)
+
+        malformed = successor_access_preflight()
+        malformed.pop("continuation_evidence_ref")
+        invalid_preflights = [
+            malformed,
+            successor_access_preflight(extra_field="not allowed"),
+            successor_access_preflight(project_id="project-beta"),
+            successor_access_preflight(canonical_direction="main -> substituted project"),
+            successor_access_preflight(access_mode="unverified"),
+            successor_access_preflight(access_evidence_ref="token=<REDACTED>"),
+            successor_access_preflight(continuation_evidence_ref=" "),
+        ]
+        for preflight in invalid_preflights:
+            with self.subTest(preflight=preflight):
+                with self.assertRaises(handoff.HandoffError):
+                    self.call(drained_transition(
+                        "mark_pending_creation",
+                        successor_access_preflight=preflight,
+                    ))
+                self.assertEqual(receipt_path.read_bytes(), prepared_receipt)
+
+        valid = successor_access_preflight(
+            access_mode="authorized_binder",
+            access_evidence_ref="access-evidence:binder-route-readback-17",
+        )
+        pending = self.call(drained_transition(
+            "mark_pending_creation",
+            successor_access_preflight=valid,
+        ))
+        self.assertEqual(pending["status"], "pending_creation")
+        self.assertEqual(pending["receipt"]["creation_attempt"], 1)
+        self.assertEqual(pending["receipt"]["pre_creation_assertions"]["successor_access_preflight"], valid)
+
+    def test_not_connected_creation_does_not_claim_or_accept_access_preflight(self):
+        self.call(prepare_request())
+        receipt_path = self.base / SOURCE / "CREATION-RECEIPT.json"
+        prepared_receipt = receipt_path.read_bytes()
+        with self.assertRaisesRegex(handoff.HandoffError, "not_connected project cannot claim"):
+            self.call(drained_transition(
+                "mark_pending_creation",
+                successor_access_preflight=successor_access_preflight(),
+            ))
+        self.assertEqual(receipt_path.read_bytes(), prepared_receipt)
+
+        pending = self.call(drained_transition("mark_pending_creation"))
+        self.assertEqual(pending["status"], "pending_creation")
+        self.assertNotIn("successor_access_preflight", pending["receipt"]["pre_creation_assertions"])
+
+    def test_connected_project_requires_canonical_direction_and_actual_readback(self):
+        with self.assertRaisesRegex(handoff.HandoffError, "referenced actual readback"):
+            self.call(prepare_request(project_connection="connected", canonical_direction="canonical", project_readback_confirmed=True))
+        result = self.call(prepare_request(project_connection="connected", canonical_direction="main -> project", project_readback_confirmed=True, project_readback_ref="project-readback-1"))
+        self.assertEqual(result["receipt"]["project_connection"], "connected")
+        self.assertFalse(result["receipt"]["succession_readback_confirmed"])
+        self.call(drained_transition(
+            "mark_pending_creation",
+            successor_access_preflight=successor_access_preflight(),
+        ))
+        created = self.call(transition("record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id", project_id=PROJECT, tool_ref="created-readback"))
+        self.assertFalse(created["archive_ready"])
+        with self.assertRaisesRegex(handoff.HandoffError, "successor project readback"):
+            self.release()
+        with self.assertRaisesRegex(handoff.HandoffError, "does not match the created thread"):
+            self.call(transition(
+                "mark_project_connected", successor_thread_id=OTHER, project_id=PROJECT,
+                canonical_direction="main -> project", project_readback_confirmed=True,
+                tool_ref="wrong-successor-readback",
+            ))
+        confirmed = self.call(transition(
+            "mark_project_connected", successor_thread_id=SUCCESSOR, project_id=PROJECT,
+            canonical_direction="main -> project", project_readback_confirmed=True,
+            tool_ref="successor-project-readback",
+        ))
+        self.assertEqual(confirmed["receipt"]["project_connection"], "connected")
+        self.assertEqual(confirmed["receipt"]["project_readback_ref"], "project-readback-1")
+        self.assertEqual(confirmed["receipt"]["succession_readback_ref"], "successor-project-readback")
+        self.assertFalse(confirmed["archive_ready"])
+        release = self.release()
+        self.assertTrue(release["ownership_released"])
+        self.assertEqual(self.call(transition("record_archived", archived_thread_id=SOURCE, tool_ref="archive-result", release_id=release["release_id"]))["status"], "archived")
+        with self.assertRaisesRegex(handoff.HandoffError, "cannot claim"):
+            self.call(prepare_request(project_connection="not_connected", canonical_direction="", project_readback_confirmed=True))
+
+    def test_mark_connected_requires_readback_and_preserves_direction(self):
+        self.call(prepare_request(
+            project_connection="connected",
+            canonical_direction="main -> project",
+            project_readback_confirmed=True,
+            project_readback_ref="source-project-readback",
+        ))
+        self.call(drained_transition(
+            "mark_pending_creation",
+            successor_access_preflight=successor_access_preflight(),
+        ))
+        self.call(transition("record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id", project_id=PROJECT, tool_ref="created-readback"))
+        with self.assertRaisesRegex(handoff.HandoffError, "confirmed actual readback"):
+            self.call(transition(
+                "mark_project_connected", successor_thread_id=SUCCESSOR, project_id=PROJECT, canonical_direction="main -> project",
+                project_readback_confirmed=False, tool_ref="connection-readback",
+            ))
+        with self.assertRaisesRegex(handoff.HandoffError, "preserve"):
+            self.call(transition(
+                "mark_project_connected", successor_thread_id=SUCCESSOR, project_id=PROJECT, canonical_direction="project -> main",
+                project_readback_confirmed=True, tool_ref="connection-readback",
+            ))
+        result = self.call(transition(
+            "mark_project_connected", successor_thread_id=SUCCESSOR, project_id=PROJECT, canonical_direction="main -> project",
+            project_readback_confirmed=True, tool_ref="connection-readback",
+        ))
+        self.assertEqual(result["receipt"]["project_connection"], "connected")
+        self.assertEqual(result["receipt"]["project_id"], PROJECT)
+        self.assertEqual(result["receipt"]["canonical_direction"], "main -> project")
+        self.assertEqual(result["receipt"]["project_readback_ref"], "source-project-readback")
+        self.assertEqual(result["receipt"]["succession_readback_ref"], "connection-readback")
+        before_repeat = (self.base / SOURCE / "CREATION-RECEIPT.json").read_bytes()
+        repeated = self.call(transition(
+            "mark_project_connected", successor_thread_id=SUCCESSOR, project_id=PROJECT, canonical_direction="main -> project",
+            project_readback_confirmed=True, tool_ref="duplicate-readback",
+        ))
+        self.assertTrue(repeated["idempotent"])
+        self.assertEqual((self.base / SOURCE / "CREATION-RECEIPT.json").read_bytes(), before_repeat)
+
+    def test_not_connected_project_cannot_be_promoted_by_succession_readback(self):
+        self.call(prepare_request())
+        self.call(drained_transition("mark_pending_creation"))
+        self.call(transition("record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id", project_id=PROJECT, tool_ref="created-readback"))
+        receipt_path = self.base / SOURCE / "CREATION-RECEIPT.json"
+        before = receipt_path.read_bytes()
+        with self.assertRaisesRegex(handoff.HandoffError, "explicit project opt-in"):
+            self.call(transition(
+                "mark_project_connected", successor_thread_id=SUCCESSOR, project_id=PROJECT,
+                canonical_direction="main -> project", project_readback_confirmed=True,
+                tool_ref="must-not-promote-project",
+            ))
+        self.assertEqual(receipt_path.read_bytes(), before)
+        unchanged = json.loads(receipt_path.read_text(encoding="utf-8"))
+        self.assertEqual(unchanged["project_connection"], "not_connected")
+        self.assertIsNone(unchanged["canonical_direction"])
+        self.assertTrue(self.release()["ownership_released"])
+
+    def test_request_schema_rejects_transcript_secrets_and_unbounded_data(self):
+        with self.assertRaisesRegex(handoff.HandoffError, "unsupported request fields"):
+            self.call(prepare_request(transcript="complete chat transcript"))
+        with self.assertRaisesRegex(handoff.HandoffError, "credential"):
+            self.call(prepare_request(goal="password=<REDACTED>"))
+        with self.assertRaisesRegex(handoff.HandoffError, "SHA-256"):
+            self.call(prepare_request(evidence_hashes=["not-a-hash"]))
+        with self.assertRaisesRegex(handoff.HandoffError, "exceeds"):
+            self.call(prepare_request(changed_files=["x" * 500] * 40))
+
+    def test_unknown_creation_cannot_be_reset_by_prepare(self):
+        self.call(prepare_request())
+        self.call(drained_transition("mark_pending_creation"))
+        self.call(transition("mark_creation_unknown"))
+        with self.assertRaisesRegex(handoff.HandoffError, "different bytes"):
+            self.call(prepare_request(status="Trying to reset after unknown create."))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,15 @@
+{
+  "schema_version": 4,
+  "sync_eligible": false,
+  "task_id": "fixture.missing-inference",
+  "revision": 1,
+  "objective": "Reject missing inference decision",
+  "base_class": "standard",
+  "task_flags": [],
+  "owner_machine_id": "fixture-machine",
+  "constraints": [], "sources": [], "approvals_scope": [],
+  "decisions": ["research_decision=skipped; reason=fixture", "external_route_decision=skipped; route=none; reason=fixture"],
+  "coordinator": {"placement": "main", "profile": "adequate_current_main", "model": "current", "effort": "high", "agent_id": "main", "status": "active"},
+  "handoff": null, "browser_state": null, "assigned_routes": [], "completed_work": [], "evidence": [], "open_issues": [],
+  "status": "in_progress", "next_action": "validate", "updated_at": "2026-09-20T00:00:00Z"
+}

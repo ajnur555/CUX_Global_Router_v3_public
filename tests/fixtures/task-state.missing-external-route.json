@@ -1,0 +1,14 @@
+{
+  "schema_version": 4,
+  "sync_eligible": false,
+  "task_id": "fixture.missing.external",
+  "revision": 1,
+  "objective": "Reject missing external route decision",
+  "base_class": "standard",
+  "task_flags": [],
+  "owner_machine_id": "fixture-machine",
+  "constraints": [], "sources": [], "approvals_scope": [], "decisions": ["research_decision=skipped; reason=deterministic fixture", "inference_decision=none; reason=fixture contains no model work"],
+  "coordinator": {"placement": "main", "profile": "adequate_current_main", "model": "current", "effort": "high", "agent_id": "main", "status": "active"},
+  "handoff": null, "browser_state": null, "assigned_routes": [], "completed_work": [], "evidence": [], "open_issues": [],
+  "status": "in_progress", "next_action": "reject", "updated_at": "2026-09-21T00:00:00Z"
+}

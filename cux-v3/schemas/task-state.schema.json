@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CUX 3 task state",
+  "type": "object",
+  "required": ["schema_version", "sync_eligible", "task_id", "revision", "objective", "base_class", "task_flags", "owner_machine_id", "constraints", "sources", "approvals_scope", "decisions", "coordinator", "handoff", "browser_state", "assigned_routes", "completed_work", "evidence", "open_issues", "status", "next_action", "updated_at"],
+  "properties": {
+    "schema_version": {"const": 4},
+    "sync_eligible": {"const": false},
+    "task_id": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,120}$"},
+    "revision": {"type": "integer", "minimum": 1},
+    "objective": {"type": "string", "minLength": 1},
+    "base_class": {"enum": ["simple", "standard", "complex", "critical"]},
+    "task_flags": {"type": "array", "items": {"enum": ["bulk", "long", "ambiguous", "high_risk"]}, "uniqueItems": true, "maxItems": 4},
+    "owner_machine_id": {"type": "string", "minLength": 8},
+    "constraints": {"type": "array", "items": {"type": "string"}},
+    "sources": {"type": "array", "items": {"type": "string"}},
+    "approvals_scope": {"type": "array", "items": {"type": "string"}},
+    "decisions": {
+      "type": "array",
+      "items": {"type": "string"},
+      "allOf": [
+        {"contains": {"pattern": "^research_decision=(required|skipped); reason=\\S(?:.*\\S)?$"}, "minContains": 1, "maxContains": 1},
+        {"contains": {"pattern": "^inference_decision=(required|none); reason=\\S(?:.*\\S)?$"}, "minContains": 1, "maxContains": 1},
+        {"contains": {"pattern": "^external_route_decision=(used|skipped|blocked); route=(browser_ai|antigravity_cli|gemini_ai_studio_api|gemini_vertex_api|none); reason=\\S(?:.*\\S)?$"}, "minContains": 1, "maxContains": 1}
+      ]
+    },
+    "coordinator": {
+      "type": "object",
+      "required": ["placement", "profile", "model", "effort", "agent_id", "status"],
+      "properties": {
+        "placement": {"enum": ["main", "subagent"]},
+        "profile": {"type": "string"},
+        "model": {"type": "string"},
+        "effort": {"enum": ["low", "medium", "high", "xhigh", "max"]},
+        "agent_id": {"type": ["string", "null"]},
+        "status": {"enum": ["reserved", "active", "released", "completed", "unavailable"]}
+      },
+      "additionalProperties": false
+    },
+    "handoff": {
+      "type": ["object", "null"],
+      "properties": {
+        "reason": {"type": "string", "maxLength": 500},
+        "from_agent_id": {"type": ["string", "null"]},
+        "to_profile": {"type": ["string", "null"]},
+        "state_complete": {"type": "boolean"},
+        "released_before_replacement": {"type": "boolean"}
+      },
+      "additionalProperties": false
+    },
+    "browser_state": {
+      "type": ["object", "null"],
+      "properties": {
+        "status": {"enum": ["none", "pending", "active", "paused_auth_required", "completed", "unavailable"]},
+        "provider": {"type": ["string", "null"]},
+        "main_agent_id": {"type": ["string", "null"]}
+      },
+      "additionalProperties": false
+    },
+    "assigned_routes": {"type": "array", "items": {"type": "string"}},
+    "completed_work": {"type": "array", "items": {"type": "string"}},
+    "evidence": {"type": "array", "items": {"type": "string"}},
+    "open_issues": {"type": "array", "items": {"type": "string"}},
+    "next_action": {"type": "string"},
+    "status": {"enum": ["in_progress", "paused", "blocked", "complete"]},
+    "updated_at": {"type": "string", "format": "date-time"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"coordinator": {"properties": {"status": {"const": "active"}}}}},
+      "then": {"properties": {"coordinator": {"properties": {"agent_id": {"type": "string", "minLength": 1}}}}}
+    }
+  ],
+  "additionalProperties": false
+}

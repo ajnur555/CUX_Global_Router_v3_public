@@ -1,0 +1,14 @@
+{
+  "schema_version": 4,
+  "sync_eligible": false,
+  "task_id": "fixture.malformed",
+  "revision": 1,
+  "objective": "Reject malformed research decision",
+  "base_class": "standard",
+  "task_flags": [],
+  "owner_machine_id": "fixture-machine",
+  "constraints": [], "sources": [], "approvals_scope": [], "decisions": ["research_decision=unknown; reason="],
+  "coordinator": {"placement": "main", "profile": "adequate_current_main", "model": "current", "effort": "high", "agent_id": "main", "status": "active"},
+  "handoff": null, "browser_state": null, "assigned_routes": [], "completed_work": [], "evidence": [], "open_issues": [],
+  "status": "in_progress", "next_action": "reject", "updated_at": "2026-09-20T00:00:00Z"
+}

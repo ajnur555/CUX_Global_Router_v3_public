@@ -1,0 +1,4 @@
+# EXAMPLE ONLY — not measured results. Local runtime log; do not commit real entries.
+date | stage-id | type:class | actual-model/effort | outcome | checks | audit | rework | regressions
+2026-10-22 | auth-review-v1 | security:complex | gpt-6.1-sol/high | accepted | pass | 0-major | 1 | unknown
+2026-10-23 | import-v1 | code:standard | gpt-6-luna/medium | failed | fail | not-run | 2 | unknown

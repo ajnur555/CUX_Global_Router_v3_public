@@ -1,0 +1,9 @@
+agents.enabled = true
+developer_instructions = "CUX_V2_DEVELOPER_BEGIN\nlegacy\nCUX_V2_DEVELOPER_END"
+model = "gpt-5.6-sol"
+model_reasoning_effort = "xhigh"
+sentinel = "preserve-me"
+
+[desktop]
+enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "ultra", "max"]
+show-ultra-in-model-picker-slider = false
