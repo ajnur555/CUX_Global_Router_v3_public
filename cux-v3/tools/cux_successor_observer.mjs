@@ -7,7 +7,175 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const HEX32 = /^[0-9a-f]{32}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const COORDINATOR_TITLE = /^Координатор(?: v\d+\.\d+)?$/u;
+const CREATE_THREAD_TIMEOUT_MS = 180_000;
+const NATIVE_REFUSAL = /(?:access[\s_.:-]*(?:deny|denied|forbidden|revok)|permission[\s_.:-]*(?:deny|denied|revok)|guardian[\s_.:-]*(?:deny|denied|reject|refus|block)|user[\s_.:-]*(?:deny|denied|cancel|declin|refus)|eacces|eperm|forbidden|unauthori[sz]ed|(?:^|[\s_.:-])(?:cancel(?:led|ed)?|abort(?:ed)?|declin(?:ed|e)|refus(?:ed|al)|deny|denied|revok(?:ed|e))(?:$|[\s_.:-]))/iu;
+const NATIVE_TRANSPORT = /^(?:e(?:connreset|connrefused|connaborted|hostunreach|hostdown|netunreach|netdown|pipe|timedout|notfound|ai_again)|err_network|err_socket_connection_timeout|network(?:[_-]?(?:error|failure))?|transport(?:[_-]?(?:error|failure))?|timeout(?:error|_error)?|und_err_[a-z0-9_]+)$/iu;
 const bad = (message) => { throw new Error(message); };
+
+function nativeErrorMetadata(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return typeof value === 'string' ? { message: value } : {};
+  }
+  const metadata = {};
+  for (const field of ['name', 'code', 'status', 'reason', 'type', 'message']) {
+    const candidate = value[field];
+    if (typeof candidate === 'string' || typeof candidate === 'number'
+        || typeof candidate === 'boolean') metadata[field] = candidate;
+  }
+  return metadata;
+}
+
+function nativeFailureLayers(value) {
+  const layers = [value];
+  for (const nested of [value?.error, value?.cause]) {
+    if (nested !== undefined && nested !== null && !layers.includes(nested)) layers.push(nested);
+  }
+  return layers;
+}
+
+function nativeFailureKind(value) {
+  const layers = nativeFailureLayers(value);
+  const metadata = layers.map(nativeErrorMetadata);
+  if (metadata.some((item) => [item.code, item.status, item.reason, item.type, item.name, item.message]
+    .some((field) => typeof field === 'string' && NATIVE_REFUSAL.test(field))
+      || item.status === 401 || item.status === 403)) return 'refused';
+  if (metadata.some((item) => [item.code, item.type, item.name, item.reason]
+    .concat(typeof item.status === 'string' ? [item.status] : [])
+    .some((field) => typeof field === 'string'
+      && NATIVE_TRANSPORT.test(field.trim().replace(/\s+/gu, '_'))))) return 'transport';
+  return 'unclassified';
+}
+
+function nativeOutcomeError({ code, status, reason, intent, claim, cause, reportedThreadId }) {
+  const error = new Error(`${code}: ${reason}`);
+  Object.assign(error, {
+    code,
+    status,
+    reason,
+    source_thread_id: intent.source_thread_id,
+    operation_id: claim.operation_id,
+    creation_attempt: claim.creation_attempt,
+  });
+  if (cause !== undefined) {
+    error.cause = cause;
+    const metadata = nativeErrorMetadata(cause);
+    if (Object.keys(metadata).length) error.native_cause = metadata;
+  }
+  if (typeof reportedThreadId === 'string') error.reported_thread_id = reportedThreadId;
+  return error;
+}
+
+function nativeCreateFailure(cause, intent, claim) {
+  const kind = nativeFailureKind(cause);
+  if (kind === 'refused') {
+    return nativeOutcomeError({
+      code: 'CUX_NATIVE_CREATE_REFUSED',
+      status: 'creation_refused',
+      reason: 'native create was denied, cancelled, or rejected by a permission gate; do not retry',
+      intent,
+      claim,
+      cause,
+    });
+  }
+  if (kind === 'transport') {
+    return nativeOutcomeError({
+      code: 'CUX_CREATE_OUTCOME_UNKNOWN',
+      status: 'creation_unknown',
+      reason: 'native create transport failed; source main must reconcile before a new attempt',
+      intent,
+      claim,
+      cause,
+    });
+  }
+  return nativeOutcomeError({
+    code: 'CUX_NATIVE_CREATE_REJECTED',
+    status: 'native_create_rejected',
+    reason: 'native create rejected without a recognized transport or refusal marker; inspect the original cause before reconciliation',
+    intent,
+    claim,
+    cause,
+  });
+}
+
+function correlatePrompt(prompt, sourceThreadId, operationId) {
+  const body = prompt.split(/\r\n|\n|\r/u)
+    .filter((line) => !/^CUX_ROTATION_(?:SOURCE_THREAD_ID|OPERATION_ID)=/u.test(line.trimStart()))
+    .join('\n');
+  const lines = [
+    `CUX_ROTATION_SOURCE_THREAD_ID=${sourceThreadId}`,
+    `CUX_ROTATION_OPERATION_ID=${operationId}`,
+  ];
+  return body ? `${lines.join('\n')}\n${body}` : lines.join('\n');
+}
+
+async function boundedCreateThread(app, args, intent, claim, scheduleTimeout, clearTimeout) {
+  const timeoutError = nativeOutcomeError({
+    code: 'CUX_CREATE_OUTCOME_UNKNOWN',
+    status: 'creation_unknown',
+    reason: `native create exceeded its ${CREATE_THREAD_TIMEOUT_MS}ms deadline; source main must reconcile before a new attempt`,
+    intent,
+    claim,
+    cause: { code: 'CUX_CREATE_TIMEOUT', timeout_ms: CREATE_THREAD_TIMEOUT_MS },
+  });
+  let rejectTimeout;
+  const timeout = new Promise((resolve, reject) => { rejectTimeout = reject; });
+  let timerId;
+  try {
+    timerId = scheduleTimeout(() => rejectTimeout(timeoutError), CREATE_THREAD_TIMEOUT_MS);
+  } catch (cause) {
+    throw nativeOutcomeError({
+      code: 'CUX_NATIVE_CREATE_REJECTED',
+      status: 'native_create_rejected',
+      reason: 'native create deadline could not be scheduled; inspect the source state before retrying',
+      intent,
+      claim,
+      cause,
+    });
+  }
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => app.call('create_thread', args)),
+      timeout,
+    ]);
+  } catch (cause) {
+    if (cause === timeoutError) throw timeoutError;
+    throw nativeCreateFailure(cause, intent, claim);
+  } finally {
+    if (timerId !== undefined) clearTimeout(timerId);
+  }
+}
+
+function confirmedThreadId(created, intent, claim) {
+  const failureMetadata = nativeFailureLayers(created).map(nativeErrorMetadata);
+  const failureKind = nativeFailureKind(created);
+  const isFailureResult = created?.isError === true || Object.hasOwn(created ?? {}, 'error')
+    || failureMetadata.some((item) => typeof item.status === 'string'
+      && /^(?:error|failed|failure|rejected)$/iu.test(item.status))
+    || failureKind === 'refused' || failureKind === 'transport';
+  if (isFailureResult) throw nativeCreateFailure(created, intent, claim);
+
+  try {
+    exact(created, ['threadId', 'hostId'], 'create_thread result');
+    const successorId = uuid(created.threadId, 'create_thread.threadId');
+    if (created.hostId !== HOST || successorId === intent.source_thread_id) {
+      throw new Error('native create result conflicts with the expected host or source');
+    }
+    return successorId;
+  } catch (cause) {
+    if (cause?.code === 'CUX_CREATE_OUTCOME_UNKNOWN'
+        || cause?.code === 'CUX_NATIVE_CREATE_REFUSED'
+        || cause?.code === 'CUX_NATIVE_CREATE_REJECTED') throw cause;
+    throw nativeOutcomeError({
+      code: 'CUX_CREATE_OUTCOME_UNKNOWN',
+      status: 'creation_unknown',
+      reason: 'native create returned no confirmed threadId; source main must reconcile before a new attempt',
+      intent,
+      claim,
+      cause: created,
+      reportedThreadId: created && typeof created === 'object' ? created.threadId : undefined,
+    });
+  }
+}
 
 function exact(value, fields, name) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
@@ -191,10 +359,13 @@ export function createCuxSuccessorObservationTransport({ origin, observerKey, fe
 export function createCuxSuccessorObserver({
   app, postObservation, checkCredentialDelivery, claimCreate, prepareSuccessorCredential,
   now = () => Date.now(),
+  setTimeoutImpl = globalThis.setTimeout,
+  clearTimeoutImpl = globalThis.clearTimeout,
 }) {
   if (!app || typeof app.call !== 'function' || typeof postObservation !== 'function'
       || typeof checkCredentialDelivery !== 'function' || typeof claimCreate !== 'function'
-      || typeof prepareSuccessorCredential !== 'function' || typeof now !== 'function') {
+      || typeof prepareSuccessorCredential !== 'function' || typeof now !== 'function'
+      || typeof setTimeoutImpl !== 'function' || typeof clearTimeoutImpl !== 'function') {
     bad('trusted host dependencies are required');
   }
 
@@ -265,21 +436,17 @@ export function createCuxSuccessorObserver({
 
       // A claim may already have marked the CUX operation pending; leave that state for normal reconciliation.
       checkExpiry(prior, 'after claim');
-      let created;
-      try {
-        created = await app.call('create_thread', {
-          model: 'gpt-6.2-sol',
-          thinking: coordinatorMaxSelected ? 'max' : 'xhigh',
-          prompt: intent.prompt,
-          title: intent.title,
-          target: { type: 'project', projectId: intent.native_project_id, environment: { type: 'local' } },
-        });
-      } catch {
-        bad('native create outcome is unconfirmed; do not repeat creation');
-      }
-      exact(created, ['threadId', 'hostId'], 'create_thread result');
-      const successorId = uuid(created.threadId, 'create_thread.threadId');
-      if (created.hostId !== HOST || successorId === intent.source_thread_id) bad('native create result conflicts');
+      const createArgs = {
+        model: 'gpt-6.2-sol',
+        thinking: coordinatorMaxSelected ? 'max' : 'xhigh',
+        prompt: correlatePrompt(intent.prompt, intent.source_thread_id, claim.operation_id),
+        title: intent.title,
+        target: { type: 'project', projectId: intent.native_project_id, environment: { type: 'local' } },
+      };
+      const created = await boundedCreateThread(
+        app, createArgs, intent, claim, setTimeoutImpl, clearTimeoutImpl,
+      );
+      const successorId = confirmedThreadId(created, intent, claim);
 
       const successor = await readThread(app, successorId);
       if (successor.title !== intent.title) bad('native readback title does not match the requested title');

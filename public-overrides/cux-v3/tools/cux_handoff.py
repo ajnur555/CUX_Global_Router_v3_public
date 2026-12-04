@@ -12,7 +12,10 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
+import time
+from urllib.parse import quote
 import uuid
 
 MAX_REQUEST_BYTES = 32_000
@@ -21,6 +24,9 @@ MAX_HANDOFF_CHARS = 8_000
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _HASH = re.compile(r"^[0-9a-fA-F]{64}$")
 _TRAILING_VERSION = re.compile(r"^(.*?)(?:\s+v)(\d+)\.(\d+)$", re.IGNORECASE)
+_CORRELATION_SOURCE = "CUX_ROTATION_SOURCE_THREAD_ID="
+_CORRELATION_OPERATION = "CUX_ROTATION_OPERATION_ID="
+_CREATE_RECONCILE_DELAY_MS = 15_000
 _SECRET_MARKERS = re.compile(
     r"(?i)(?:-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|"
     r"\b(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|token|password|passwd|secret)\s*[:=]|"
@@ -50,16 +56,24 @@ _PREPARE_FIELDS = _COMMON | {
     "project_connection", "canonical_direction", "project_readback_confirmed", "project_readback_ref",
 }
 _OPTIONAL_FIELDS = {"transferred_waits", "successor_access_preflight"}
+_OPTIONAL_TRANSITION_FIELDS = {
+    "accept_ownership": {"operation_id"},
+    "mark_pending_creation": {"native_identity"},
+    "mark_creation_unknown": {"operation_id"},
+    "record_created": {"operation_id"},
+}
 _EXTERNAL_WAIT_TARGETS = {"another chat", "server", "provider", "human"}
 _TRANSITIONS = {
     "refresh_checkpoint": _PREPARE_FIELDS,
-    "mark_pending_creation": _COMMON | _DRAIN_GATE_FIELDS | {"successor_access_preflight"},
+    "mark_pending_creation": _COMMON | _DRAIN_GATE_FIELDS | {"successor_access_preflight", "native_identity"},
     "release_ownership": _COMMON | _DRAIN_GATE_FIELDS | {"checkpoint_sha256", "successor_thread_id", "project_id"},
-    "accept_ownership": _COMMON | {"successor_thread_id", "project_id", "release_id", "handoff_sha256"},
-    "mark_creation_unknown": _COMMON,
+    "accept_ownership": _COMMON | {"successor_thread_id", "project_id", "release_id", "handoff_sha256", "operation_id"},
+    "mark_creation_unknown": _COMMON | {"operation_id"},
     "record_no_creation": _COMMON | {"no_successor_confirmed", "reconciliation_ref"},
+    "reconcile_creation": _COMMON | {"native_list"},
+    "record_post_dedup": _COMMON | {"native_list", "archived_orphans"},
     "mark_project_connected": _COMMON | {"successor_thread_id", "project_id", "canonical_direction", "project_readback_confirmed", "tool_ref"},
-    "record_created": _COMMON | {"successor_thread_id", "successor_id_kind", "project_id", "tool_ref"},
+    "record_created": _COMMON | {"successor_thread_id", "successor_id_kind", "project_id", "tool_ref", "operation_id"},
     "record_archived": _COMMON | {"archived_thread_id", "tool_ref", "release_id"},
     "record_navigated": _COMMON | {"navigated_thread_id", "tool_ref"},
     "bootstrap_status": _COMMON | {"successor_thread_id", "project_id", "operation_id", "handoff_sha256"},
@@ -336,6 +350,14 @@ def _require_drained(data: dict, context: str) -> None:
         raise HandoffError(f"cannot {context}: pending_operations must be empty")
 
 
+def _successor_binding_valid(receipt: dict) -> bool:
+    attempts = receipt.get("creation_attempts")
+    if not isinstance(attempts, list) or not attempts or not isinstance(attempts[-1], dict):
+        return True  # Legacy receipts have no durable successor binding.
+    attempt = attempts[-1]
+    return "successor_thread_id" not in attempt or attempt["successor_thread_id"] == receipt.get("successor_thread_id")
+
+
 def _ownership_released(receipt: dict) -> bool:
     release = receipt.get("ownership_release")
     snapshot = receipt.get("drain_snapshot")
@@ -348,7 +370,8 @@ def _ownership_released(receipt: dict) -> bool:
         except HandoffError:
             return False
     return bool(
-        receipt.get("state") in {"created", "archived", "navigated"}
+        _successor_binding_valid(receipt)
+        and receipt.get("state") in {"created", "archived", "navigated"}
         and receipt.get("schema_version") == 2
         and isinstance(release, dict)
         and isinstance(release.get("release_id"), str)
@@ -376,6 +399,10 @@ def _ownership_released(receipt: dict) -> bool:
             receipt.get("project_connection") != "connected"
             or receipt.get("succession_readback_confirmed") is True
         )
+        and (
+            int(receipt.get("creation_attempt", 0)) < 2
+            or _post_dedup_valid(receipt)
+        )
     )
 
 
@@ -396,6 +423,319 @@ def _successor_accepted(receipt: dict) -> bool:
         and acceptance.get("handoff_sha256") == receipt.get("handoff_sha256")
         and acceptance.get("handoff_hash_validated") is True
     )
+
+
+def _epoch_ms(value: object, field: str) -> int:
+    if type(value) is not int or value <= 0:
+        raise HandoffError(f"{field} must be positive Unix milliseconds")
+    return value
+
+
+def _native_identity(value: object, project_id: str) -> dict:
+    if not isinstance(value, dict) or set(value) != {"host_id", "project_id", "cwd"}:
+        raise HandoffError("native_identity must contain host_id, project_id, and cwd from source readback")
+    normalized = {
+        "host_id": _text(value["host_id"], "native_identity.host_id", 256),
+        "project_id": _text(value["project_id"], "native_identity.project_id", 256),
+        "cwd": _text(value["cwd"], "native_identity.cwd", 1024),
+    }
+    if normalized["project_id"] != project_id:
+        raise HandoffError("native_identity project_id does not match the prepared project")
+    return normalized
+
+
+def _normalized_native_list(value: object) -> dict:
+    fields = {"observed_at_epoch_ms", "complete", "tool_ref", "threads"}
+    if not isinstance(value, dict) or set(value) != fields:
+        raise HandoffError("native_list must contain observed_at_epoch_ms, complete, tool_ref, and threads")
+    if not isinstance(value["complete"], bool):
+        raise HandoffError("native_list.complete must be boolean")
+    observed_at = _epoch_ms(value["observed_at_epoch_ms"], "native_list.observed_at_epoch_ms")
+    tool_ref = _text(value["tool_ref"], "native_list.tool_ref", 512)
+    rows = value["threads"]
+    if not isinstance(rows, list) or len(rows) > 500:
+        raise HandoffError("native_list.threads must be a complete list of at most 500 normalized rows")
+    normalized = []
+    seen = set()
+    row_fields = {"thread_id", "host_id", "project_id", "title", "created_at_epoch_ms", "archived"}
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != row_fields:
+            raise HandoffError("native_list thread rows must contain the exact normalized identity fields")
+        thread_id = _uuid(row["thread_id"], "native_list.thread_id")
+        if thread_id in seen:
+            raise HandoffError("native_list contains a duplicate thread_id")
+        seen.add(thread_id)
+        if not isinstance(row["archived"], bool):
+            raise HandoffError("native_list.archived must be boolean")
+        normalized.append({
+            "thread_id": thread_id,
+            "host_id": _text(row["host_id"], "native_list.host_id", 256),
+            "project_id": _text(row["project_id"], "native_list.project_id", 256),
+            "title": _text(row["title"], "native_list.title", 200),
+            "created_at_epoch_ms": _epoch_ms(row["created_at_epoch_ms"], "native_list.created_at_epoch_ms"),
+            "archived": row["archived"],
+        })
+    return {
+        "observed_at_epoch_ms": observed_at,
+        "complete": value["complete"],
+        "tool_ref": tool_ref,
+        "threads": normalized,
+    }
+
+
+def _correlation_identity(text: object) -> tuple[str | None, str | None] | None:
+    if not isinstance(text, str):
+        return None
+    lines = {line.strip() for line in text.splitlines()}
+    source_lines = [line[len(_CORRELATION_SOURCE):] for line in lines if line.startswith(_CORRELATION_SOURCE)]
+    operation_lines = [line[len(_CORRELATION_OPERATION):] for line in lines
+                       if line.startswith(_CORRELATION_OPERATION)]
+    if not source_lines and not operation_lines:
+        return None
+    source_value = None
+    operation_value = None
+    if len(source_lines) == 1:
+        try:
+            source_value = _uuid(source_lines[0], "local start-message source_thread_id")
+        except HandoffError:
+            pass
+    if len(operation_lines) == 1:
+        try:
+            operation_value = _uuid(operation_lines[0], "local start-message operation_id")
+        except HandoffError:
+            pass
+    return source_value, operation_value
+
+
+def _marker_operation(text: object, source_id: str, operation_id: str) -> str | None:
+    correlation = _correlation_identity(text)
+    if correlation != (source_id, operation_id):
+        return None
+    return operation_id
+
+
+def _record_create_thread_prompt(record: object) -> str | None:
+    if not isinstance(record, dict) or record.get("type") != "response_item":
+        return None
+    payload = record.get("payload")
+    if (
+        not isinstance(payload, dict)
+        or payload.get("type") != "function_call_output"
+        or payload.get("name") != "create_thread"
+        or payload.get("namespace") != "codex_app"
+    ):
+        return None
+    output = payload.get("output")
+    return output if isinstance(output, str) else None
+
+
+def _timestamp_ms(value: object) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = int(value)
+        return number if number > 10_000_000_000 else number * 1000
+    if isinstance(value, str):
+        try:
+            from datetime import datetime
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                return None
+            return int(parsed.timestamp() * 1000)
+        except (ValueError, OverflowError):
+            return None
+    return None
+
+
+def _codex_data_root() -> Path:
+    configured = os.environ.get("CODEX_HOME")
+    return Path(configured).expanduser() if configured else Path.home() / ".codex"
+
+
+def _scan_local_creation_evidence(
+    *, source_id: str, operation_ids: list[str], identity: dict, successor_title: str,
+    started_at_epoch_ms: int,
+) -> dict:
+    """Read only the local metadata needed to correlate fresh successor sessions."""
+    root = _codex_data_root()
+    db_path = root / "state_5.sqlite"
+    sessions_root = root / "sessions"
+    index_path = root / "session_index.jsonl"
+    candidates: dict[str, str] = {}
+    ambiguous_ids: set[str] = set()
+    source_refs = []
+    complete = True
+
+    if not db_path.is_file():
+        complete = False
+    else:
+        try:
+            db_uri = "file:" + quote(db_path.resolve().as_posix(), safe="/:") + "?mode=ro"
+            connection = sqlite3.connect(db_uri, uri=True)
+            try:
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(threads)")}
+                required = {
+                    "id", "created_at", "created_at_ms", "cwd", "title", "archived",
+                    "project_id", "first_user_message", "preview", "rollout_path",
+                }
+                if not required.issubset(columns):
+                    complete = False
+                else:
+                    rows = connection.execute(
+                        "SELECT id, created_at, created_at_ms, cwd, title, archived, project_id, "
+                        "first_user_message, preview, rollout_path FROM threads "
+                        "WHERE (created_at_ms >= ? OR (created_at_ms IS NULL AND created_at * 1000 >= ?))",
+                        (started_at_epoch_ms, started_at_epoch_ms),
+                    )
+                    for row in rows:
+                        thread_id = row[0] if isinstance(row[0], str) else ""
+                        created_at = _timestamp_ms(row[2] if row[2] is not None else row[1])
+                        if not thread_id or created_at is None or created_at < started_at_epoch_ms:
+                            complete = False
+                            continue
+                        if thread_id == source_id:
+                            continue
+                        project_id = row[6] if isinstance(row[6], str) else ""
+                        cwd = row[3] if isinstance(row[3], str) else ""
+                        title = row[4] if isinstance(row[4], str) else ""
+                        if project_id and project_id != identity["project_id"]:
+                            continue
+                        if cwd and os.path.normcase(os.path.normpath(cwd)) != os.path.normcase(os.path.normpath(identity["cwd"])):
+                            continue
+                        operation_match = None
+                        for message in (row[7], row[8]):
+                            for operation_id in operation_ids:
+                                operation_match = _marker_operation(message, source_id, operation_id)
+                                if operation_match:
+                                    break
+                            if operation_match:
+                                break
+                        if operation_match:
+                            candidates[thread_id] = operation_match
+                        else:
+                            ambiguous_ids.add(thread_id)
+            finally:
+                connection.close()
+            source_refs.append("state_5.sqlite")
+        except (OSError, sqlite3.Error, ValueError):
+            complete = False
+
+    recent_index_ids: dict[str, str] = {}
+    if index_path.is_file():
+        try:
+            with index_path.open("r", encoding="utf-8") as stream:
+                for line in stream:
+                    entry = json.loads(line)
+                    if not isinstance(entry, dict):
+                        complete = False
+                        continue
+                    updated = _timestamp_ms(entry.get("updated_at"))
+                    thread_id = entry.get("id")
+                    title = entry.get("thread_name")
+                    if updated is not None and updated >= started_at_epoch_ms and isinstance(thread_id, str):
+                        recent_index_ids[thread_id] = title if isinstance(title, str) else ""
+                        if thread_id != source_id and title == successor_title and thread_id not in candidates:
+                            ambiguous_ids.add(thread_id)
+            source_refs.append("session_index.jsonl")
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            complete = False
+
+    if not sessions_root.is_dir():
+        complete = False
+    else:
+        try:
+            from datetime import date, timedelta
+            start_day = date.fromtimestamp(started_at_epoch_ms / 1000)
+            end_day = date.fromtimestamp(time.time())
+            days = (end_day - start_day).days
+            if days < 0 or days > 7:
+                complete = False
+            else:
+                for offset in range(days + 1):
+                    day = start_day + timedelta(days=offset)
+                    day_dir = sessions_root / day.strftime("%Y") / day.strftime("%m") / day.strftime("%d")
+                    if not day_dir.is_dir():
+                        continue
+                    for rollout_path in day_dir.glob("rollout-*.jsonl"):
+                        try:
+                            if int(rollout_path.stat().st_mtime * 1000) < started_at_epoch_ms - 60_000:
+                                continue
+                            meta = None
+                            create_prompt = None
+                            first_record_time = None
+                            with rollout_path.open("r", encoding="utf-8") as stream:
+                                for line in stream:
+                                    record = json.loads(line)
+                                    if first_record_time is None and isinstance(record, dict):
+                                        first_record_time = _timestamp_ms(record.get("timestamp"))
+                                    if isinstance(record, dict) and record.get("type") == "session_meta":
+                                        payload = record.get("payload")
+                                        if isinstance(payload, dict):
+                                            meta = payload
+                                            meta_id = meta.get("id")
+                                            meta_project = meta.get("project_id")
+                                            meta_cwd = meta.get("cwd")
+                                            meta_created = _timestamp_ms(meta.get("created_at") or meta.get("timestamp")) or first_record_time
+                                            if meta_id == source_id:
+                                                break
+                                            if isinstance(meta_project, str) and meta_project and meta_project != identity["project_id"]:
+                                                break
+                                            if isinstance(meta_cwd, str) and meta_cwd and os.path.normcase(os.path.normpath(meta_cwd)) != os.path.normcase(os.path.normpath(identity["cwd"])):
+                                                break
+                                            if meta_created is not None and meta_created < started_at_epoch_ms:
+                                                break
+                                    if create_prompt is None:
+                                        create_prompt = _record_create_thread_prompt(record)
+                                    if meta is not None and create_prompt is not None:
+                                        break
+                            if meta is None:
+                                complete = False
+                                continue
+                            thread_id = meta.get("id")
+                            if not isinstance(thread_id, str) or thread_id == source_id:
+                                continue
+                            project_id = meta.get("project_id") if isinstance(meta.get("project_id"), str) else ""
+                            cwd = meta.get("cwd") if isinstance(meta.get("cwd"), str) else ""
+                            if project_id and project_id != identity["project_id"]:
+                                continue
+                            if cwd and os.path.normcase(os.path.normpath(cwd)) != os.path.normcase(os.path.normpath(identity["cwd"])):
+                                continue
+                            created_at = _timestamp_ms(meta.get("created_at") or meta.get("timestamp")) or first_record_time
+                            if created_at is None:
+                                if thread_id in recent_index_ids and recent_index_ids[thread_id] == successor_title:
+                                    ambiguous_ids.add(thread_id)
+                                else:
+                                    complete = False
+                                continue
+                            if created_at < started_at_epoch_ms:
+                                continue
+                            if create_prompt is None:
+                                # An incomplete same-project rollout may hide the initial
+                                # create_thread output; do not treat it as proven absence.
+                                complete = False
+                                continue
+                            operation_match = None
+                            for operation_id in operation_ids:
+                                operation_match = _marker_operation(create_prompt, source_id, operation_id)
+                                if operation_match:
+                                    break
+                            title = meta.get("title") if isinstance(meta.get("title"), str) else recent_index_ids.get(thread_id, "")
+                            if operation_match:
+                                candidates[thread_id] = operation_match
+                            else:
+                                ambiguous_ids.add(thread_id)
+                        except (OSError, UnicodeError, json.JSONDecodeError):
+                            complete = False
+            source_refs.append("sessions/YYYY/MM/DD/rollout-*.jsonl")
+        except OSError:
+            complete = False
+
+    return {
+        "complete": complete,
+        "observed_at_epoch_ms": time.time_ns() // 1_000_000,
+        "candidates": [{"thread_id": thread_id, "operation_id": operation_id}
+                       for thread_id, operation_id in sorted(candidates.items())],
+        "ambiguous_thread_ids": sorted(ambiguous_ids),
+        "source_refs": source_refs,
+    }
 
 
 def _bootstrap_status_result(request: dict, receipt: dict) -> dict:
@@ -432,6 +772,354 @@ def _bootstrap_status_result(request: dict, receipt: dict) -> dict:
         "release_id": release["release_id"] if ownership_released else None,
         "handoff_sha256": validated_hash,
     }
+
+
+def _orphan_bootstrap_result(request: dict, receipt: dict) -> dict | None:
+    if not _successor_binding_valid(receipt):
+        raise HandoffError("bootstrap successor UUID does not match the durable creation attempt")
+    if receipt.get("ownership_release") is not None and not _ownership_released(receipt):
+        raise HandoffError("nested ownership release is invalid; reconcile manually")
+    if receipt.get("successor_acceptance") is not None and not _successor_accepted(receipt):
+        raise HandoffError("nested successor acceptance is invalid; reconcile manually")
+    requested_operation_id = _uuid(request["operation_id"], "operation_id")
+    if request["project_id"] != receipt.get("project_id"):
+        raise HandoffError("bootstrap project does not match the handoff project")
+    superseded = receipt.get("superseded_operation_ids", [])
+    if not isinstance(superseded, list) or any(not isinstance(value, str) or not _UUID.fullmatch(value) for value in superseded):
+        raise HandoffError("superseded operation history is invalid; reconcile manually")
+    attempt_ids = receipt.get("creation_attempts", [])
+    known_operations = set()
+    if isinstance(attempt_ids, list):
+        for attempt in attempt_ids:
+            if isinstance(attempt, dict) and isinstance(attempt.get("operation_id"), str) and _UUID.fullmatch(attempt["operation_id"]):
+                known_operations.add(attempt["operation_id"].lower())
+    if requested_operation_id in {value.lower() for value in superseded}:
+        return {
+            "status": "orphan_duplicate",
+            "canonical_successor_thread_id": receipt.get("successor_thread_id"),
+            "action": "self_archive_and_exit",
+        }
+    canonical = receipt.get("successor_thread_id")
+    if (
+        canonical is not None
+        and request["successor_thread_id"] != canonical
+        and requested_operation_id in known_operations | {str(receipt.get("operation_id", "")).lower()}
+    ):
+        return {
+            "status": "orphan_duplicate",
+            "canonical_successor_thread_id": canonical,
+            "action": "self_archive_and_exit",
+        }
+    return None
+
+
+def _reconciliation_record(receipt: dict, native_list: dict, local: dict, result: str,
+                           native_ids: list[str], local_ids: list[str]) -> dict:
+    attempts = receipt.get("creation_attempts")
+    attempt = attempts[-1]
+    return {
+        "reconciliation_id": str(uuid.uuid4()),
+        "creation_attempt": attempt["creation_attempt"],
+        "operation_id": attempt["operation_id"],
+        "result": result,
+        "observed_at_epoch_ms": time.time_ns() // 1_000_000,
+        "native": {
+            "complete": native_list["complete"],
+            "observed_at_epoch_ms": native_list["observed_at_epoch_ms"],
+            "tool_ref": native_list["tool_ref"],
+            "candidate_thread_ids": native_ids,
+        },
+        "local": {
+            "complete": local["complete"],
+            "observed_at_epoch_ms": local["observed_at_epoch_ms"],
+            "source_refs": local["source_refs"],
+            "candidate_thread_ids": local_ids,
+            "ambiguous_thread_ids": local["ambiguous_thread_ids"],
+        },
+    }
+
+
+def _reconcile_creation(receipt: dict, native_list: dict) -> dict:
+    attempt_number = int(receipt.get("creation_attempt", 0))
+    attempts = receipt.get("creation_attempts")
+    if not isinstance(attempts, list) or not attempts or len(attempts) != attempt_number:
+        raise HandoffError("durable creation attempt history is invalid; reconcile manually")
+    if attempt_number >= 2 or receipt.get("manual_reconciliation_required") is True:
+        return {"status": "creation_unknown", "stop_to_human": True,
+                "operation_id": receipt.get("operation_id"), "creation_attempt": attempt_number}
+    if attempt_number != 1:
+        raise HandoffError("only the first unknown creation attempt can be auto-reconciled")
+    attempt = attempts[-1]
+    unknown_at = attempt.get("unknown_at_epoch_ms")
+    if type(unknown_at) is not int:
+        raise HandoffError("creation_unknown has no durable timestamp")
+    now_ms = time.time_ns() // 1_000_000
+    if (now_ms - unknown_at < _CREATE_RECONCILE_DELAY_MS
+            or native_list["observed_at_epoch_ms"] - unknown_at < _CREATE_RECONCILE_DELAY_MS
+            or native_list["observed_at_epoch_ms"] > now_ms):
+        raise HandoffError("creation reconciliation requires a native observation at least 15 seconds after creation_unknown")
+    previous = receipt.get("creation_reconciliations")
+    if not isinstance(previous, list):
+        previous = []
+    if previous and previous[-1].get("operation_id") == attempt["operation_id"]:
+        latest = previous[-1]
+        if latest.get("result") == "no_successor_found":
+            return {"status": "record_no_creation_ready", "next_action": "record_no_creation",
+                    "reconciliation_ref": latest["reconciliation_id"], "receipt": receipt}
+        if latest.get("result") == "manual_reconciliation_required":
+            return {"status": "creation_unknown", "stop_to_human": True,
+                    "operation_id": attempt["operation_id"], "creation_attempt": attempt_number,
+                    "receipt": receipt}
+    identity = receipt.get("native_identity")
+    if not isinstance(identity, dict):
+        return {"status": "reconciliation_incomplete", "stop_to_human": False,
+                "retry_action": "reconcile_creation", "reason": "confirmed source native_identity is missing"}
+    first_started = receipt.get("first_create_started_at_epoch_ms")
+    if type(first_started) is not int:
+        return {"status": "reconciliation_incomplete", "stop_to_human": False,
+                "retry_action": "reconcile_creation", "reason": "first create start time is missing"}
+    if not native_list["complete"]:
+        return {"status": "reconciliation_incomplete", "stop_to_human": False,
+                "retry_action": "reconcile_creation", "reason": "native list observation is incomplete"}
+    local = _scan_local_creation_evidence(
+        source_id=receipt["source_thread_id"],
+        operation_ids=[attempt["operation_id"]],
+        identity=identity,
+        successor_title=receipt["successor_title"],
+        started_at_epoch_ms=first_started,
+    )
+    if not local["complete"]:
+        return {"status": "reconciliation_incomplete", "stop_to_human": False,
+                "retry_action": "reconcile_creation", "reason": "local Codex evidence is incomplete"}
+    local_candidates = {item["thread_id"]: item["operation_id"] for item in local["candidates"]}
+    lower_bound = (first_started // 1000) * 1000
+    native_candidates = []
+    native_conflicts = []
+    for row in native_list["threads"]:
+        if row["thread_id"] == receipt["source_thread_id"] or row["created_at_epoch_ms"] < lower_bound:
+            continue
+        if row["thread_id"] not in local_candidates and row["title"] != receipt["successor_title"]:
+            continue
+        if row["host_id"] != identity["host_id"] or row["project_id"] != identity["project_id"]:
+            if row["thread_id"] in local_candidates:
+                native_conflicts.append(row["thread_id"])
+            continue
+        native_candidates.append(row)
+    native_ids = sorted(row["thread_id"] for row in native_candidates)
+    local_ids = sorted(local_candidates)
+    result = "manual_reconciliation_required"
+    canonical = None
+    if not local["ambiguous_thread_ids"] and not native_conflicts:
+        if (len(native_ids) == 1 and len(local_ids) == 1 and native_ids[0] == local_ids[0]
+                and native_candidates[0]["archived"] is False):
+            result = "successor_found"
+            canonical = native_ids[0]
+        elif not native_ids and not local_ids:
+            result = "no_successor_found"
+    proof = _reconciliation_record(receipt, native_list, local, result, native_ids, local_ids)
+    if len(previous) >= 20:
+        raise HandoffError("creation reconciliation history is exhausted")
+    previous.append(proof)
+    receipt["creation_reconciliations"] = previous
+    attempt["reconciled_at_epoch_ms"] = proof["observed_at_epoch_ms"]
+    if result == "successor_found":
+        attempt["result"] = "created"
+        attempt["successor_thread_id"] = canonical
+        receipt["creation_attempts"] = attempts
+        receipt.update(
+            state="created",
+            successor_thread_id=canonical,
+            successor_id_kind="thread_id",
+            successor_client_thread_id=None,
+            tool_ref=native_list["tool_ref"],
+            creation_confirmed_at_epoch_ms=proof["observed_at_epoch_ms"],
+        )
+        return {"status": "created", "reconciled": True, "successor_thread_id": canonical,
+                "archive_ready": _archive_ready(receipt), "receipt": receipt}
+    if result == "no_successor_found":
+        receipt["creation_attempts"] = attempts
+        return {"status": "record_no_creation_ready", "next_action": "record_no_creation",
+                "reconciliation_ref": proof["reconciliation_id"], "receipt": receipt}
+    attempt["result"] = "manual_reconciliation_required"
+    receipt["creation_attempts"] = attempts
+    receipt["manual_reconciliation_required"] = True
+    return {"status": "creation_unknown", "stop_to_human": True,
+            "operation_id": attempt["operation_id"], "creation_attempt": attempt_number,
+            "receipt": receipt}
+
+
+def _post_dedup_valid(receipt: dict) -> bool:
+    proof = receipt.get("post_dedup")
+    attempts = receipt.get("creation_attempts")
+    if not isinstance(proof, dict) or not isinstance(attempts, list) or len(attempts) != 2:
+        return False
+    current = attempts[-1]
+    duplicates = receipt.get("orphan_duplicates")
+    if not isinstance(duplicates, list):
+        return False
+    known_ids = {item.get("operation_id") for item in attempts if isinstance(item, dict)}
+    return bool(
+        proof.get("creation_attempt") == 2
+        and proof.get("operation_id") == current.get("operation_id")
+        and proof.get("canonical_successor_thread_id") == receipt.get("successor_thread_id")
+        and type(proof.get("verified_at_epoch_ms")) is int
+        and proof["verified_at_epoch_ms"] >= current.get("started_at_epoch_ms", 0)
+        and proof.get("native_complete") is True
+        and proof.get("local_complete") is True
+        and isinstance(proof.get("native_tool_ref"), str)
+        and bool(proof.get("native_tool_ref"))
+        and isinstance(proof.get("local_source_refs"), list)
+        and bool(proof.get("local_source_refs"))
+        and proof.get("orphan_thread_ids") == [item.get("thread_id") for item in duplicates]
+        and all(
+            isinstance(item, dict)
+            and item.get("thread_id") != receipt.get("successor_thread_id")
+            and item.get("operation_id") in known_ids
+            and item.get("status") == "archived"
+            and item.get("archive_evidence") in {"archive_thread", "native_archived_readback"}
+            and isinstance(item.get("archive_tool_ref"), str)
+            and bool(item.get("archive_tool_ref"))
+            for item in duplicates
+        )
+    )
+
+
+def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[dict]) -> dict:
+    if receipt.get("ownership_release") is not None:
+        raise HandoffError("post-dedup cannot be changed after ownership release")
+    attempts = receipt.get("creation_attempts")
+    if not isinstance(attempts, list) or len(attempts) != 2 or attempts[-1].get("result") != "created":
+        raise HandoffError("post-dedup proof requires two durable attempts and a created second successor")
+    identity = receipt.get("native_identity")
+    first_started = receipt.get("first_create_started_at_epoch_ms")
+    if not isinstance(identity, dict) or type(first_started) is not int:
+        raise HandoffError("confirmed source identity or first create time is missing")
+    if not native_list["complete"] or native_list["observed_at_epoch_ms"] < attempts[-1].get("started_at_epoch_ms", 0):
+        raise HandoffError("post-dedup native list must be complete and observed after attempt 2 started")
+    operation_ids = [item["operation_id"] for item in attempts]
+    local = _scan_local_creation_evidence(
+        source_id=receipt["source_thread_id"], operation_ids=operation_ids, identity=identity,
+        successor_title=receipt["successor_title"], started_at_epoch_ms=first_started,
+    )
+    existing_orphans = receipt.get("orphan_duplicates", [])
+    if not isinstance(existing_orphans, list):
+        raise HandoffError("orphan duplicate receipt is invalid")
+    previous_orphan_ids = {item.get("thread_id") for item in existing_orphans if isinstance(item, dict)}
+    if (not local["complete"]
+            or any(thread_id not in previous_orphan_ids for thread_id in local["ambiguous_thread_ids"])):
+        raise HandoffError("post-dedup local session evidence is incomplete or ambiguous")
+    local_candidates = {item["thread_id"]: item["operation_id"] for item in local["candidates"]}
+    canonical = receipt.get("successor_thread_id")
+    if local_candidates.get(canonical) != attempts[-1]["operation_id"]:
+        raise HandoffError("post-dedup local evidence does not identify the canonical attempt 2 successor")
+    existing_by_id = {}
+    for item in existing_orphans:
+        if not isinstance(item, dict) or item.get("thread_id") in existing_by_id:
+            raise HandoffError("orphan duplicate receipt is invalid")
+        existing_by_id[item["thread_id"]] = item
+        if item["thread_id"] not in local_candidates:
+            local_candidates[item["thread_id"]] = item.get("operation_id")
+    lower_bound = (first_started // 1000) * 1000
+    native_by_id = {row["thread_id"]: row for row in native_list["threads"]}
+    native_candidates = {}
+    for row in native_list["threads"]:
+        if row["thread_id"] == receipt["source_thread_id"] or row["created_at_epoch_ms"] < lower_bound:
+            continue
+        in_scope = row["host_id"] == identity["host_id"] and row["project_id"] == identity["project_id"]
+        if not in_scope:
+            if row["thread_id"] in local_candidates:
+                raise HandoffError("post-dedup native identity conflicts with local operation evidence")
+            continue
+        if row["title"] == receipt["successor_title"] or row["thread_id"] in local_candidates:
+            native_candidates[row["thread_id"]] = row
+    if any(thread_id not in native_candidates for thread_id in local_candidates):
+        raise HandoffError("post-dedup local and native thread lists conflict")
+    if any(thread_id not in local_candidates for thread_id in native_candidates):
+        raise HandoffError("post-dedup found a same-title native thread without source/operation correlation")
+    if canonical not in native_candidates:
+        raise HandoffError("post-dedup native list does not contain the canonical successor")
+    if native_by_id[canonical]["archived"]:
+        raise HandoffError("post-dedup canonical successor is archived; ownership release is blocked")
+    orphan_ids = sorted(set(local_candidates) - {canonical})
+    requested_receipts = {item["thread_id"]: item for item in archived_orphans}
+    if set(requested_receipts) - set(orphan_ids):
+        raise HandoffError("archive readback does not match a correlated orphan duplicate")
+    orphan_receipts = []
+    archive_required = []
+    for thread_id in orphan_ids:
+        operation_id = local_candidates[thread_id]
+        row = native_by_id[thread_id]
+        existing = existing_by_id.get(thread_id)
+        if existing is not None and existing.get("operation_id") != operation_id:
+            raise HandoffError("stored orphan operation_id conflicts with current local correlation")
+        requested = requested_receipts.get(thread_id)
+        if requested is not None and requested["operation_id"] != operation_id:
+            raise HandoffError("orphan archive operation_id does not match local start-message correlation")
+        if row["archived"]:
+            if requested is not None:
+                archive_ref = requested["archive_tool_ref"]
+                archive_evidence = "archive_thread"
+            elif existing is not None and existing.get("status") == "archived":
+                archive_ref = existing["archive_tool_ref"]
+                archive_evidence = existing["archive_evidence"]
+            elif existing is not None and existing.get("status") == "archive_required":
+                raise HandoffError("source archive action has no confirmed archive_thread readback")
+            else:
+                archive_ref = native_list["tool_ref"]
+                archive_evidence = "native_archived_readback"
+            status = "archived"
+        else:
+            if existing is not None and existing.get("status") == "archived":
+                raise HandoffError("previously archived orphan is active in the native readback")
+            if requested is not None:
+                raise HandoffError("orphan archive readback is not reflected in the native archived state")
+            status = "archive_required"
+            archive_ref = None
+            archive_evidence = None
+            archive_required.append({"thread_id": thread_id, "operation_id": operation_id})
+        orphan_receipts.append({
+            "thread_id": thread_id,
+            "operation_id": operation_id,
+            "status": status,
+            "first_seen_at_epoch_ms": existing.get("first_seen_at_epoch_ms") if existing else time.time_ns() // 1_000_000,
+            "first_seen_native_tool_ref": existing.get("first_seen_native_tool_ref") if existing else native_list["tool_ref"],
+            "first_seen_local_source_refs": existing.get("first_seen_local_source_refs") if existing else local["source_refs"],
+            "archive_tool_ref": archive_ref,
+            "archive_evidence": archive_evidence,
+            "archived_at_epoch_ms": time.time_ns() // 1_000_000 if status == "archived" else None,
+        })
+    receipt["orphan_duplicates"] = orphan_receipts
+    if archive_required:
+        receipt["post_dedup"] = None
+        receipt["post_dedup_scan"] = {
+            "creation_attempt": 2,
+            "operation_id": attempts[-1]["operation_id"],
+            "canonical_successor_thread_id": canonical,
+            "native_tool_ref": native_list["tool_ref"],
+            "native_observed_at_epoch_ms": native_list["observed_at_epoch_ms"],
+            "local_observed_at_epoch_ms": local["observed_at_epoch_ms"],
+            "local_source_refs": local["source_refs"],
+        }
+        return {"status": "archive_required", "action": "archive_thread",
+                "archive_required": archive_required, "archive_ready": False, "receipt": receipt}
+    receipt["post_dedup"] = {
+        "creation_attempt": 2,
+        "operation_id": attempts[-1]["operation_id"],
+        "canonical_successor_thread_id": canonical,
+        "verified_at_epoch_ms": time.time_ns() // 1_000_000,
+        "native_complete": True,
+        "native_observed_at_epoch_ms": native_list["observed_at_epoch_ms"],
+        "native_tool_ref": native_list["tool_ref"],
+        "local_complete": True,
+        "local_observed_at_epoch_ms": local["observed_at_epoch_ms"],
+        "local_source_refs": local["source_refs"],
+        "orphan_thread_ids": orphan_ids,
+    }
+    receipt.pop("post_dedup_scan", None)
+    if not _post_dedup_valid(receipt):
+        raise HandoffError("post-dedup proof failed its receipt consistency check")
+    return {"status": "post_dedup_recorded", "idempotent": False,
+            "archive_ready": _archive_ready(receipt), "receipt": receipt}
 
 
 def _artifacts_module():
@@ -668,9 +1356,9 @@ def _check_request(request: object) -> tuple[dict, str]:
     is_checkpoint = action in {"prepare", "refresh_checkpoint"}
     fields = _PREPARE_FIELDS if is_checkpoint else _TRANSITIONS.get(action)
     if fields is None:
-        raise HandoffError("action must be prepare, refresh_checkpoint, mark_pending_creation, mark_creation_unknown, record_no_creation, mark_project_connected, record_created, release_ownership, accept_ownership, record_archived, record_navigated, bootstrap_status, or status")
+        raise HandoffError("action must be prepare, refresh_checkpoint, mark_pending_creation, mark_creation_unknown, reconcile_creation, record_no_creation, record_post_dedup, mark_project_connected, record_created, release_ownership, accept_ownership, record_archived, record_navigated, bootstrap_status, or status")
     unknown = set(request) - fields
-    missing = (fields - set(request)) - (_OPTIONAL_FIELDS & fields)
+    missing = (fields - set(request)) - (_OPTIONAL_FIELDS & fields) - _OPTIONAL_TRANSITION_FIELDS.get(action, set())
     # Optional values in prepare remain explicit to make checkpoint shape stable.
     if unknown:
         raise HandoffError("unsupported request fields: " + ", ".join(sorted(unknown)))
@@ -683,6 +1371,8 @@ def _check_request(request: object) -> tuple[dict, str]:
                 _uuid(request[key], key)
         if action == "record_created" and request.get("successor_id_kind") != "thread_id":
             raise HandoffError("successor_id_kind must be thread_id; client thread IDs are not accepted")
+        if action in {"record_created", "mark_creation_unknown"} and "operation_id" in request:
+            _uuid(request["operation_id"], "operation_id")
         if action == "record_no_creation" and request.get("no_successor_confirmed") is not True:
             raise HandoffError("record_no_creation requires a confirmed negative successor readback")
         if action == "record_no_creation":
@@ -699,6 +1389,8 @@ def _check_request(request: object) -> tuple[dict, str]:
                 raise HandoffError(f"{hash_key} must be a SHA-256 hex digest")
             if action == "accept_ownership":
                 _uuid(request["release_id"], "release_id")
+                if "operation_id" in request:
+                    _uuid(request["operation_id"], "operation_id")
             if action == "bootstrap_status":
                 _uuid(request["operation_id"], "operation_id")
         if action == "mark_project_connected":
@@ -721,10 +1413,40 @@ def _check_request(request: object) -> tuple[dict, str]:
                 or not _HASH.fullmatch(request["checkpoint_sha256"])
             ):
                 raise HandoffError("checkpoint_sha256 must be a SHA-256 hex digest")
+        if action == "mark_pending_creation":
+            normalized_request = dict(request)
+            if "native_identity" in request:
+                normalized_request["native_identity"] = _native_identity(
+                    request["native_identity"],
+                    request["native_identity"].get("project_id") if isinstance(request["native_identity"], dict) else "",
+                )
+        else:
+            normalized_request = dict(request)
+        if action in {"reconcile_creation", "record_post_dedup"}:
+            normalized_request["native_list"] = _normalized_native_list(request["native_list"])
+        if action == "record_post_dedup":
+            archived = request["archived_orphans"]
+            if not isinstance(archived, list) or len(archived) > 100:
+                raise HandoffError("archived_orphans must be a bounded list of official archive readbacks")
+            normalized_archived = []
+            seen_archived = set()
+            for item in archived:
+                if not isinstance(item, dict) or set(item) != {"thread_id", "operation_id", "archive_tool_ref"}:
+                    raise HandoffError("archived_orphans entries require thread_id, operation_id, and archive_tool_ref")
+                thread_id = _uuid(item["thread_id"], "archived_orphans.thread_id")
+                if thread_id in seen_archived:
+                    raise HandoffError("archived_orphans contains a duplicate thread_id")
+                seen_archived.add(thread_id)
+                normalized_archived.append({
+                    "thread_id": thread_id,
+                    "operation_id": _uuid(item["operation_id"], "archived_orphans.operation_id"),
+                    "archive_tool_ref": _text(item["archive_tool_ref"], "archived_orphans.archive_tool_ref", 512),
+                })
+            normalized_request["archived_orphans"] = normalized_archived
         for key in ("project_id", "tool_ref"):
             if key in request:
                 _text(request[key], key, 512)
-        normalized_request = {**request, "source_thread_id": source_id}
+        normalized_request = {**normalized_request, "source_thread_id": source_id}
         if action in {"mark_pending_creation", "release_ownership"}:
             normalized_request["transferred_waits"] = _transferred_waits(request.get("transferred_waits", []))
         return normalized_request, action
@@ -807,12 +1529,18 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
         if sys.platform == "darwin":
             import cux_macos_fs as mac
             mac.child("handoffs", receipt_path, file=True)
-            mac.child("handoffs", handoff_path, file=True)
         _assert_under_root(receipt_path, root, "creation receipt")
-        _assert_under_root(handoff_path, root, "HANDOFF.md")
-        if not root.is_dir() or not receipt_path.is_file() or not handoff_path.is_file():
+        if not root.is_dir() or not receipt_path.is_file():
             raise HandoffError("checkpoint is missing; prepare it before lifecycle transitions")
         receipt = _read_receipt(receipt_path)
+        orphan = _orphan_bootstrap_result(data, receipt)
+        if orphan is not None:
+            return orphan
+        if sys.platform == "darwin":
+            mac.child("handoffs", handoff_path, file=True)
+        _assert_under_root(handoff_path, root, "HANDOFF.md")
+        if not handoff_path.is_file():
+            raise HandoffError("checkpoint is missing; prepare it before lifecycle transitions")
         _validate_checkpoint(handoff_path, receipt, source_id)
         return _bootstrap_status_result(data, receipt)
 
@@ -902,6 +1630,7 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 "source_thread_id": source_id,
                 "project_id": data["project_id"],
                 "successor_title": data["successor_title"],
+                "native_identity": None,
                 "project_connection": data["project_connection"],
                 "canonical_direction": data["canonical_direction"] or None,
                 "project_readback_confirmed": data["project_readback_confirmed"],
@@ -916,7 +1645,11 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 "tool_ref": None,
                 "pre_creation_assertions": None,
                 "creation_attempt": 0,
+                "creation_attempts": [],
+                "superseded_operation_ids": [],
                 "creation_reconciliations": [],
+                "orphan_duplicates": [],
+                "post_dedup": None,
                 "drain_snapshot": _drain_snapshot(data),
                 "checkpoint_revisions": [],
                 "ownership_release": None,
@@ -970,6 +1703,32 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             _require_drained(data, "begin creation")
             if _drain_snapshot(data) != receipt.get("drain_snapshot"):
                 raise HandoffError("cannot begin creation: drain inventory changed; refresh_checkpoint first")
+            attempt_number = int(receipt.get("creation_attempt", 0)) + 1
+            if attempt_number > 2:
+                raise HandoffError("automatic successor creation is limited to one retry; stop for human reconciliation")
+            identity = data.get("native_identity")
+            if identity is None and attempt_number != 1:
+                raise HandoffError("retry requires confirmed source native_identity")
+            if identity is not None and identity["project_id"] != receipt.get("project_id"):
+                raise HandoffError("native_identity project does not match the checkpoint project")
+            previous_identity = receipt.get("native_identity")
+            if previous_identity is not None and identity is not None and previous_identity != identity:
+                raise HandoffError("native source identity changed between creation attempts")
+            attempts = receipt.get("creation_attempts")
+            previous_attempt_count = int(receipt.get("creation_attempt", 0))
+            if attempts is None and previous_attempt_count == 0:
+                attempts = []
+            if not isinstance(attempts, list) or len(attempts) != previous_attempt_count:
+                raise HandoffError("durable creation attempt history is invalid; reconcile manually")
+            if attempt_number == 2:
+                superseded = receipt.get("superseded_operation_ids", [])
+                if not isinstance(superseded, list) or superseded[-1:] != [receipt.get("operation_id")]:
+                    raise HandoffError("retry requires the first operation_id to be durably superseded")
+            started_at = time.time_ns() // 1_000_000
+            operation_id = (
+                _uuid(receipt.get("operation_id"), "prepared operation_id")
+                if attempt_number == 1 else str(uuid.uuid4())
+            )
             required = {
                 key: data[key] for key in sorted(_DRAIN_GATE_FIELDS)
                 if key != "transferred_waits" or data[key]
@@ -977,17 +1736,30 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             if access_preflight is not None:
                 required["successor_access_preflight"] = access_preflight
             receipt["state"] = "pending_creation"
+            if identity is not None:
+                receipt["native_identity"] = identity
             receipt["pre_creation_assertions"] = required
-            receipt["creation_attempt"] = int(receipt.get("creation_attempt", 0)) + 1
-            receipt["operation_id"] = str(uuid.uuid5(
-                uuid.UUID(source_id),
-                receipt["handoff_sha256"] + ":" + str(receipt["creation_attempt"]),
-            ))
+            receipt["creation_attempt"] = attempt_number
+            receipt["operation_id"] = operation_id
+            if attempt_number == 1:
+                receipt["first_create_started_at_epoch_ms"] = started_at
+            attempts.append({
+                "creation_attempt": attempt_number,
+                "operation_id": operation_id,
+                "started_at_epoch_ms": started_at,
+                "unknown_at_epoch_ms": None,
+                "result": "pending",
+            })
+            receipt["creation_attempts"] = attempts
             _atomic_json(receipt_path, receipt)
             return {"status": receipt["state"], "receipt": receipt}
         if action == "release_ownership":
             if state != "created":
                 raise HandoffError("ownership release requires a ready created successor")
+            if not _successor_binding_valid(receipt):
+                raise HandoffError("ownership release successor UUID does not match the durable creation attempt")
+            if int(receipt.get("creation_attempt", 0)) >= 2 and not _post_dedup_valid(receipt):
+                raise HandoffError("attempt 2 requires recorded post-dedup proof before ownership release")
             if _current_thread_id() != source_id:
                 raise HandoffError("only the actual source thread can release its ownership")
             if receipt.get("schema_version") != 2 or not isinstance(receipt.get("drain_snapshot"), dict):
@@ -1047,6 +1819,8 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 raise HandoffError("acceptance release authority does not match the durable receipt")
             if request["handoff_sha256"].lower() != receipt.get("handoff_sha256"):
                 raise HandoffError("acceptance handoff hash does not match the validated checkpoint")
+            if "operation_id" in request and request["operation_id"] != _uuid(receipt.get("operation_id"), "receipt operation_id"):
+                raise HandoffError("acceptance operation_id does not match the durable receipt")
             previous_acceptance = receipt.get("successor_acceptance")
             acceptance = {
                 "successor_thread_id": request["successor_thread_id"],
@@ -1057,29 +1831,91 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             }
             if previous_acceptance is not None and previous_acceptance != acceptance:
                 raise HandoffError("successor ownership was already accepted by a different identity")
-            receipt["successor_acceptance"] = acceptance
-            _atomic_json(receipt_path, receipt)
-            return {"status": state, "ownership_accepted": True, "receipt": receipt}
+            repeated = previous_acceptance is not None
+            if not repeated:
+                receipt["successor_acceptance"] = acceptance
+                _atomic_json(receipt_path, receipt)
+            return {
+                "status": state,
+                "ownership_accepted": True,
+                "release_id": release["release_id"],
+                "operation_id": receipt.get("operation_id"),
+                "idempotent": repeated,
+                "receipt": receipt,
+            }
         if action == "mark_creation_unknown":
             if state == "creation_unknown":
-                return {"status": state, "idempotent": True, "receipt": receipt}
+                return {"status": state, "idempotent": True,
+                        "stop_to_human": bool(receipt.get("manual_reconciliation_required")),
+                        "operation_id": receipt.get("operation_id"),
+                        "creation_attempt": receipt.get("creation_attempt"), "receipt": receipt}
             if state != "pending_creation":
                 raise HandoffError("only pending_creation can become creation_unknown")
+            if "operation_id" in request and request["operation_id"] != receipt.get("operation_id"):
+                raise HandoffError("creation_unknown operation_id does not match the active attempt")
+            if int(receipt.get("creation_attempt", 0)) >= 2 and "operation_id" not in request:
+                raise HandoffError("attempt 2 creation_unknown requires its durable operation_id")
+            attempts = receipt.get("creation_attempts")
+            if not isinstance(attempts, list) or not attempts or attempts[-1].get("operation_id") != receipt.get("operation_id"):
+                raise HandoffError("durable creation attempt is missing; reconcile manually")
+            unknown_at = time.time_ns() // 1_000_000
+            attempts[-1]["unknown_at_epoch_ms"] = unknown_at
+            attempts[-1]["result"] = "creation_unknown"
             receipt["state"] = "creation_unknown"
+            receipt["creation_attempts"] = attempts
+            stop_to_human = int(receipt.get("creation_attempt", 0)) >= 2
+            if stop_to_human:
+                receipt["manual_reconciliation_required"] = True
             _atomic_json(receipt_path, receipt)
-            return {"status": receipt["state"], "receipt": receipt}
+            return {"status": receipt["state"], "stop_to_human": stop_to_human,
+                    "operation_id": receipt.get("operation_id"),
+                    "creation_attempt": receipt.get("creation_attempt"),
+                    "unknown_at_epoch_ms": unknown_at, "receipt": receipt}
+        if action == "reconcile_creation":
+            if state != "creation_unknown":
+                raise HandoffError("creation reconciliation requires creation_unknown")
+            result = _reconcile_creation(receipt, data["native_list"])
+            _atomic_json(receipt_path, receipt)
+            return result
         if action == "record_no_creation":
             if state != "creation_unknown":
                 raise HandoffError("negative creation reconciliation requires creation_unknown")
             reconciliations = receipt.get("creation_reconciliations")
-            if not isinstance(reconciliations, list) or len(reconciliations) >= 20:
+            attempts = receipt.get("creation_attempts")
+            if not isinstance(reconciliations, list) or not reconciliations:
+                raise HandoffError("record_no_creation requires the latest complete two-source absence proof")
+            if (not isinstance(attempts, list) or not attempts
+                    or int(receipt.get("creation_attempt", 0)) != 1
+                    or receipt.get("manual_reconciliation_required") is True):
                 raise HandoffError("creation reconciliation history is invalid or exhausted")
-            reference = _text(request["reconciliation_ref"], "reconciliation_ref", 512)
-            reconciliations.append({"result": "no_successor_found", "tool_ref": reference})
+            reference = _uuid(request["reconciliation_ref"], "reconciliation_ref")
+            latest = reconciliations[-1]
+            if latest.get("result") != "no_successor_found" or latest.get("reconciliation_id") != reference:
+                raise HandoffError("record_no_creation requires the latest complete two-source absence proof")
+            if latest.get("operation_id") != receipt.get("operation_id") or latest.get("creation_attempt") != 1:
+                raise HandoffError("negative creation proof does not match the active attempt")
+            attempts[-1]["result"] = "no_successor_found"
+            receipt["creation_attempts"] = attempts
+            superseded = receipt.get("superseded_operation_ids", [])
+            if not isinstance(superseded, list) or receipt.get("operation_id") in superseded:
+                raise HandoffError("superseded operation history is invalid")
+            superseded.append(receipt["operation_id"])
+            receipt["superseded_operation_ids"] = superseded
+            latest["record_no_creation_ref"] = reference
             receipt["creation_reconciliations"] = reconciliations
             receipt["state"] = "prepared"
             _atomic_json(receipt_path, receipt)
-            return {"status": "prepared", "reconciled": True, "receipt": receipt}
+            return {"status": "retry_ready", "next_action": "mark_pending_creation",
+                    "reconciled": True, "superseded_operation_id": receipt["operation_id"],
+                    "receipt": receipt}
+        if action == "record_post_dedup":
+            if state != "created" or int(receipt.get("creation_attempt", 0)) < 2:
+                raise HandoffError("post-dedup proof applies only after a created second attempt")
+            if receipt.get("ownership_release") is not None:
+                raise HandoffError("post-dedup proof must be recorded before ownership release")
+            result = _record_post_dedup(receipt, data["native_list"], data["archived_orphans"])
+            _atomic_json(receipt_path, receipt)
+            return result
         if action == "mark_project_connected":
             successor = _uuid(request["successor_thread_id"], "successor_thread_id")
             project = _text(request["project_id"], "project_id", 256)
@@ -1109,11 +1945,26 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 raise HandoffError("successor must be a distinct thread UUID")
             if project != receipt.get("project_id"):
                 raise HandoffError("successor project does not match checkpoint project")
+            if "operation_id" in request and request["operation_id"] != receipt.get("operation_id"):
+                raise HandoffError("record_created operation_id does not match the active attempt")
+            if int(receipt.get("creation_attempt", 0)) >= 2 and "operation_id" not in request:
+                raise HandoffError("attempt 2 record_created requires its durable operation_id")
             if state == "created" and receipt.get("successor_thread_id") == successor:
                 return {"status": state, "idempotent": True, "archive_ready": _archive_ready(receipt), "receipt": receipt}
             if state not in {"pending_creation", "creation_unknown"}:
                 raise HandoffError("record_created requires pending_creation or creation_unknown")
+            if state == "creation_unknown" and int(receipt.get("creation_attempt", 0)) >= 2:
+                raise HandoffError("second creation attempt requires human reconciliation after creation_unknown")
+            attempts = receipt.get("creation_attempts")
+            if not isinstance(attempts, list) or not attempts or attempts[-1].get("operation_id") != receipt.get("operation_id"):
+                raise HandoffError("durable creation attempt is missing; reconcile manually")
+            confirmed_at = time.time_ns() // 1_000_000
+            attempts[-1]["result"] = "created"
+            attempts[-1]["successor_thread_id"] = successor
+            attempts[-1]["confirmed_at_epoch_ms"] = confirmed_at
+            receipt["creation_attempts"] = attempts
             receipt.update(state="created", successor_thread_id=successor, successor_id_kind="thread_id", successor_client_thread_id=None, tool_ref=tool_ref)
+            receipt["creation_confirmed_at_epoch_ms"] = confirmed_at
             _atomic_json(receipt_path, receipt)
             return {"status": "created", "archive_ready": _archive_ready(receipt), "receipt": receipt}
         if action == "record_archived":
@@ -1121,6 +1972,8 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             release = receipt.get("ownership_release")
             if receipt.get("project_connection") == "connected" and receipt.get("succession_readback_confirmed") is not True:
                 raise HandoffError("connected project requires successor project readback before source archive")
+            if int(receipt.get("creation_attempt", 0)) >= 2 and not _post_dedup_valid(receipt):
+                raise HandoffError("attempt 2 requires recorded post-dedup proof before ownership release")
             if not _ownership_released(receipt) or not isinstance(release, dict) or request["release_id"] != release.get("release_id"):
                 raise HandoffError("source archive requires the current durable ownership-release authority")
             if state == "archived" and archived == source_id:

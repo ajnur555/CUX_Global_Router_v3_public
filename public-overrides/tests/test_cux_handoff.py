@@ -3,8 +3,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest.mock import patch
@@ -19,6 +21,8 @@ SUCCESSOR = "22222222-2222-4222-8222-222222222222"
 OTHER = "33333333-3333-4333-8333-333333333333"
 THIRD = "44444444-4444-4444-8444-444444444444"
 PROJECT = "project-alpha"
+SUCCESSOR_TITLE = "CUX session v1.2"
+NATIVE_IDENTITY = {"host_id": "local", "project_id": PROJECT, "cwd": "F:\\GPT"}
 
 
 def windows_os_proxy():
@@ -111,8 +115,44 @@ def drained_transition(action, **extra):
         "completed_work": ["Implemented helper changes; evidence sha256:" + "a" * 64],
         "unstarted_backlog": ["No started work remains; carry only explicitly unstarted follow-up."],
     }
+    if action == "mark_pending_creation":
+        defaults["native_identity"] = dict(NATIVE_IDENTITY)
     defaults.update(extra)
     return transition(action, **defaults)
+
+
+def native_thread(thread_id, created_at_epoch_ms, *, title=SUCCESSOR_TITLE, archived=False,
+                  host_id="local", project_id=PROJECT):
+    return {
+        "thread_id": thread_id,
+        "host_id": host_id,
+        "project_id": project_id,
+        "title": title,
+        "created_at_epoch_ms": created_at_epoch_ms,
+        "archived": archived,
+    }
+
+
+def native_list(threads, *, observed_at_epoch_ms=None, complete=True, tool_ref="native:list_threads:readback"):
+    return {
+        "observed_at_epoch_ms": observed_at_epoch_ms or time.time_ns() // 1_000_000,
+        "complete": complete,
+        "tool_ref": tool_ref,
+        "threads": threads,
+    }
+
+
+def local_evidence(candidates=(), *, complete=True, ambiguous=(), observed_at_epoch_ms=None):
+    return {
+        "complete": complete,
+        "observed_at_epoch_ms": observed_at_epoch_ms or time.time_ns() // 1_000_000,
+        "candidates": [
+            {"thread_id": thread_id, "operation_id": operation_id}
+            for thread_id, operation_id in candidates
+        ],
+        "ambiguous_thread_ids": list(ambiguous),
+        "source_refs": ["state_5.sqlite", "session_index.jsonl", "sessions/YYYY/MM/DD/rollout-*.jsonl"],
+    }
 
 
 def successor_access_preflight(direction="main -> project", **overrides):
@@ -136,7 +176,7 @@ class HandoffTests(unittest.TestCase):
         self.temp.cleanup()
 
     def call(self, request):
-        runtime_id = SUCCESSOR if request.get("action") in {"accept_ownership", "bootstrap_status"} else request.get("source_thread_id", SOURCE)
+        runtime_id = request.get("successor_thread_id", SUCCESSOR) if request.get("action") in {"accept_ownership", "bootstrap_status"} else request.get("source_thread_id", SOURCE)
         with patch.dict(os.environ, {"CODEX_THREAD_ID": runtime_id}):
             return handoff.handle(request, root_override=self.base)
 
@@ -175,6 +215,31 @@ class HandoffTests(unittest.TestCase):
         }
         data.update(overrides)
         return transition("bootstrap_status", **data)
+
+    def begin_unknown(self):
+        self.call(prepare_request())
+        pending = self.call(drained_transition("mark_pending_creation"))
+        operation_id = pending["receipt"]["operation_id"]
+        unknown = self.call(transition("mark_creation_unknown", operation_id=operation_id))
+        return {"operation_id": operation_id, "unknown": unknown}
+
+    def expire_unknown(self):
+        receipt_path = self.base / SOURCE / "CREATION-RECEIPT.json"
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt["creation_attempts"][-1]["unknown_at_epoch_ms"] = time.time_ns() // 1_000_000 - 20_000
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        return receipt
+
+    def start_retry(self):
+        begun = self.begin_unknown()
+        self.expire_unknown()
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=local_evidence()):
+            proof = self.call(transition("reconcile_creation", native_list=native_list([])))
+        self.call(transition(
+            "record_no_creation", no_successor_confirmed=True,
+            reconciliation_ref=proof["reconciliation_ref"],
+        ))
+        return begun["operation_id"], self.call(drained_transition("mark_pending_creation"))
 
     def create_successor(self):
         self.call(prepare_request())
@@ -1010,17 +1075,36 @@ class HandoffTests(unittest.TestCase):
             ))
 
     def test_unknown_creation_blocks_second_create_until_actual_readback(self):
-        self.call(prepare_request())
-        self.call(drained_transition("mark_pending_creation"))
-        self.assertEqual(self.call(transition("mark_creation_unknown"))["status"], "creation_unknown")
+        begun = self.begin_unknown()
+        old_operation_id = begun["operation_id"]
         with self.assertRaisesRegex(handoff.HandoffError, "reconcile"):
             self.call(drained_transition("mark_pending_creation"))
-        self.assertEqual(self.call(transition(
+        with self.assertRaisesRegex(handoff.HandoffError, "two-source absence proof"):
+            self.call(transition(
+                "record_no_creation", no_successor_confirmed=True,
+                reconciliation_ref="44444444-4444-4444-8444-444444444444",
+            ))
+        self.expire_unknown()
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=local_evidence()):
+            proof = self.call(transition(
+                "reconcile_creation", native_list=native_list([]),
+            ))
+        self.assertEqual(proof["status"], "record_no_creation_ready")
+        reconciled = self.call(transition(
             "record_no_creation", no_successor_confirmed=True,
-            reconciliation_ref="confirmed-negative-readback-1",
-        ))["status"], "prepared")
-        self.assertEqual(self.call(drained_transition("mark_pending_creation"))["status"], "pending_creation")
-        result = self.call(transition("record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id", project_id=PROJECT, tool_ref="confirmed-readback-1"))
+            reconciliation_ref=proof["reconciliation_ref"],
+        ))
+        self.assertEqual(reconciled["status"], "retry_ready")
+        self.assertEqual(reconciled["receipt"]["superseded_operation_ids"], [old_operation_id])
+        retry = self.call(drained_transition("mark_pending_creation"))
+        self.assertEqual(retry["status"], "pending_creation")
+        self.assertEqual(retry["receipt"]["creation_attempt"], 2)
+        self.assertNotEqual(retry["receipt"]["operation_id"], old_operation_id)
+        result = self.call(transition(
+            "record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id",
+            project_id=PROJECT, tool_ref="confirmed-readback-1",
+            operation_id=retry["receipt"]["operation_id"],
+        ))
         self.assertEqual(result["status"], "created")
 
     def test_creation_archive_navigation_require_distinct_matching_thread_ids(self):
@@ -1169,8 +1253,12 @@ class HandoffTests(unittest.TestCase):
         receipt_path = self.base / SOURCE / "CREATION-RECEIPT.json"
         receipt_before = receipt_path.read_bytes()
 
+        orphan = self.call(self.bootstrap_request(successor_thread_id=OTHER))
+        self.assertEqual(orphan["status"], "orphan_duplicate")
+        self.assertEqual(orphan["canonical_successor_thread_id"], SUCCESSOR)
+        self.assertEqual(receipt_path.read_bytes(), receipt_before)
+
         for overrides in (
-            {"successor_thread_id": OTHER},
             {"project_id": "project-beta"},
             {"handoff_sha256": "b" * 64},
         ):
@@ -1387,6 +1475,199 @@ class HandoffTests(unittest.TestCase):
         self.call(transition("mark_creation_unknown"))
         with self.assertRaisesRegex(handoff.HandoffError, "different bytes"):
             self.call(prepare_request(status="Trying to reset after unknown create."))
+
+    def test_lost_create_answer_is_reconciled_from_both_sources_after_wait(self):
+        begun = self.begin_unknown()
+        initial = json.loads((self.base / SOURCE / "CREATION-RECEIPT.json").read_text(encoding="utf-8"))
+        started = initial["first_create_started_at_epoch_ms"]
+        candidate = native_thread(SUCCESSOR, started + 1_000)
+        local = local_evidence([(SUCCESSOR, begun["operation_id"])])
+        too_early = native_list([candidate], observed_at_epoch_ms=begun["unknown"]["unknown_at_epoch_ms"] + 15_000)
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=local):
+            with self.assertRaisesRegex(handoff.HandoffError, "15 seconds"):
+                self.call(transition("reconcile_creation", native_list=too_early))
+            self.expire_unknown()
+            incomplete_local = local_evidence(complete=False)
+            with patch.object(handoff, "_scan_local_creation_evidence", return_value=incomplete_local):
+                incomplete = self.call(transition(
+                    "reconcile_creation", native_list=native_list([candidate], complete=False),
+                ))
+            self.assertEqual(incomplete["status"], "reconciliation_incomplete")
+            self.assertFalse(incomplete["stop_to_human"])
+            result = self.call(transition("reconcile_creation", native_list=native_list([candidate])))
+        self.assertEqual(result["status"], "created")
+        self.assertEqual(result["successor_thread_id"], SUCCESSOR)
+        self.assertEqual(result["receipt"]["creation_attempt"], 1)
+
+    def test_second_creation_unknown_is_a_human_stop_without_a_third_attempt(self):
+        _first_operation, retry = self.start_retry()
+        operation_id = retry["receipt"]["operation_id"]
+        unknown = self.call(transition("mark_creation_unknown", operation_id=operation_id))
+        self.assertTrue(unknown["stop_to_human"])
+        receipt = self.expire_unknown()
+        started = receipt["first_create_started_at_epoch_ms"]
+        candidate = native_thread(SUCCESSOR, started + 10_000)
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=local_evidence([(SUCCESSOR, operation_id)])):
+            result = self.call(transition("reconcile_creation", native_list=native_list([candidate])))
+        self.assertEqual(result["status"], "creation_unknown")
+        self.assertTrue(result["stop_to_human"])
+        with self.assertRaisesRegex(handoff.HandoffError, "reconcile"):
+            self.call(drained_transition("mark_pending_creation"))
+        with self.assertRaisesRegex(handoff.HandoffError, "invalid or exhausted"):
+            self.call(transition(
+                "record_no_creation", no_successor_confirmed=True,
+                reconciliation_ref="44444444-4444-4444-8444-444444444444",
+            ))
+
+    def test_multiple_candidates_stop_without_canonicalizing(self):
+        begun = self.begin_unknown()
+        receipt = self.expire_unknown()
+        start = receipt["first_create_started_at_epoch_ms"]
+        local = local_evidence([(SUCCESSOR, begun["operation_id"]), (OTHER, begun["operation_id"])])
+        native = native_list([
+            native_thread(SUCCESSOR, start + 1_000),
+            native_thread(OTHER, start + 2_000),
+        ])
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=local):
+            result = self.call(transition("reconcile_creation", native_list=native))
+        self.assertEqual(result["status"], "creation_unknown")
+        self.assertTrue(result["stop_to_human"])
+        self.assertIsNone(result["receipt"]["successor_thread_id"])
+
+    def test_superseded_bootstrap_is_orphan_before_and_after_canonicalization(self):
+        old_operation_id, retry = self.start_retry()
+        orphan_request = self.bootstrap_request(successor_thread_id=OTHER, operation_id=old_operation_id)
+        with patch.object(handoff, "_validate_checkpoint", side_effect=AssertionError("orphan must not read HANDOFF.md")):
+            before = self.call(orphan_request)
+        self.assertEqual(before["status"], "orphan_duplicate")
+        self.assertIsNone(before["canonical_successor_thread_id"])
+        self.assertEqual(before["action"], "self_archive_and_exit")
+
+        operation_id = retry["receipt"]["operation_id"]
+        self.call(transition(
+            "record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id",
+            project_id=PROJECT, tool_ref="attempt-2-readback", operation_id=operation_id,
+        ))
+        after_request = self.bootstrap_request(successor_thread_id=OTHER, operation_id=old_operation_id)
+        with patch.object(handoff, "_validate_checkpoint", side_effect=AssertionError("orphan must not read HANDOFF.md")):
+            after = self.call(after_request)
+        self.assertEqual(after["status"], "orphan_duplicate")
+        self.assertEqual(after["canonical_successor_thread_id"], SUCCESSOR)
+
+    def test_post_dedup_archives_correlated_orphans_and_preserves_release_acceptance(self):
+        old_operation_id, retry = self.start_retry()
+        operation_id = retry["receipt"]["operation_id"]
+        self.call(transition(
+            "record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id",
+            project_id=PROJECT, tool_ref="attempt-2-readback", operation_id=operation_id,
+        ))
+        receipt = json.loads((self.base / SOURCE / "CREATION-RECEIPT.json").read_text(encoding="utf-8"))
+        start = receipt["first_create_started_at_epoch_ms"]
+        local = local_evidence([(OTHER, old_operation_id), (SUCCESSOR, operation_id)])
+        initial_native = native_list([
+            native_thread(OTHER, start + 1_000),
+            native_thread(SUCCESSOR, receipt["creation_attempts"][1]["started_at_epoch_ms"] + 1_000),
+        ])
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=local):
+            first = self.call(transition(
+                "record_post_dedup", native_list=initial_native, archived_orphans=[],
+            ))
+        self.assertEqual(first["status"], "archive_required")
+        self.assertEqual(first["archive_required"], [{"thread_id": OTHER, "operation_id": old_operation_id}])
+        self.assertEqual(first["receipt"]["orphan_duplicates"][0]["status"], "archive_required")
+        with self.assertRaisesRegex(handoff.HandoffError, "post-dedup proof"):
+            self.release()
+
+        archived_native = native_list([
+            native_thread(OTHER, start + 1_000, archived=True),
+            native_thread(SUCCESSOR, receipt["creation_attempts"][1]["started_at_epoch_ms"] + 1_000),
+        ], tool_ref="native:list_threads:after-archive")
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=local):
+            final = self.call(transition(
+                "record_post_dedup", native_list=archived_native,
+                archived_orphans=[{
+                    "thread_id": OTHER,
+                    "operation_id": old_operation_id,
+                    "archive_tool_ref": "archive_thread:orphan-readback",
+                }],
+            ))
+        self.assertEqual(final["status"], "post_dedup_recorded")
+        self.assertTrue(handoff._post_dedup_valid(final["receipt"]))
+        release = self.release()
+        self.assertTrue(release["ownership_released"])
+        self.call(transition(
+            "record_archived", archived_thread_id=SOURCE, tool_ref="source-archive-readback",
+            release_id=release["release_id"],
+        ))
+        accepted = self.accept(operation_id=operation_id)
+        self.assertEqual(accepted["release_id"], release["release_id"])
+        self.assertEqual(accepted["operation_id"], operation_id)
+        repeated = self.accept(operation_id=operation_id)
+        self.assertTrue(repeated["idempotent"])
+        late_orphan = self.call(self.bootstrap_request(successor_thread_id=OTHER, operation_id=old_operation_id))
+        self.assertEqual(late_orphan["status"], "orphan_duplicate")
+        self.assertEqual(late_orphan["canonical_successor_thread_id"], SUCCESSOR)
+
+    def test_local_scan_reads_create_thread_function_output_and_preview_fallback(self):
+        from datetime import date, datetime, timezone
+
+        now_ms = time.time_ns() // 1_000_000
+        started_at = now_ms - 2_000
+        created_at = now_ms - 500
+        created_iso = datetime.fromtimestamp(created_at / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        codex_root = self.base / "codex"
+        sessions = codex_root / "sessions"
+        day = date.fromtimestamp(started_at / 1000)
+        day_dir = sessions / day.strftime("%Y") / day.strftime("%m") / day.strftime("%d")
+        day_dir.mkdir(parents=True)
+        session_path = day_dir / f"rollout-{OTHER}.jsonl"
+        source_marker = f"CUX_ROTATION_SOURCE_THREAD_ID={SOURCE}"
+        operation_id = "55555555-5555-4555-8555-555555555555"
+        wrong_operation = f"CUX_ROTATION_OPERATION_ID={THIRD}"
+        operation_marker = f"CUX_ROTATION_OPERATION_ID={operation_id}"
+        create_output = f"<codex_delegation>\n<input>\n{source_marker}\n{operation_marker}\n</input>\n</codex_delegation>"
+        records = [
+            {"timestamp": created_iso, "type": "session_meta", "payload": {
+                "id": OTHER, "cwd": NATIVE_IDENTITY["cwd"], "project_id": None,
+                "created_at": created_iso, "title": "Generated title",
+            }},
+            {"timestamp": created_iso, "type": "response_item", "payload": {
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": f"Injected AGENTS\n{source_marker}\n{wrong_operation}"}],
+            }},
+            {"timestamp": created_iso, "type": "response_item", "payload": {
+                "type": "function_call_output", "name": "create_thread", "namespace": "codex_app",
+                "output": create_output,
+            }},
+        ]
+        session_path.write_text("".join(json.dumps(item) + "\n" for item in records), encoding="utf-8")
+        db_path = codex_root / "state_5.sqlite"
+        connection = sqlite3.connect(db_path)
+        try:
+            connection.execute(
+                "CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, created_at_ms INTEGER, "
+                "cwd TEXT, title TEXT, first_user_message TEXT, preview TEXT, archived INTEGER, project_id TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (OTHER, str(session_path), created_at // 1000, created_at, NATIVE_IDENTITY["cwd"],
+                 "Generated title", "Injected AGENTS", create_output, 0, None),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        index_path = codex_root / "session_index.jsonl"
+        index_path.write_text(json.dumps({
+            "id": OTHER, "thread_name": "Generated title", "updated_at": created_iso,
+        }) + "\n", encoding="utf-8")
+
+        with patch.object(handoff, "_codex_data_root", return_value=codex_root):
+            result = handoff._scan_local_creation_evidence(
+                source_id=SOURCE, operation_ids=[operation_id], identity=NATIVE_IDENTITY,
+                successor_title=SUCCESSOR_TITLE, started_at_epoch_ms=started_at,
+            )
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["candidates"], [{"thread_id": OTHER, "operation_id": operation_id}])
+        self.assertEqual(result["ambiguous_thread_ids"], [])
 
 
 if __name__ == "__main__":

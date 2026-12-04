@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-03T10:15:21+03:00",
+  "generated_at": "2026-12-04T10:31:00+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -221,8 +221,8 @@
     },
     {
       "path": "cux-v3/policies/PROCESS_LIFECYCLE.md",
-      "sha256": "b7ff0616e161250106c101dce0c17445ef9356bbe6e18a8a8c6a1a6c3167f852",
-      "size": 43091
+      "sha256": "0c1d86d9526d8183dd49e27df510844f2d5e2aa4c823c70859814d6c2f80557d",
+      "size": 52584
     },
     {
       "path": "cux-v3/policies/QUALITY_LOG.md",
@@ -316,8 +316,8 @@
     },
     {
       "path": "cux-v3/tools/cux_handoff.py",
-      "sha256": "936b0314fb3deb136beede30ad44c14f4d7bb377f58b055eaad532ac3d696545",
-      "size": 67081
+      "sha256": "dd12db438d1b5bf647d5b76779c25a9b24f3d2f827dca4794fa9ec284facc967",
+      "size": 115048
     },
     {
       "path": "cux-v3/tools/cux_launch.py",
@@ -351,8 +351,8 @@
     },
     {
       "path": "cux-v3/tools/cux_successor_observer.mjs",
-      "sha256": "fce287b89a79964c80ef5019650de19ba43c3201d7a41af8632d54e1723e4b01",
-      "size": 15259
+      "sha256": "bea531fbc625a0215f051d79d2e16fd5a2039e5a142cbedc9c045bdbeb7e80c6",
+      "size": 22179
     },
     {
       "path": "cux-v3/tools/invoke-antigravity.ps1",
@@ -601,8 +601,8 @@
     },
     {
       "path": "tests/test_cux_handoff.py",
-      "sha256": "bd81257c6b6956117757a0922addc263ea0cd0eddc61830a7c6f4e0036a480b2",
-      "size": 75758
+      "sha256": "1a14ec7fa50b319df1006427e8d1bca2a75395bf53d6be750850da6e2ae74278",
+      "size": 91187
     },
     {
       "path": "tests/test_cux_launch.py",
@@ -636,8 +636,8 @@
     },
     {
       "path": "tests/test_cux_successor_observer.mjs",
-      "sha256": "70e0907d818b1f94db87e6112d63f012d00ac9e07e12f922cff9d3733f852214",
-      "size": 22904
+      "sha256": "3bd0d339007cd59eb45b33b3fecb3d7edf7b29df7a7410b5a567d048ce9c3801",
+      "size": 30750
     }
   ]
 }

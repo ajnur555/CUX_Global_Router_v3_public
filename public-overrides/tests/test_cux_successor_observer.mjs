@@ -9,6 +9,9 @@ import {
 const SOURCE_ID = '02b1941d-9392-77e3-b001-59aabdb3d96c';
 const SUCCESSOR_ID = '02b1dfe3-212c-7ba1-a452-5ed269690d7e';
 const OPERATION_ID = 'f3f3131f-0d74-5231-a00a-0fca4d19dffc';
+const RETRY_OPERATION_ID = 'd83c5e0e-5374-4fbe-a56d-c61f93d067d2';
+const STALE_SOURCE_ID = 'c86c441a-f67b-457e-8b78-92cba8bdb957';
+const STALE_OPERATION_ID = '14624faa-0c9d-4c50-a40e-1e4ea4cc3b84';
 const NATIVE_PROJECT_ID = 'local-6b5c1c382ee7b8ee860f46a223a92d18';
 const HANDOFF_SHA256 = 'a'.repeat(64);
 const PREFLIGHT_ID = 'b'.repeat(32);
@@ -30,7 +33,11 @@ function creationIntent(overrides = {}) {
     title: SUCCESSOR_TITLE,
     handoff_sha256: HANDOFF_SHA256,
     preflight_id: PREFLIGHT_ID,
-    prompt: 'restricted CUX bootstrap',
+    prompt: [
+      `CUX_ROTATION_SOURCE_THREAD_ID=${STALE_SOURCE_ID}`,
+      `CUX_ROTATION_OPERATION_ID=${STALE_OPERATION_ID}`,
+      'restricted CUX bootstrap',
+    ].join('\n'),
     ...overrides,
   };
 }
@@ -38,6 +45,33 @@ function creationIntent(overrides = {}) {
 function claimIntent(intent) {
   const { coordinator_max_selected, ...claim } = intent;
   return claim;
+}
+
+function makeManualScheduler() {
+  let nextId = 0;
+  const active = new Map();
+  const scheduled = [];
+  return {
+    scheduled,
+    setTimeout(callback, delay) {
+      const id = ++nextId;
+      scheduled.push({ id, delay });
+      active.set(id, callback);
+      return id;
+    },
+    clearTimeout(id) {
+      active.delete(id);
+    },
+    fire(id) {
+      const callback = active.get(id);
+      assert.equal(typeof callback, 'function');
+      active.delete(id);
+      callback();
+    },
+    get activeCount() {
+      return active.size;
+    },
+  };
 }
 
 function makeFixture(overrides = {}) {
@@ -52,6 +86,8 @@ function makeFixture(overrides = {}) {
   let deliveryCheckCount = 0;
   let listCallCount = 0;
   let nowMs = Date.now();
+  const claimOperationId = overrides.claim?.operation_id ?? OPERATION_ID;
+  const claimAttempt = overrides.claim?.creation_attempt ?? 1;
   const advance = (seconds) => { nowMs += seconds * 1000; };
   const app = {
     async call(name, args) {
@@ -100,7 +136,18 @@ function makeFixture(overrides = {}) {
       if (name === 'create_thread') {
         createCount += 1;
         events.push('create');
-        if (overrides.createError) throw new Error('simulated ambiguous create');
+        overrides.onCreate?.(args);
+        if (overrides.createError) {
+          if (overrides.createError === true) throw new Error('simulated ambiguous create');
+          throw overrides.createError;
+        }
+        if (overrides.createPendingPromise) {
+          return overrides.createPendingPromise.then((result) => {
+            created = true;
+            createdTitle = args.title;
+            return result;
+          });
+        }
         created = true;
         createdTitle = args.title;
         return overrides.createResult ?? { threadId: SUCCESSOR_ID, hostId: 'local' };
@@ -117,7 +164,7 @@ function makeFixture(overrides = {}) {
     if (overrides.createdPostError) throw new Error('simulated unknown HTTP outcome');
     events.push('post-created');
     return {
-      operation_id: OPERATION_ID,
+      operation_id: claimOperationId,
       successor_thread_id: SUCCESSOR_ID,
       observed: true,
     };
@@ -141,8 +188,8 @@ function makeFixture(overrides = {}) {
     await overrides.afterClaim?.(advance);
     return overrides.claim ?? {
       claimed: true,
-      operation_id: OPERATION_ID,
-      creation_attempt: 1,
+      operation_id: claimOperationId,
+      creation_attempt: claimAttempt,
       handoff_sha256: HANDOFF_SHA256,
       preflight_id: PREFLIGHT_ID,
     };
@@ -155,7 +202,7 @@ function makeFixture(overrides = {}) {
       successor_thread_id: SUCCESSOR_ID,
       native_project_id: NATIVE_PROJECT_ID,
       host_id: 'local',
-      operation_id: OPERATION_ID,
+      operation_id: claimOperationId,
     });
     return { project_token_hash: TOKEN_HASH };
   };
@@ -167,9 +214,11 @@ function makeFixture(overrides = {}) {
     claimCreate,
     prepareSuccessorCredential,
     now: () => nowMs,
+    setTimeoutImpl: overrides.scheduler?.setTimeout ?? globalThis.setTimeout,
+    clearTimeoutImpl: overrides.scheduler?.clearTimeout ?? globalThis.clearTimeout,
   });
   return {
-    observer, calls, events, observations, claimIntents, advance,
+    observer, calls, events, observations, claimIntents, advance, scheduler: overrides.scheduler,
     get createCount() { return createCount; },
     get claimCount() { return claimCount; },
   };
@@ -227,7 +276,7 @@ test('preflight finds its source on a later native summary page', async () => {
   assert.equal(fixture.observations.length, 1);
 });
 
-test('create rejects a same-name thread found on a later native summary page', async () => {
+test('same-name collision blocks before claim and remains for source reconciliation', async () => {
   const collisionId = '02b1dfe3-212c-7ba1-a452-5ed269690d7f';
   const fixture = makeFixture({
     listResponse({ index, args }) {
@@ -293,12 +342,20 @@ test('duplicate native thread id across pages fails closed', async () => {
 });
 
 test('created observation follows one claimed native create and exact readback', async () => {
-  const fixture = makeFixture();
+  const fixture = makeFixture({
+    claim: {
+      claimed: true,
+      operation_id: RETRY_OPERATION_ID,
+      creation_attempt: 2,
+      handoff_sha256: HANDOFF_SHA256,
+      preflight_id: PREFLIGHT_ID,
+    },
+  });
   await fixture.observer.preflight(preflightIntent());
   const result = await fixture.observer.createSuccessor(creationIntent());
 
   assert.deepEqual(result, {
-    operation_id: OPERATION_ID,
+    operation_id: RETRY_OPERATION_ID,
     successor_thread_id: SUCCESSOR_ID,
     observed: true,
   });
@@ -312,7 +369,11 @@ test('created observation follows one claimed native create and exact readback',
   assert.deepEqual(createCall.args, {
     model: 'gpt-6.2-sol',
     thinking: 'xhigh',
-    prompt: creationIntent().prompt,
+    prompt: [
+      `CUX_ROTATION_SOURCE_THREAD_ID=${SOURCE_ID}`,
+      `CUX_ROTATION_OPERATION_ID=${RETRY_OPERATION_ID}`,
+      'restricted CUX bootstrap',
+    ].join('\n'),
     title: SUCCESSOR_TITLE,
     target: {
       type: 'project',
@@ -337,8 +398,8 @@ test('created observation follows one claimed native create and exact readback',
   assert.deepEqual(createdObservation, {
     kind: 'created',
     preflight_id: PREFLIGHT_ID,
-    operation_id: OPERATION_ID,
-    creation_attempt: 1,
+    operation_id: RETRY_OPERATION_ID,
+    creation_attempt: 2,
     handoff_sha256: HANDOFF_SHA256,
     source_thread_id: SOURCE_ID,
     successor_thread_id: SUCCESSOR_ID,
@@ -368,7 +429,11 @@ test('max is scoped to an explicit selection for the canonical Coordinator role'
   assert.deepEqual(createCall.args, {
     model: 'gpt-6.2-sol',
     thinking: 'max',
-    prompt: intent.prompt,
+    prompt: [
+      `CUX_ROTATION_SOURCE_THREAD_ID=${SOURCE_ID}`,
+      `CUX_ROTATION_OPERATION_ID=${OPERATION_ID}`,
+      'restricted CUX bootstrap',
+    ].join('\n'),
     title: intent.title,
     target: {
       type: 'project',
@@ -428,7 +493,14 @@ test('a clientThreadId-only or conflicting create result is rejected', async () 
     createResult: { clientThreadId: SUCCESSOR_ID, hostId: 'local' },
   });
   await fixture.observer.preflight(preflightIntent());
-  await assert.rejects(fixture.observer.createSuccessor(creationIntent()), /unexpected fields/);
+  await assert.rejects(fixture.observer.createSuccessor(creationIntent()), (error) => {
+    assert.equal(error.code, 'CUX_CREATE_OUTCOME_UNKNOWN');
+    assert.equal(error.status, 'creation_unknown');
+    assert.equal(error.source_thread_id, SOURCE_ID);
+    assert.equal(error.operation_id, OPERATION_ID);
+    assert.equal(error.creation_attempt, 1);
+    return true;
+  });
   assert.equal(fixture.createCount, 1);
   assert.equal(fixture.observations.length, 1);
 });
@@ -480,12 +552,135 @@ test('uncertain created POST is not retried as another native create', async () 
   assert.equal(fixture.observations.length, 2);
 });
 
-test('uncertain native create is claimed once and is not retried', async () => {
-  const fixture = makeFixture({ createError: true });
+test('native transport failure is machine-readable and is not retried by the observer', async () => {
+  const transportError = Object.assign(new Error('simulated socket reset'), { code: 'ECONNRESET' });
+  const fixture = makeFixture({ createError: transportError });
   await fixture.observer.preflight(preflightIntent());
-  await assert.rejects(fixture.observer.createSuccessor(creationIntent()), /outcome is unconfirmed/);
+  await assert.rejects(fixture.observer.createSuccessor(creationIntent()), (error) => {
+    assert.equal(error.code, 'CUX_CREATE_OUTCOME_UNKNOWN');
+    assert.equal(error.status, 'creation_unknown');
+    assert.equal(error.source_thread_id, SOURCE_ID);
+    assert.equal(error.operation_id, OPERATION_ID);
+    assert.equal(error.creation_attempt, 1);
+    assert.equal(error.cause, transportError);
+    return true;
+  });
   await assert.rejects(fixture.observer.createSuccessor(creationIntent()), /no fresh matching preflight/);
   assert.equal(fixture.createCount, 1);
+  assert.equal(fixture.observations.length, 1);
+});
+
+test('a queued create without threadId returns unknown with the claimed operation', async () => {
+  const fixture = makeFixture({
+    claim: {
+      claimed: true,
+      operation_id: RETRY_OPERATION_ID,
+      creation_attempt: 2,
+      handoff_sha256: HANDOFF_SHA256,
+      preflight_id: PREFLIGHT_ID,
+    },
+    createResult: { status: 'queued', requestId: 'native-request-2' },
+  });
+  await fixture.observer.preflight(preflightIntent());
+  await assert.rejects(fixture.observer.createSuccessor(creationIntent()), (error) => {
+    assert.equal(error.code, 'CUX_CREATE_OUTCOME_UNKNOWN');
+    assert.equal(error.status, 'creation_unknown');
+    assert.equal(error.source_thread_id, SOURCE_ID);
+    assert.equal(error.operation_id, RETRY_OPERATION_ID);
+    assert.equal(error.creation_attempt, 2);
+    assert.equal(error.native_cause.status, 'queued');
+    return true;
+  });
+  assert.equal(fixture.claimCount, 1);
+  assert.equal(fixture.createCount, 1);
+  assert.equal(fixture.calls.filter((call) => call.name === 'read_thread'
+    && call.args.threadId === SUCCESSOR_ID).length, 0);
+  assert.equal(fixture.events.includes('prepare-credential'), false);
+  assert.equal(fixture.observations.length, 1);
+});
+
+test('an explicit native access refusal is preserved and never becomes retry permission', async () => {
+  const refusal = Object.assign(new Error('Guardian denied successor access'), {
+    code: 'GUARDIAN_ACCESS_DENIED',
+    status: 403,
+    reason: 'user_denied',
+  });
+  const fixture = makeFixture({ createError: refusal });
+  await fixture.observer.preflight(preflightIntent());
+  await assert.rejects(fixture.observer.createSuccessor(creationIntent()), (error) => {
+    assert.equal(error.code, 'CUX_NATIVE_CREATE_REFUSED');
+    assert.equal(error.status, 'creation_refused');
+    assert.equal(error.operation_id, OPERATION_ID);
+    assert.equal(error.creation_attempt, 1);
+    assert.equal(error.cause, refusal);
+    assert.equal(error.native_cause.code, refusal.code);
+    assert.equal(error.native_cause.reason, refusal.reason);
+    return true;
+  });
+  await assert.rejects(fixture.observer.createSuccessor(creationIntent()), /no fresh matching preflight/);
+  assert.equal(fixture.createCount, 1);
+  assert.equal(fixture.observations.length, 1);
+});
+
+test('an unclassified native rejection reaches main with its cause and attempt identity', async () => {
+  const nativeError = Object.assign(new Error('native call returned without a known failure class'), {
+    name: 'NativeCallError',
+    reason: 'unclassified',
+  });
+  const fixture = makeFixture({ createError: nativeError });
+  await fixture.observer.preflight(preflightIntent());
+  await assert.rejects(fixture.observer.createSuccessor(creationIntent()), (error) => {
+    assert.equal(error.code, 'CUX_NATIVE_CREATE_REJECTED');
+    assert.equal(error.status, 'native_create_rejected');
+    assert.equal(error.source_thread_id, SOURCE_ID);
+    assert.equal(error.operation_id, OPERATION_ID);
+    assert.equal(error.creation_attempt, 1);
+    assert.equal(error.cause, nativeError);
+    assert.equal(error.native_cause.reason, 'unclassified');
+    return true;
+  });
+  assert.equal(fixture.createCount, 1);
+  assert.equal(fixture.observations.length, 1);
+});
+
+test('native create deadline is 180 seconds and a late resolve has no observer effects', async () => {
+  const scheduler = makeManualScheduler();
+  let resolveCreate;
+  let markCreateStarted;
+  const createStarted = new Promise((resolve) => { markCreateStarted = resolve; });
+  const pendingCreate = new Promise((resolve) => { resolveCreate = resolve; });
+  const fixture = makeFixture({
+    scheduler,
+    createPendingPromise: pendingCreate,
+    onCreate(args) { markCreateStarted(args); },
+  });
+  await fixture.observer.preflight(preflightIntent());
+  const createAttempt = fixture.observer.createSuccessor(creationIntent());
+  const createArgs = await createStarted;
+
+  assert.equal(scheduler.scheduled.length, 1);
+  assert.equal(scheduler.scheduled[0].delay, 180_000);
+  assert.deepEqual(createArgs.prompt.split('\n').slice(0, 2), [
+    `CUX_ROTATION_SOURCE_THREAD_ID=${SOURCE_ID}`,
+    `CUX_ROTATION_OPERATION_ID=${OPERATION_ID}`,
+  ]);
+  scheduler.fire(scheduler.scheduled[0].id);
+  await assert.rejects(createAttempt, (error) => {
+    assert.equal(error.code, 'CUX_CREATE_OUTCOME_UNKNOWN');
+    assert.equal(error.status, 'creation_unknown');
+    assert.equal(error.operation_id, OPERATION_ID);
+    assert.equal(error.creation_attempt, 1);
+    assert.equal(error.native_cause.code, 'CUX_CREATE_TIMEOUT');
+    return true;
+  });
+
+  resolveCreate({ threadId: SUCCESSOR_ID, hostId: 'local' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(scheduler.activeCount, 0);
+  assert.equal(fixture.createCount, 1);
+  assert.equal(fixture.calls.filter((call) => call.name === 'read_thread'
+    && call.args.threadId === SUCCESSOR_ID).length, 0);
+  assert.equal(fixture.events.includes('prepare-credential'), false);
   assert.equal(fixture.observations.length, 1);
 });
 
