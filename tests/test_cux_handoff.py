@@ -155,6 +155,10 @@ def local_evidence(candidates=(), *, complete=True, ambiguous=(), observed_at_ep
             for thread_id, operation_id in candidates
         ],
         "ambiguous_thread_ids": list(ambiguous),
+        "index_only_ambiguous_thread_ids": [],
+        "migration_target_cwd_thread_ids": [],
+        "exact_identity_cwd_thread_ids": [thread_id for thread_id, _ in candidates],
+        "migration_conflicting_thread_ids": [],
         "guardian_allowed_attempts": list(guardian_allowed),
         "source_refs": ["state_5.sqlite", "session_index.jsonl", "sessions/YYYY/MM/DD/rollout-*.jsonl"],
     }
@@ -1608,7 +1612,12 @@ class HandoffTests(unittest.TestCase):
             operations = set(kwargs["operation_ids"])
             superseded = set(kwargs.get("superseded_operation_ids", []))
             if path == MIGRATION_SOURCE_IDENTITY["cwd"]:
-                result = local_evidence([(OTHER, old_operation_id)] if old_operation_id in operations else [])
+                result = local_evidence(
+                    [(OTHER, old_operation_id)] if old_operation_id in operations else [],
+                    ambiguous=[SUCCESSOR],
+                )
+                result["index_only_ambiguous_thread_ids"] = [SUCCESSOR]
+                result["migration_target_cwd_thread_ids"] = [SUCCESSOR]
                 if old_operation_id in superseded:
                     result["superseded_candidates"] = [{"thread_id": OTHER, "operation_id": old_operation_id}]
                 return result
@@ -1798,7 +1807,7 @@ class HandoffTests(unittest.TestCase):
         }
         meta = {
             "id": OTHER, "thread_source": "guardian_review", "parent_thread_id": SOURCE,
-            "source": {"subagent": {"other": "guardian"}}, "cwd": NATIVE_IDENTITY["cwd"],
+            "source": {"subagent": {"other": "guardian"}}, "cwd": "\\\\?\\F:\\GPT",
             "project_id": None,
         }
         records = [
@@ -2117,6 +2126,16 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(late_orphan["status"], "orphan_duplicate")
         self.assertEqual(late_orphan["canonical_successor_thread_id"], SUCCESSOR)
 
+    def test_windows_path_comparison_accepts_only_standard_extended_drive_prefix(self):
+        self.assertTrue(handoff._same_windows_path(r"\\?\D:\Project", r"D:\Project"))
+        dot_segment_path = r"\\?\D:\Project\Child\.."
+        self.assertTrue(handoff._same_windows_path(dot_segment_path, dot_segment_path))
+        self.assertFalse(handoff._same_windows_path(dot_segment_path, r"D:\Project"))
+        self.assertFalse(handoff._same_windows_path(r"\\?\D:\Project", r"D:\Other"))
+        self.assertFalse(handoff._same_windows_path(r"\\?\UNC\server\share", r"\\server\share"))
+        self.assertFalse(handoff._same_windows_path(r"\\.\D:\Project", r"D:\Project"))
+        self.assertFalse(handoff._same_windows_path(r"\\?\D:relative", r"D:relative"))
+
     def test_local_scan_reads_create_thread_function_output_and_preview_fallback(self):
         from datetime import date, datetime, timezone
 
@@ -2135,9 +2154,10 @@ class HandoffTests(unittest.TestCase):
         wrong_operation = f"CUX_ROTATION_OPERATION_ID={THIRD}"
         operation_marker = f"CUX_ROTATION_OPERATION_ID={operation_id}"
         create_output = f"<codex_delegation>\n<input>\n{source_marker}\n{operation_marker}\n</input>\n</codex_delegation>"
+        extended_native_cwd = "\\\\?\\" + NATIVE_IDENTITY["cwd"]
         records = [
             {"timestamp": created_iso, "type": "session_meta", "payload": {
-                "id": OTHER, "cwd": NATIVE_IDENTITY["cwd"], "project_id": None,
+                "id": OTHER, "cwd": extended_native_cwd, "project_id": None,
                 "created_at": created_iso, "title": "Generated title",
             }},
             {"timestamp": created_iso, "type": "response_item", "payload": {
@@ -2158,7 +2178,7 @@ class HandoffTests(unittest.TestCase):
             )
             connection.execute(
                 "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (OTHER, str(session_path), created_at // 1000, created_at, NATIVE_IDENTITY["cwd"],
+                (OTHER, str(session_path), created_at // 1000, created_at, extended_native_cwd,
                  "Generated title", "Injected AGENTS", create_output, 0, None),
             )
             connection.commit()
@@ -2177,6 +2197,131 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(result["complete"])
         self.assertEqual(result["candidates"], [{"thread_id": OTHER, "operation_id": operation_id}])
         self.assertEqual(result["ambiguous_thread_ids"], [])
+
+    def test_migration_index_title_uses_exact_target_cwd_and_native_candidate(self):
+        from datetime import date, datetime, timezone
+
+        now_ms = time.time_ns() // 1_000_000
+        started_at = now_ms - 2_000
+        created_at = now_ms - 500
+        created_iso = datetime.fromtimestamp(created_at / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        operation_id = "55555555-5555-4555-8555-555555555555"
+        codex_root = self.base / "codex-migration"
+        day = date.fromtimestamp(started_at / 1000)
+        day_dir = codex_root / "sessions" / day.strftime("%Y") / day.strftime("%m") / day.strftime("%d")
+        day_dir.mkdir(parents=True)
+        session_path = day_dir / f"rollout-{SUCCESSOR}.jsonl"
+        source_marker = f"CUX_ROTATION_SOURCE_THREAD_ID={SOURCE}"
+        operation_marker = f"CUX_ROTATION_OPERATION_ID={operation_id}"
+        create_output = f"<codex_delegation>\n<input>\n{source_marker}\n{operation_marker}\n</input>\n</codex_delegation>"
+        extended_target_cwd = "\\\\?\\" + MIGRATION_SUCCESSOR_CWD
+        records = [
+            {"timestamp": created_iso, "type": "session_meta", "payload": {
+                "id": SUCCESSOR, "cwd": extended_target_cwd, "project_id": None,
+                "created_at": created_iso, "title": SUCCESSOR_TITLE,
+            }},
+            {"timestamp": created_iso, "type": "response_item", "payload": {
+                "type": "function_call_output", "name": "create_thread", "namespace": "codex_app",
+                "output": create_output,
+            }},
+        ]
+        session_path.write_text("".join(json.dumps(item) + "\n" for item in records), encoding="utf-8")
+        db_path = codex_root / "state_5.sqlite"
+        connection = sqlite3.connect(db_path)
+        try:
+            connection.execute(
+                "CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, created_at_ms INTEGER, "
+                "cwd TEXT, title TEXT, archived INTEGER, project_id TEXT, first_user_message TEXT, preview TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (SUCCESSOR, str(session_path), created_at // 1000, created_at, MIGRATION_SUCCESSOR_CWD,
+                 SUCCESSOR_TITLE, 0, None, create_output, ""),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        index_path = codex_root / "session_index.jsonl"
+        index_path.write_text("".join(json.dumps({
+            "id": thread_id, "thread_name": SUCCESSOR_TITLE, "updated_at": created_iso,
+        }) + "\n" for thread_id in (SUCCESSOR, OTHER)), encoding="utf-8")
+        target_identity = {**MIGRATION_SOURCE_IDENTITY, "cwd": MIGRATION_SUCCESSOR_CWD}
+
+        def scan_pair():
+            with patch.object(handoff, "_codex_data_root", return_value=codex_root):
+                source_local = handoff._scan_local_creation_evidence(
+                    source_id=SOURCE, operation_ids=[operation_id], identity=MIGRATION_SOURCE_IDENTITY,
+                    successor_title=SUCCESSOR_TITLE, started_at_epoch_ms=started_at,
+                    migration_target_cwd=MIGRATION_SUCCESSOR_CWD,
+                )
+                target_local = handoff._scan_local_creation_evidence(
+                    source_id=SOURCE, operation_ids=[operation_id], identity=target_identity,
+                    successor_title=SUCCESSOR_TITLE, started_at_epoch_ms=started_at,
+                )
+            return source_local, target_local
+
+        def write_runtime(*, sqlite_cwd, sqlite_project, meta_cwd, meta_project):
+            connection = sqlite3.connect(db_path)
+            try:
+                connection.execute(
+                    "UPDATE threads SET cwd = ?, project_id = ? WHERE id = ?",
+                    (sqlite_cwd, sqlite_project, SUCCESSOR),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            records[0]["payload"].update({"cwd": meta_cwd, "project_id": meta_project})
+            session_path.write_text("".join(json.dumps(item) + "\n" for item in records), encoding="utf-8")
+
+        source_local, target_local = scan_pair()
+        self.assertTrue(source_local["complete"])
+        self.assertTrue(target_local["complete"])
+        self.assertIn(SUCCESSOR, source_local["index_only_ambiguous_thread_ids"])
+        self.assertIn(SUCCESSOR, source_local["migration_target_cwd_thread_ids"])
+        self.assertIn(OTHER, source_local["ambiguous_thread_ids"])
+        self.assertEqual(target_local["candidates"], [{"thread_id": SUCCESSOR, "operation_id": operation_id}])
+        self.assertIn(SUCCESSOR, target_local["exact_identity_cwd_thread_ids"])
+
+        native = native_list([native_thread(SUCCESSOR, created_at)])
+        native_wrong_project = native_list([native_thread(SUCCESSOR, created_at, project_id="project-beta")])
+        handoff._corroborate_cwd_migration_index_id(
+            source_local, target_local, native_wrong_project, MIGRATION_SOURCE_IDENTITY, SUCCESSOR,
+            operation_id, (started_at // 1000) * 1000,
+        )
+        self.assertIn(SUCCESSOR, source_local["ambiguous_thread_ids"])
+        handoff._corroborate_cwd_migration_index_id(
+            source_local, target_local, native, MIGRATION_SOURCE_IDENTITY, SUCCESSOR,
+            operation_id, (started_at // 1000) * 1000,
+        )
+        self.assertNotIn(SUCCESSOR, source_local["ambiguous_thread_ids"])
+        self.assertIn(OTHER, source_local["ambiguous_thread_ids"])
+        self.assertIn(OTHER, target_local["ambiguous_thread_ids"])
+        self.assertTrue(source_local["complete"])
+        self.assertTrue(target_local["complete"])
+
+        conflicting_cwd = MIGRATION_SUCCESSOR_CWD.replace("F:", "E:", 1)
+        conflict_cases = [
+            (conflicting_cwd, None, extended_target_cwd, None),
+            (MIGRATION_SUCCESSOR_CWD, None, "\\\\?\\" + conflicting_cwd, None),
+            (MIGRATION_SUCCESSOR_CWD, "project-beta", extended_target_cwd, None),
+            (MIGRATION_SUCCESSOR_CWD, None, extended_target_cwd, "project-beta"),
+        ]
+        for sqlite_cwd, sqlite_project, meta_cwd, meta_project in conflict_cases:
+            write_runtime(
+                sqlite_cwd=sqlite_cwd, sqlite_project=sqlite_project,
+                meta_cwd=meta_cwd, meta_project=meta_project,
+            )
+            source_conflict, target_conflict = scan_pair()
+            self.assertTrue(source_conflict["complete"])
+            self.assertTrue(target_conflict["complete"])
+            self.assertEqual(target_conflict["candidates"], [{"thread_id": SUCCESSOR, "operation_id": operation_id}])
+            self.assertIn(SUCCESSOR, source_conflict["migration_conflicting_thread_ids"])
+            self.assertIn(SUCCESSOR, target_conflict["migration_conflicting_thread_ids"])
+            handoff._corroborate_cwd_migration_index_id(
+                source_conflict, target_conflict, native, MIGRATION_SOURCE_IDENTITY, SUCCESSOR,
+                operation_id, (started_at // 1000) * 1000,
+            )
+            self.assertIn(SUCCESSOR, source_conflict["ambiguous_thread_ids"])
 
     def test_local_scan_keeps_foreign_source_and_superseded_markers_distinct_from_ambiguity(self):
         codex_root = self.base / "codex"

@@ -743,7 +743,7 @@ def _scan_guardian_rollout(path: Path, *, source_id: str, operation_ids: list[st
                     or meta.get("parent_thread_id") != source_id
                     or not isinstance(subagent, dict) or subagent.get("other") != "guardian"
                     or not isinstance(cwd, str)
-                    or os.path.normcase(os.path.normpath(cwd)) != os.path.normcase(os.path.normpath(identity["cwd"]))):
+                    or not _same_windows_path(cwd, identity["cwd"])):
                 return result
             result["relevant"] = True
             guardian_id = meta.get("id")
@@ -815,6 +815,27 @@ def _timestamp_ms(value: object) -> int | None:
     return None
 
 
+def _same_windows_path(left: str, right: str) -> bool:
+    """Compare Windows paths, aliasing only the standard extended drive prefix."""
+    def normalized(value: str) -> tuple[str, str]:
+        candidate = value
+        extended_drive = (len(candidate) >= 7 and candidate.startswith("\\\\?\\")
+                          and candidate[4] in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                          and candidate[5] == ":" and candidate[6] == "\\")
+        if extended_drive:
+            components = candidate[4:].replace("/", "\\").split("\\")
+            if any(component in {".", ".."} for component in components):
+                # Extended paths do not receive Win32 dot-segment normalization.
+                return "extended-literal", ntpath.normcase(candidate)
+            candidate = candidate[4:]
+        drive, tail = ntpath.splitdrive(candidate)
+        if re.fullmatch(r"[A-Za-z]:", drive) and tail.startswith(("\\", "/")):
+            return "windows", ntpath.normcase(ntpath.normpath(candidate))
+        return "other", os.path.normcase(os.path.normpath(value))
+
+    return normalized(left) == normalized(right)
+
+
 def _codex_data_root() -> Path:
     configured = os.environ.get("CODEX_HOME")
     return Path(configured).expanduser() if configured else Path.home() / ".codex"
@@ -823,6 +844,7 @@ def _codex_data_root() -> Path:
 def _scan_local_creation_evidence(
     *, source_id: str, operation_ids: list[str], identity: dict, successor_title: str,
     started_at_epoch_ms: int, superseded_operation_ids: list[str] | None = None,
+    migration_target_cwd: str | None = None,
 ) -> dict:
     """Read only the local metadata needed to correlate fresh successor sessions."""
     root = _codex_data_root()
@@ -836,17 +858,20 @@ def _scan_local_creation_evidence(
     marker_evidence: dict[str, set[tuple[str, str | None]]] = {}
     index_ambiguous_ids: set[str] = set()
     unclassified_db_ids: set[str] = set()
+    explicit_target_cwd_ids: set[str] = set()
+    exact_identity_cwd_ids: set[str] = set()
+    database_identity: dict[str, set[tuple[str | None, str | None]]] = {}
+    rollout_identity: dict[str, set[tuple[str | None, str | None]]] = {}
     superseded_operation_ids = superseded_operation_ids or []
     guardian_allowed_attempts = []
     source_refs = []
     complete = True
 
-    def record_marker_evidence(thread_id: str, texts: tuple[object, ...]) -> None:
-        classification = _local_marker_classification(
-            texts, source_id, operation_ids, superseded_operation_ids,
-        )
-        if classification[0] != "no_marker":
-            marker_evidence.setdefault(thread_id, set()).add(classification)
+    def record_runtime_identity(records: dict[str, set[tuple[str | None, str | None]]],
+                                thread_id: str, cwd: object, project_id: object) -> None:
+        cwd_value = cwd if isinstance(cwd, str) and cwd else None
+        project_value = project_id if isinstance(project_id, str) and project_id else None
+        records.setdefault(thread_id, set()).add((cwd_value, project_value))
 
     if not db_path.is_file():
         complete = False
@@ -880,10 +905,16 @@ def _scan_local_creation_evidence(
                         project_id = row[6] if isinstance(row[6], str) else ""
                         cwd = row[3] if isinstance(row[3], str) else ""
                         title = row[4] if isinstance(row[4], str) else ""
+                        record_runtime_identity(database_identity, thread_id, cwd, project_id)
                         if project_id and project_id != identity["project_id"]:
                             continue
-                        if cwd and os.path.normcase(os.path.normpath(cwd)) != os.path.normcase(os.path.normpath(identity["cwd"])):
+                        if (migration_target_cwd and cwd
+                                and _same_windows_path(cwd, migration_target_cwd)):
+                            explicit_target_cwd_ids.add(thread_id)
+                        if cwd and not _same_windows_path(cwd, identity["cwd"]):
                             continue
+                        if cwd:
+                            exact_identity_cwd_ids.add(thread_id)
                         classification = _local_marker_classification(
                             (row[7], row[8]), source_id, operation_ids, superseded_operation_ids,
                         )
@@ -963,9 +994,14 @@ def _scan_local_creation_evidence(
                                             meta_created = _timestamp_ms(meta.get("created_at") or meta.get("timestamp")) or first_record_time
                                             if meta_id == source_id:
                                                 break
+                                            if (isinstance(meta_id, str) and meta_created is not None
+                                                    and meta_created >= started_at_epoch_ms):
+                                                record_runtime_identity(
+                                                    rollout_identity, meta_id, meta_cwd, meta_project,
+                                                )
                                             if isinstance(meta_project, str) and meta_project and meta_project != identity["project_id"]:
                                                 break
-                                            if isinstance(meta_cwd, str) and meta_cwd and os.path.normcase(os.path.normpath(meta_cwd)) != os.path.normcase(os.path.normpath(identity["cwd"])):
+                                            if isinstance(meta_cwd, str) and meta_cwd and not _same_windows_path(meta_cwd, identity["cwd"]):
                                                 break
                                             if meta_created is not None and meta_created < started_at_epoch_ms:
                                                 break
@@ -983,9 +1019,13 @@ def _scan_local_creation_evidence(
                             cwd = meta.get("cwd") if isinstance(meta.get("cwd"), str) else ""
                             if project_id and project_id != identity["project_id"]:
                                 continue
-                            if cwd and os.path.normcase(os.path.normpath(cwd)) != os.path.normcase(os.path.normpath(identity["cwd"])):
-                                continue
                             created_at = _timestamp_ms(meta.get("created_at") or meta.get("timestamp")) or first_record_time
+                            if (migration_target_cwd and cwd
+                                    and created_at is not None and created_at >= started_at_epoch_ms
+                                    and _same_windows_path(cwd, migration_target_cwd)):
+                                explicit_target_cwd_ids.add(thread_id)
+                            if cwd and not _same_windows_path(cwd, identity["cwd"]):
+                                continue
                             if created_at is None:
                                 if thread_id in recent_index_ids and recent_index_ids[thread_id] == successor_title:
                                     index_ambiguous_ids.add(thread_id)
@@ -994,6 +1034,8 @@ def _scan_local_creation_evidence(
                                 continue
                             if created_at < started_at_epoch_ms:
                                 continue
+                            if cwd:
+                                exact_identity_cwd_ids.add(thread_id)
                             if create_prompt is None:
                                 # An incomplete same-project rollout may hide the initial
                                 # create_thread output; do not treat it as proven absence.
@@ -1001,7 +1043,11 @@ def _scan_local_creation_evidence(
                                     continue
                                 complete = False
                                 continue
-                            record_marker_evidence(thread_id, (create_prompt,))
+                            classification = _local_marker_classification(
+                                (create_prompt,), source_id, operation_ids, superseded_operation_ids,
+                            )
+                            if classification[0] != "no_marker":
+                                marker_evidence.setdefault(thread_id, set()).add(classification)
                         except (OSError, UnicodeError, json.JSONDecodeError):
                             complete = False
             source_refs.append("sessions/YYYY/MM/DD/rollout-*.jsonl")
@@ -1023,7 +1069,20 @@ def _scan_local_creation_evidence(
             superseded_candidates[thread_id] = value
         else:
             ambiguous_ids.add(thread_id)
-    ambiguous_ids.update(index_ambiguous_ids - set(marker_evidence))
+    index_added_ambiguous_ids = index_ambiguous_ids - set(marker_evidence)
+    non_index_ambiguous_ids = set(ambiguous_ids) | (unclassified_db_ids - set(marker_evidence))
+    migration_conflict_ids = set(database_identity) | set(rollout_identity)
+    migration_conflict_ids = {
+        thread_id for thread_id in migration_conflict_ids
+        if any(project_id and project_id != identity["project_id"]
+               for _, project_id in database_identity.get(thread_id, set()) | rollout_identity.get(thread_id, set()))
+    }
+    for thread_id in set(database_identity) & set(rollout_identity):
+        if any(database_cwd and rollout_cwd and not _same_windows_path(database_cwd, rollout_cwd)
+               for database_cwd, _ in database_identity[thread_id]
+               for rollout_cwd, _ in rollout_identity[thread_id]):
+            migration_conflict_ids.add(thread_id)
+    ambiguous_ids.update(index_added_ambiguous_ids)
     ambiguous_ids.update(unclassified_db_ids - set(marker_evidence))
     return {
         "complete": complete,
@@ -1031,6 +1090,10 @@ def _scan_local_creation_evidence(
         "candidates": [{"thread_id": thread_id, "operation_id": operation_id}
                        for thread_id, operation_id in sorted(candidates.items())],
         "ambiguous_thread_ids": sorted(ambiguous_ids),
+        "index_only_ambiguous_thread_ids": sorted(index_added_ambiguous_ids - non_index_ambiguous_ids),
+        "migration_target_cwd_thread_ids": sorted(explicit_target_cwd_ids),
+        "exact_identity_cwd_thread_ids": sorted(exact_identity_cwd_ids),
+        "migration_conflicting_thread_ids": sorted(migration_conflict_ids),
         "foreign_source_thread_ids": sorted(foreign_source_ids),
         "superseded_candidates": [
             {"thread_id": thread_id, "operation_id": operation_id}
@@ -1039,6 +1102,35 @@ def _scan_local_creation_evidence(
         "guardian_allowed_attempts": guardian_allowed_attempts,
         "source_refs": source_refs,
     }
+
+
+def _corroborate_cwd_migration_index_id(source_local: dict, target_local: dict,
+                                        native_list: dict, identity: dict, candidate_id: str,
+                                        operation_id: str, created_not_before: int) -> None:
+    """Clear only the old-root title-index ambiguity confirmed at the registered target root."""
+    target_candidates = {
+        item["thread_id"]: item["operation_id"] for item in target_local["candidates"]
+    }
+    native_candidate = next((
+        item for item in native_list["threads"] if item["thread_id"] == candidate_id
+    ), None)
+    if (
+        source_local["complete"] and target_local["complete"]
+        and target_candidates.get(candidate_id) == operation_id
+        and candidate_id in target_local["exact_identity_cwd_thread_ids"]
+        and candidate_id in source_local["migration_target_cwd_thread_ids"]
+        and candidate_id in source_local["index_only_ambiguous_thread_ids"]
+        and candidate_id not in source_local.get("migration_conflicting_thread_ids", [])
+        and candidate_id not in target_local.get("migration_conflicting_thread_ids", [])
+        and isinstance(native_candidate, dict)
+        and native_candidate["host_id"] == identity["host_id"]
+        and native_candidate["project_id"] == identity["project_id"]
+        and native_candidate["created_at_epoch_ms"] >= created_not_before
+        and native_candidate["archived"] is False
+    ):
+        source_local["ambiguous_thread_ids"] = sorted(
+            set(source_local["ambiguous_thread_ids"]) - {candidate_id}
+        )
 
 
 def _bootstrap_status_result(request: dict, receipt: dict) -> dict:
@@ -1233,6 +1325,7 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
             successor_title=receipt["successor_title"],
             started_at_epoch_ms=first_started,
             superseded_operation_ids=superseded_operation_ids,
+            migration_target_cwd=migration["successor_cwd"],
         )
         target_identity = {**identity, "cwd": migration["successor_cwd"]}
         target_local = _scan_local_creation_evidence(
@@ -1243,20 +1336,27 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
             started_at_epoch_ms=first_started,
             superseded_operation_ids=superseded_operation_ids,
         )
-        local = _merge_local_creation_evidence(
-            [source_local, target_local], guardian_scan=source_local,
-        )
         target_candidates = {
             item["thread_id"]: item["operation_id"] for item in target_local["candidates"]
         }
         source_candidate_ids = {item["thread_id"] for item in source_local["candidates"]}
+        candidate_id = migration["successor_thread_id"]
+        _corroborate_cwd_migration_index_id(
+            source_local, target_local, native_list, identity, candidate_id,
+            attempt["operation_id"], (first_started // 1000) * 1000,
+        )
         if (not source_local["complete"] or not target_local["complete"]
                 or target_candidates.get(migration["successor_thread_id"]) != attempt["operation_id"]
                 or migration["successor_thread_id"] in source_local["ambiguous_thread_ids"]
+                or migration["successor_thread_id"] in source_local.get("migration_conflicting_thread_ids", [])
+                or migration["successor_thread_id"] in target_local.get("migration_conflicting_thread_ids", [])
                 or migration["successor_thread_id"] in source_candidate_ids):
             return {"status": "reconciliation_incomplete", "stop_to_human": False,
                     "retry_action": "reconcile_creation",
                     "reason": "cwd migration requires the exact active candidate in complete target-root local evidence"}
+        local = _merge_local_creation_evidence(
+            [source_local, target_local], guardian_scan=source_local,
+        )
     else:
         local = _scan_local_creation_evidence(
             source_id=receipt["source_thread_id"],
@@ -1501,23 +1601,30 @@ def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[
         source_local = _scan_local_creation_evidence(
             source_id=receipt["source_thread_id"], operation_ids=operation_ids, identity=identity,
             successor_title=receipt["successor_title"], started_at_epoch_ms=first_started,
+            migration_target_cwd=cwd_migration["successor_cwd"],
         )
         target_identity = {**identity, "cwd": cwd_migration["successor_cwd"]}
         target_local = _scan_local_creation_evidence(
             source_id=receipt["source_thread_id"], operation_ids=operation_ids, identity=target_identity,
             successor_title=receipt["successor_title"], started_at_epoch_ms=first_started,
         )
-        local = _merge_local_creation_evidence(
-            [source_local, target_local], guardian_scan=source_local,
-        )
         target_candidates = {
             item["thread_id"]: item["operation_id"] for item in target_local["candidates"]
         }
         source_candidate_ids = {item["thread_id"] for item in source_local["candidates"]}
+        _corroborate_cwd_migration_index_id(
+            source_local, target_local, native_list, identity, canonical,
+            attempts[-1]["operation_id"], (first_started // 1000) * 1000,
+        )
         if (not source_local["complete"] or not target_local["complete"]
                 or target_candidates.get(canonical) != attempts[-1]["operation_id"]
+                or canonical in source_local.get("migration_conflicting_thread_ids", [])
+                or canonical in target_local.get("migration_conflicting_thread_ids", [])
                 or canonical in source_candidate_ids):
             raise HandoffError("post-dedup requires the canonical attempt 2 candidate at the registered successor root")
+        local = _merge_local_creation_evidence(
+            [source_local, target_local], guardian_scan=source_local,
+        )
     existing_orphans = receipt.get("orphan_duplicates", [])
     if not isinstance(existing_orphans, list):
         raise HandoffError("orphan duplicate receipt is invalid")
