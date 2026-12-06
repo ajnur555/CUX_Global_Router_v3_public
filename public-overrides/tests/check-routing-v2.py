@@ -273,4 +273,37 @@ for effort in ('medium', 'high', 'xhigh'):
 assert not any(name.startswith('cux_v3_terra_') and not name.endswith('_worker') for name in registry['profiles'])
 assert not list((root / 'agents').glob('cux_v3_terra_*_review.toml'))
 
+routing = (root / 'cux-v3/policies/ROUTING.md').read_text(encoding='utf-8')
+inbox_template = (root / 'cux-v3/templates/INBOX.md').read_text(encoding='utf-8')
+for requirement in (
+    'действующему Координатору целевого проекта', 'Координатора нет',
+    'человек назвал точный чат', 'project_id, thread_id и title',
+    'source thread_id и title', 'не дублируй', 'со статусом `new`',
+    'перед завершением перечитывает', 'утверждённого плана',
+    'статус на `delegated`', '`waiting_human`', 'send_message_to_thread',
+    'повторного запроса согласия', 'передачу доступа или секрета',
+):
+    assert requirement in routing, requirement
+for field in (
+    'ID', 'Дата', 'От кого', 'project_id', 'проект', 'чат / title',
+    'thread_id', 'Суть', 'Evidence', 'Статус', 'Исполнитель',
+    'Связь с CHECKPOINT', 'Ответ / ссылка', '`new`', '`delegated`',
+    '`waiting_human`', '`answered`', '`closed`',
+):
+    assert field in inbox_template, field
+
+process = (root / 'cux-v3/policies/PROCESS_LIFECYCLE.md').read_text(encoding='utf-8')
+for requirement in (
+    '%LOCALAPPDATA%/CUX/locks', '~/Library/Application Support/CUX/locks',
+    'TTL 240 секунд', 'owner_thread_id', 'remaining_ttl_seconds',
+    'конечное ожидание и повтор только попытки acquire', 'record_created',
+    'record_no_creation', 'record_creation_error', 'creation_unknown',
+    'in_flight_guardian_allowed', 'Через 15 секунд', 'двух источников',
+    'source_thread_id', 'project_id', 'operation_id', 'reconciliation_ref',
+    'record_post_dedup', 'Третья попытка создания',
+    'Открытые записи INBOX при ротации', 'До `release_ownership`',
+    'в приватные `HANDOFF.md` и `CHECKPOINT.md` преемника',
+):
+    assert requirement in process, requirement
+
 print(json.dumps({'status': 'PASS', 'scope': 'policy/profile/validator contract', 'profiles': len(profiles), 'cux_core_bytes': len(global_core.encode('utf-8'))}))

@@ -7,6 +7,7 @@ responses back here; this module never calls a provider or app API.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -27,6 +28,8 @@ _TRAILING_VERSION = re.compile(r"^(.*?)(?:\s+v)(\d+)\.(\d+)$", re.IGNORECASE)
 _CORRELATION_SOURCE = "CUX_ROTATION_SOURCE_THREAD_ID="
 _CORRELATION_OPERATION = "CUX_ROTATION_OPERATION_ID="
 _CREATE_RECONCILE_DELAY_MS = 15_000
+_CREATE_LOCK_TTL_SECONDS = 240
+_CREATE_LOCK_FIELDS = {"source_thread_id", "operation_id", "owner_thread_id", "acquired_at", "ttl_seconds"}
 _SECRET_MARKERS = re.compile(
     r"(?i)(?:-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|"
     r"\b(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|token|password|passwd|secret)\s*[:=]|"
@@ -60,7 +63,7 @@ _OPTIONAL_TRANSITION_FIELDS = {
     "accept_ownership": {"operation_id"},
     "mark_pending_creation": {"native_identity"},
     "mark_creation_unknown": {"operation_id"},
-    "record_created": {"operation_id"},
+    "record_created": {"operation_id", "reconciliation_ref"},
 }
 _EXTERNAL_WAIT_TARGETS = {"another chat", "server", "provider", "human"}
 _TRANSITIONS = {
@@ -69,11 +72,12 @@ _TRANSITIONS = {
     "release_ownership": _COMMON | _DRAIN_GATE_FIELDS | {"checkpoint_sha256", "successor_thread_id", "project_id"},
     "accept_ownership": _COMMON | {"successor_thread_id", "project_id", "release_id", "handoff_sha256", "operation_id"},
     "mark_creation_unknown": _COMMON | {"operation_id"},
+    "record_creation_error": _COMMON | {"operation_id", "error_ref", "error_reason"},
     "record_no_creation": _COMMON | {"no_successor_confirmed", "reconciliation_ref"},
     "reconcile_creation": _COMMON | {"native_list"},
     "record_post_dedup": _COMMON | {"native_list", "archived_orphans"},
     "mark_project_connected": _COMMON | {"successor_thread_id", "project_id", "canonical_direction", "project_readback_confirmed", "tool_ref"},
-    "record_created": _COMMON | {"successor_thread_id", "successor_id_kind", "project_id", "tool_ref", "operation_id"},
+    "record_created": _COMMON | {"successor_thread_id", "successor_id_kind", "project_id", "tool_ref", "operation_id", "reconciliation_ref"},
     "record_archived": _COMMON | {"archived_thread_id", "tool_ref", "release_id"},
     "record_navigated": _COMMON | {"navigated_thread_id", "tool_ref"},
     "bootstrap_status": _COMMON | {"successor_thread_id", "project_id", "operation_id", "handoff_sha256"},
@@ -529,6 +533,137 @@ def _record_create_thread_prompt(record: object) -> str | None:
     return output if isinstance(output, str) else None
 
 
+def _guardian_create_thread_request(record: object, *, source_id: str,
+                                    operation_ids: list[str], project_id: str) -> str | None:
+    if not isinstance(record, dict) or record.get("type") != "response_item":
+        return None
+    payload = record.get("payload")
+    if not isinstance(payload, dict) or payload.get("type") != "message" or payload.get("role") != "user":
+        return None
+    content = payload.get("content")
+    if not isinstance(content, list):
+        return None
+    match = None
+    for block in content:
+        if not isinstance(block, dict) or not isinstance(block.get("text"), str):
+            continue
+        try:
+            request = json.loads(block["text"])
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(request, dict) or set(request) != {"server", "tool", "tool_name", "arguments"}:
+            continue
+        if (request.get("server") != "codex_app" or request.get("tool") != "mcp_tool_call"
+                or request.get("tool_name") != "create_thread"):
+            continue
+        arguments = request.get("arguments")
+        if not isinstance(arguments, dict):
+            continue
+        target = arguments.get("target")
+        prompt = arguments.get("prompt")
+        if not isinstance(target, dict) or target.get("projectId") != project_id or not isinstance(prompt, str):
+            continue
+        for operation_id in operation_ids:
+            if _marker_operation(prompt, source_id, operation_id):
+                match = operation_id
+                break
+    return match
+
+
+def _guardian_outcome(record: object) -> str | None:
+    if not isinstance(record, dict) or record.get("type") != "response_item":
+        return None
+    payload = record.get("payload")
+    if (not isinstance(payload, dict) or payload.get("type") != "message"
+            or payload.get("role") != "assistant" or payload.get("phase") != "final_answer"):
+        return None
+    content = payload.get("content")
+    if not isinstance(content, list):
+        return None
+    for block in content:
+        if not isinstance(block, dict) or not isinstance(block.get("text"), str):
+            continue
+        try:
+            result = json.loads(block["text"])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(result, dict) and isinstance(result.get("outcome"), str):
+            return result["outcome"]
+    return None
+
+
+def _scan_guardian_rollout(path: Path, *, source_id: str, operation_ids: list[str],
+                           identity: dict, started_at_epoch_ms: int) -> dict:
+    result = {"relevant": False, "complete": True, "allowed_attempts": []}
+    try:
+        with path.open("r", encoding="utf-8") as stream:
+            first = json.loads(next(stream))
+            meta = first.get("payload") if isinstance(first, dict) and first.get("type") == "session_meta" else None
+            if not isinstance(meta, dict):
+                return result
+            source = meta.get("source")
+            subagent = source.get("subagent") if isinstance(source, dict) else None
+            cwd = meta.get("cwd")
+            if (meta.get("thread_source") != "guardian_review"
+                    or meta.get("parent_thread_id") != source_id
+                    or not isinstance(subagent, dict) or subagent.get("other") != "guardian"
+                    or not isinstance(cwd, str)
+                    or os.path.normcase(os.path.normpath(cwd)) != os.path.normcase(os.path.normpath(identity["cwd"]))):
+                return result
+            result["relevant"] = True
+            guardian_id = meta.get("id")
+            if not isinstance(guardian_id, str) or guardian_id == source_id:
+                result["complete"] = False
+                return result
+            pending = None
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except (UnicodeError, json.JSONDecodeError):
+                    result["complete"] = False
+                    continue
+                if not isinstance(record, dict) or record.get("type") != "response_item":
+                    continue
+                payload = record.get("payload")
+                if not isinstance(payload, dict) or payload.get("type") != "message":
+                    continue
+                if payload.get("role") == "user":
+                    operation_id = _guardian_create_thread_request(
+                        record, source_id=source_id, operation_ids=operation_ids,
+                        project_id=identity["project_id"],
+                    )
+                    request_at = _timestamp_ms(record.get("timestamp"))
+                    pending = ((operation_id, request_at) if operation_id is not None else None)
+                    if operation_id is not None and (request_at is None or request_at < started_at_epoch_ms):
+                        result["complete"] = False
+                        pending = None
+                elif payload.get("role") == "assistant" and pending is not None:
+                    allowed_at = _timestamp_ms(record.get("timestamp"))
+                    if (payload.get("phase") == "final_answer"
+                            and _guardian_outcome(record) == "allow"):
+                        operation_id, request_at = pending
+                        if allowed_at is None or request_at is None or allowed_at < request_at:
+                            result["complete"] = False
+                        else:
+                            result["allowed_attempts"].append({
+                                "guardian_thread_id": guardian_id,
+                                "source_thread_id": source_id,
+                                "operation_id": operation_id,
+                                "project_id": identity["project_id"],
+                                "request_at_epoch_ms": request_at,
+                                "allowed_at_epoch_ms": allowed_at,
+                            })
+                    pending = None
+            if pending is not None:
+                result["complete"] = False
+    except StopIteration:
+        return result
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        if result["relevant"]:
+            result["complete"] = False
+    return result
+
+
 def _timestamp_ms(value: object) -> int | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         number = int(value)
@@ -561,6 +696,7 @@ def _scan_local_creation_evidence(
     index_path = root / "session_index.jsonl"
     candidates: dict[str, str] = {}
     ambiguous_ids: set[str] = set()
+    guardian_allowed_attempts = []
     source_refs = []
     complete = True
 
@@ -658,6 +794,14 @@ def _scan_local_creation_evidence(
                         try:
                             if int(rollout_path.stat().st_mtime * 1000) < started_at_epoch_ms - 60_000:
                                 continue
+                            guardian = _scan_guardian_rollout(
+                                rollout_path, source_id=source_id, operation_ids=operation_ids,
+                                identity=identity, started_at_epoch_ms=started_at_epoch_ms,
+                            )
+                            if guardian["relevant"]:
+                                guardian_allowed_attempts.extend(guardian["allowed_attempts"])
+                                if not guardian["complete"]:
+                                    complete = False
                             meta = None
                             create_prompt = None
                             first_record_time = None
@@ -725,6 +869,8 @@ def _scan_local_creation_evidence(
                         except (OSError, UnicodeError, json.JSONDecodeError):
                             complete = False
             source_refs.append("sessions/YYYY/MM/DD/rollout-*.jsonl")
+            if guardian_allowed_attempts:
+                source_refs.append("guardian_review_rollouts")
         except OSError:
             complete = False
 
@@ -734,6 +880,7 @@ def _scan_local_creation_evidence(
         "candidates": [{"thread_id": thread_id, "operation_id": operation_id}
                        for thread_id, operation_id in sorted(candidates.items())],
         "ambiguous_thread_ids": sorted(ambiguous_ids),
+        "guardian_allowed_attempts": guardian_allowed_attempts,
         "source_refs": source_refs,
     }
 
@@ -835,8 +982,28 @@ def _reconciliation_record(receipt: dict, native_list: dict, local: dict, result
             "source_refs": local["source_refs"],
             "candidate_thread_ids": local_ids,
             "ambiguous_thread_ids": local["ambiguous_thread_ids"],
+            "guardian_allowed_attempts": local.get("guardian_allowed_attempts", []),
         },
     }
+
+
+def _fresh_guardian_allow(local: dict, *, source_id: str, project_id: str,
+                          operation_id: str, started_at_epoch_ms: int,
+                          newer_than_epoch_ms: int = 0, now_ms: int | None = None) -> bool:
+    now_ms = time.time_ns() // 1_000_000 if now_ms is None else now_ms
+    return any(
+        isinstance(item, dict)
+        and item.get("source_thread_id") == source_id
+        and item.get("project_id") == project_id
+        and item.get("operation_id") == operation_id
+        and type(item.get("request_at_epoch_ms")) is int
+        and item["request_at_epoch_ms"] >= started_at_epoch_ms
+        and type(item.get("allowed_at_epoch_ms")) is int
+        and item["allowed_at_epoch_ms"] >= item["request_at_epoch_ms"]
+        and item["allowed_at_epoch_ms"] > newer_than_epoch_ms
+        and 0 <= now_ms - item["allowed_at_epoch_ms"] <= _CREATE_LOCK_TTL_SECONDS * 1000
+        for item in local.get("guardian_allowed_attempts", [])
+    )
 
 
 def _reconcile_creation(receipt: dict, native_list: dict) -> dict:
@@ -844,11 +1011,11 @@ def _reconcile_creation(receipt: dict, native_list: dict) -> dict:
     attempts = receipt.get("creation_attempts")
     if not isinstance(attempts, list) or not attempts or len(attempts) != attempt_number:
         raise HandoffError("durable creation attempt history is invalid; reconcile manually")
-    if attempt_number >= 2 or receipt.get("manual_reconciliation_required") is True:
+    if attempt_number not in {1, 2}:
+        raise HandoffError("creation reconciliation is limited to the first two attempts")
+    if attempt_number == 1 and receipt.get("manual_reconciliation_required") is True:
         return {"status": "creation_unknown", "stop_to_human": True,
                 "operation_id": receipt.get("operation_id"), "creation_attempt": attempt_number}
-    if attempt_number != 1:
-        raise HandoffError("only the first unknown creation attempt can be auto-reconciled")
     attempt = attempts[-1]
     unknown_at = attempt.get("unknown_at_epoch_ms")
     if type(unknown_at) is not int:
@@ -863,10 +1030,7 @@ def _reconcile_creation(receipt: dict, native_list: dict) -> dict:
         previous = []
     if previous and previous[-1].get("operation_id") == attempt["operation_id"]:
         latest = previous[-1]
-        if latest.get("result") == "no_successor_found":
-            return {"status": "record_no_creation_ready", "next_action": "record_no_creation",
-                    "reconciliation_ref": latest["reconciliation_id"], "receipt": receipt}
-        if latest.get("result") == "manual_reconciliation_required":
+        if latest.get("result") == "manual_reconciliation_required" and attempt_number == 1:
             return {"status": "creation_unknown", "stop_to_human": True,
                     "operation_id": attempt["operation_id"], "creation_attempt": attempt_number,
                     "receipt": receipt}
@@ -888,9 +1052,6 @@ def _reconcile_creation(receipt: dict, native_list: dict) -> dict:
         successor_title=receipt["successor_title"],
         started_at_epoch_ms=first_started,
     )
-    if not local["complete"]:
-        return {"status": "reconciliation_incomplete", "stop_to_human": False,
-                "retry_action": "reconcile_creation", "reason": "local Codex evidence is incomplete"}
     local_candidates = {item["thread_id"]: item["operation_id"] for item in local["candidates"]}
     lower_bound = (first_started // 1000) * 1000
     native_candidates = []
@@ -915,7 +1076,14 @@ def _reconcile_creation(receipt: dict, native_list: dict) -> dict:
             result = "successor_found"
             canonical = native_ids[0]
         elif not native_ids and not local_ids:
-            result = "no_successor_found"
+            guardian_in_flight = _fresh_guardian_allow(
+                local, source_id=receipt["source_thread_id"], project_id=receipt["project_id"],
+                operation_id=attempt["operation_id"], started_at_epoch_ms=attempt["started_at_epoch_ms"],
+            )
+            result = "in_flight_guardian_allowed" if guardian_in_flight else "no_successor_found"
+    if not local["complete"] and result != "successor_found":
+        return {"status": "reconciliation_incomplete", "stop_to_human": False,
+                "retry_action": "reconcile_creation", "reason": "local Codex evidence is incomplete"}
     proof = _reconciliation_record(receipt, native_list, local, result, native_ids, local_ids)
     if len(previous) >= 20:
         raise HandoffError("creation reconciliation history is exhausted")
@@ -923,6 +1091,13 @@ def _reconcile_creation(receipt: dict, native_list: dict) -> dict:
     receipt["creation_reconciliations"] = previous
     attempt["reconciled_at_epoch_ms"] = proof["observed_at_epoch_ms"]
     if result == "successor_found":
+        if attempt_number == 2:
+            attempt["result"] = "reconciled_successor_found"
+            attempt["successor_thread_id"] = canonical
+            receipt["creation_attempts"] = attempts
+            return {"status": "record_created_ready", "next_action": "record_created",
+                    "reconciled": True, "successor_thread_id": canonical,
+                    "reconciliation_ref": proof["reconciliation_id"], "receipt": receipt}
         attempt["result"] = "created"
         attempt["successor_thread_id"] = canonical
         receipt["creation_attempts"] = attempts
@@ -938,8 +1113,22 @@ def _reconcile_creation(receipt: dict, native_list: dict) -> dict:
                 "archive_ready": _archive_ready(receipt), "receipt": receipt}
     if result == "no_successor_found":
         receipt["creation_attempts"] = attempts
+        if attempt_number == 2:
+            attempt["result"] = "manual_reconciliation_required"
+            receipt["creation_attempts"] = attempts
+            receipt["manual_reconciliation_required"] = True
+            return {"status": "creation_unknown", "stop_to_human": True,
+                    "operation_id": attempt["operation_id"], "creation_attempt": attempt_number,
+                    "receipt": receipt}
         return {"status": "record_no_creation_ready", "next_action": "record_no_creation",
                 "reconciliation_ref": proof["reconciliation_id"], "receipt": receipt}
+    if result == "in_flight_guardian_allowed":
+        attempt["result"] = result
+        receipt["creation_attempts"] = attempts
+        return {"status": "creation_unknown", "stop_to_human": True,
+                "in_flight_guardian_allowed": True, "operation_id": attempt["operation_id"],
+                "creation_attempt": attempt_number, "reconciliation_ref": proof["reconciliation_id"],
+                "receipt": receipt}
     attempt["result"] = "manual_reconciliation_required"
     receipt["creation_attempts"] = attempts
     receipt["manual_reconciliation_required"] = True
@@ -1212,6 +1401,216 @@ def _assert_under_root(path: Path, root: Path, label: str) -> None:
         raise HandoffError(f"{label} resolves outside the source handoff directory") from exc
 
 
+def _create_lock_directory(root_override: str | os.PathLike[str] | None = None) -> Path:
+    if root_override is not None:
+        directory = Path(root_override).resolve(strict=False) / "locks"
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+    if sys.platform == "darwin":
+        import cux_macos_fs as mac
+        directory = mac.root("handoffs", create=True).parent / "locks"
+        if not mac._check(directory, private=True, directory=True):
+            os.mkdir(directory, 0o700)
+        mac._check(directory, private=True, directory=True)
+        mac._local(directory)
+        return directory
+    if os.name != "nt":
+        raise HandoffError("machine create-thread lock is supported only on Windows and macOS")
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        raise HandoffError("LOCALAPPDATA is unavailable; no create-thread lock fallback is permitted")
+    artifacts = _artifacts_module()
+    cux_root = Path(artifacts._resolve_allowlisted_artifact_root("cux_tasks")).parent
+    directory = cux_root / "locks"
+    try:
+        directory.mkdir(exist_ok=True)
+        if os.path.normcase(str(directory.resolve(strict=True))) != os.path.normcase(str(directory)):
+            raise HandoffError("machine create-thread lock directory resolves outside LOCALAPPDATA/CUX")
+    except HandoffError:
+        raise
+    except OSError as exc:
+        raise HandoffError("cannot create the machine create-thread lock directory") from exc
+    return directory
+
+
+def _create_lock_path(root_override: str | os.PathLike[str] | None = None) -> Path:
+    return _create_lock_directory(root_override) / "create-thread.lock"
+
+
+def _read_create_lock(path: Path, fd: int | None = None) -> dict | None:
+    owned_fd = fd is None
+    if owned_fd:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise HandoffError("existing create-thread lock cannot be read; creation remains blocked") from exc
+    try:
+        if sys.platform == "darwin":
+            import cux_macos_fs as mac
+            mac.private_fd(fd)
+        os.lseek(fd, 0, os.SEEK_SET)
+        raw = os.read(fd, 4096).decode("utf-8")
+        if not raw.strip():
+            return None
+        value = json.loads(raw)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise HandoffError("existing create-thread lock is malformed; creation remains blocked") from exc
+    finally:
+        if owned_fd:
+            os.close(fd)
+    if not isinstance(value, dict) or set(value) != _CREATE_LOCK_FIELDS:
+        raise HandoffError("existing create-thread lock is malformed; creation remains blocked")
+    try:
+        value = {
+            "source_thread_id": _uuid(value["source_thread_id"], "create lock source_thread_id"),
+            "operation_id": _uuid(value["operation_id"], "create lock operation_id"),
+            "owner_thread_id": _uuid(value["owner_thread_id"], "create lock owner_thread_id"),
+            "acquired_at": _epoch_ms(value["acquired_at"], "create lock acquired_at"),
+            "ttl_seconds": value["ttl_seconds"],
+        }
+    except HandoffError as exc:
+        raise HandoffError("existing create-thread lock is malformed; creation remains blocked") from exc
+    if type(value["ttl_seconds"]) is not int or value["ttl_seconds"] != _CREATE_LOCK_TTL_SECONDS:
+        raise HandoffError("existing create-thread lock is malformed; creation remains blocked")
+    return value
+
+
+def _write_create_lock(fd: int, value: dict) -> None:
+    try:
+        if sys.platform == "darwin":
+            import cux_macos_fs as mac
+            mac.private_fd(fd)
+        raw = json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8") + b"\n"
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        offset = 0
+        while offset < len(raw):
+            offset += os.write(fd, raw[offset:])
+        os.fsync(fd)
+    except OSError as exc:
+        raise HandoffError("cannot write the machine create-thread lock") from exc
+
+
+def _open_create_lock_file(path: Path, *, create: bool) -> int | None:
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    if create:
+        flags |= os.O_CREAT
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise HandoffError("cannot open the machine create-thread lock") from exc
+    try:
+        if sys.platform == "darwin":
+            import cux_macos_fs as mac
+            mac.private_fd(fd)
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError as exc:
+        os.close(fd)
+        raise _busy_create_lock(_read_create_lock(path)) from exc
+
+
+def _close_create_lock_file(fd: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _busy_create_lock(lock: dict | None) -> HandoffError:
+    now_ms = time.time_ns() // 1_000_000
+    if lock is None:
+        owner = "unknown"
+        remaining = "unknown"
+    else:
+        owner = lock["owner_thread_id"]
+        remaining_ms = lock["acquired_at"] + lock["ttl_seconds"] * 1000 - now_ms
+        remaining = max(0, (remaining_ms + 999) // 1000)
+    return HandoffError(
+        f"create-thread lock busy; owner_thread_id={owner}; remaining_ttl_seconds={remaining}"
+    )
+
+
+class CreateLockBusy(HandoffError):
+    def __init__(self, owner_thread_id: str, remaining_ttl_seconds: int):
+        super().__init__("create-thread lock busy")
+        self.owner_thread_id = owner_thread_id
+        self.remaining_ttl_seconds = remaining_ttl_seconds
+
+
+def _acquire_create_lock(source_id: str, operation_id: str, owner_thread_id: str,
+                         root_override: str | os.PathLike[str] | None) -> dict | None:
+    path = _create_lock_path(root_override)
+    now_ms = time.time_ns() // 1_000_000
+    lock = {
+        "source_thread_id": source_id,
+        "operation_id": operation_id,
+        "owner_thread_id": owner_thread_id,
+        "acquired_at": now_ms,
+        "ttl_seconds": _CREATE_LOCK_TTL_SECONDS,
+    }
+    fd = _open_create_lock_file(path, create=True)
+    if fd is None:
+        raise HandoffError("cannot open the machine create-thread lock")
+    try:
+        previous = _read_create_lock(path, fd)
+        if previous is not None:
+            remaining_ms = previous["acquired_at"] + previous["ttl_seconds"] * 1000 - now_ms
+            if remaining_ms > 0:
+                raise CreateLockBusy(previous["owner_thread_id"], (remaining_ms + 999) // 1000)
+            stale = {
+                "source_thread_id": previous["source_thread_id"],
+                "operation_id": previous["operation_id"],
+                "owner_thread_id": previous["owner_thread_id"],
+                "acquired_at": previous["acquired_at"],
+                "recovered_at": now_ms,
+            }
+        else:
+            stale = None
+        _write_create_lock(fd, lock)
+        return stale
+    finally:
+        _close_create_lock_file(fd)
+
+
+def _release_create_lock(source_id: str, operation_id: str,
+                         root_override: str | os.PathLike[str] | None) -> bool:
+    path = _create_lock_path(root_override)
+    fd = _open_create_lock_file(path, create=False)
+    if fd is None:
+        return True
+    try:
+        lock = _read_create_lock(path, fd)
+        if lock is None:
+            return True
+        if lock["source_thread_id"] != source_id or lock["operation_id"] != operation_id:
+            return False
+        if lock["owner_thread_id"] != source_id:
+            return False
+        os.ftruncate(fd, 0)
+        os.fsync(fd)
+        return True
+    finally:
+        _close_create_lock_file(fd)
+
+
 def _atomic_json(path: Path, value: dict) -> None:
     tmp = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
     try:
@@ -1356,7 +1755,7 @@ def _check_request(request: object) -> tuple[dict, str]:
     is_checkpoint = action in {"prepare", "refresh_checkpoint"}
     fields = _PREPARE_FIELDS if is_checkpoint else _TRANSITIONS.get(action)
     if fields is None:
-        raise HandoffError("action must be prepare, refresh_checkpoint, mark_pending_creation, mark_creation_unknown, reconcile_creation, record_no_creation, record_post_dedup, mark_project_connected, record_created, release_ownership, accept_ownership, record_archived, record_navigated, bootstrap_status, or status")
+        raise HandoffError("action must be prepare, refresh_checkpoint, mark_pending_creation, mark_creation_unknown, reconcile_creation, record_no_creation, record_creation_error, record_post_dedup, mark_project_connected, record_created, release_ownership, accept_ownership, record_archived, record_navigated, bootstrap_status, or status")
     unknown = set(request) - fields
     missing = (fields - set(request)) - (_OPTIONAL_FIELDS & fields) - _OPTIONAL_TRANSITION_FIELDS.get(action, set())
     # Optional values in prepare remain explicit to make checkpoint shape stable.
@@ -1373,6 +1772,13 @@ def _check_request(request: object) -> tuple[dict, str]:
             raise HandoffError("successor_id_kind must be thread_id; client thread IDs are not accepted")
         if action in {"record_created", "mark_creation_unknown"} and "operation_id" in request:
             _uuid(request["operation_id"], "operation_id")
+        if action == "record_creation_error":
+            _uuid(request["operation_id"], "operation_id")
+        if action == "record_created" and "reconciliation_ref" in request:
+            _text(request["reconciliation_ref"], "reconciliation_ref", 512)
+        if action == "record_creation_error":
+            _text(request["error_ref"], "error_ref", 512)
+            _text(request["error_reason"], "error_reason", 1000)
         if action == "record_no_creation" and request.get("no_successor_confirmed") is not True:
             raise HandoffError("record_no_creation requires a confirmed negative successor readback")
         if action == "record_no_creation":
@@ -1724,11 +2130,56 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 superseded = receipt.get("superseded_operation_ids", [])
                 if not isinstance(superseded, list) or superseded[-1:] != [receipt.get("operation_id")]:
                     raise HandoffError("retry requires the first operation_id to be durably superseded")
+                reconciliations = receipt.get("creation_reconciliations")
+                latest = reconciliations[-1] if isinstance(reconciliations, list) and reconciliations else None
+                now_ms = time.time_ns() // 1_000_000
+                if (not isinstance(latest, dict) or latest.get("result") != "no_successor_found"
+                        or latest.get("operation_id") != receipt.get("operation_id")
+                        or type(latest.get("observed_at_epoch_ms")) is not int
+                        or now_ms - latest["observed_at_epoch_ms"] > _CREATE_LOCK_TTL_SECONDS * 1000):
+                    raise HandoffError("attempt 2 requires a fresh complete negative proof for attempt 1")
+                native_proof = latest.get("native")
+                local_proof = latest.get("local")
+                if (not isinstance(native_proof, dict) or native_proof.get("complete") is not True
+                        or type(native_proof.get("observed_at_epoch_ms")) is not int
+                        or now_ms - native_proof["observed_at_epoch_ms"] > _CREATE_LOCK_TTL_SECONDS * 1000
+                        or not isinstance(local_proof, dict) or local_proof.get("complete") is not True
+                        or type(local_proof.get("observed_at_epoch_ms")) is not int
+                        or now_ms - local_proof["observed_at_epoch_ms"] > _CREATE_LOCK_TTL_SECONDS * 1000):
+                    raise HandoffError("attempt 2 requires fresh native and local evidence")
+                previous_operation_id = receipt.get("operation_id")
+                fresh_local = _scan_local_creation_evidence(
+                    source_id=source_id, operation_ids=[previous_operation_id],
+                    identity=receipt["native_identity"], successor_title=receipt["successor_title"],
+                    started_at_epoch_ms=receipt["first_create_started_at_epoch_ms"],
+                )
+                if not fresh_local["complete"] or fresh_local["candidates"] or fresh_local["ambiguous_thread_ids"]:
+                    raise HandoffError("fresh local creation evidence requires reconciliation before retry")
+                if _fresh_guardian_allow(
+                    fresh_local, source_id=source_id, project_id=receipt["project_id"],
+                    operation_id=previous_operation_id,
+                    started_at_epoch_ms=receipt["creation_attempts"][0]["started_at_epoch_ms"],
+                    newer_than_epoch_ms=latest["observed_at_epoch_ms"], now_ms=now_ms,
+                ):
+                    raise HandoffError("in_flight_guardian_allowed prevents a second create_thread attempt")
             started_at = time.time_ns() // 1_000_000
             operation_id = (
                 _uuid(receipt.get("operation_id"), "prepared operation_id")
                 if attempt_number == 1 else str(uuid.uuid4())
             )
+            owner_thread_id = _current_thread_id()
+            try:
+                stale_lock = _acquire_create_lock(source_id, operation_id, owner_thread_id, root_override)
+            except CreateLockBusy as exc:
+                return {"status": "create_lock_busy", "owner_thread_id": exc.owner_thread_id,
+                        "remaining_ttl_seconds": exc.remaining_ttl_seconds}
+            recoveries = receipt.get("stale_create_lock_recoveries", [])
+            if stale_lock is not None:
+                if not isinstance(recoveries, list) or len(recoveries) >= 40:
+                    _release_create_lock(source_id, operation_id, root_override)
+                    raise HandoffError("stale create-thread lock recovery history is invalid or exhausted")
+                recoveries.append(stale_lock)
+                receipt["stale_create_lock_recoveries"] = recoveries
             required = {
                 key: data[key] for key in sorted(_DRAIN_GATE_FIELDS)
                 if key != "transferred_waits" or data[key]
@@ -1751,7 +2202,11 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 "result": "pending",
             })
             receipt["creation_attempts"] = attempts
-            _atomic_json(receipt_path, receipt)
+            try:
+                _atomic_json(receipt_path, receipt)
+            except BaseException:
+                _release_create_lock(source_id, operation_id, root_override)
+                raise
             return {"status": receipt["state"], "receipt": receipt}
         if action == "release_ownership":
             if state != "created":
@@ -1843,6 +2298,32 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 "idempotent": repeated,
                 "receipt": receipt,
             }
+        if action == "record_creation_error":
+            if state == "creation_error":
+                attempts = receipt.get("creation_attempts")
+                last = attempts[-1] if isinstance(attempts, list) and attempts else None
+                if (isinstance(last, dict) and last.get("operation_id") == request["operation_id"]
+                        and last.get("result") == "creation_error"
+                        and last.get("error_ref") == request["error_ref"]
+                        and last.get("error_reason") == request["error_reason"]):
+                    _release_create_lock(source_id, request["operation_id"], root_override)
+                    return {"status": state, "idempotent": True, "receipt": receipt}
+            if state != "pending_creation":
+                raise HandoffError("record_creation_error requires a terminal create_thread error while pending")
+            if request["operation_id"] != receipt.get("operation_id"):
+                raise HandoffError("record_creation_error operation_id does not match the active attempt")
+            attempts = receipt.get("creation_attempts")
+            if not isinstance(attempts, list) or not attempts or attempts[-1].get("operation_id") != request["operation_id"]:
+                raise HandoffError("durable creation attempt is missing; reconcile manually")
+            attempts[-1]["result"] = "creation_error"
+            attempts[-1]["error_ref"] = _text(request["error_ref"], "error_ref", 512)
+            attempts[-1]["error_reason"] = _text(request["error_reason"], "error_reason", 1000)
+            attempts[-1]["failed_at_epoch_ms"] = time.time_ns() // 1_000_000
+            receipt["creation_attempts"] = attempts
+            receipt["state"] = "creation_error"
+            _atomic_json(receipt_path, receipt)
+            _release_create_lock(source_id, request["operation_id"], root_override)
+            return {"status": "creation_error", "receipt": receipt}
         if action == "mark_creation_unknown":
             if state == "creation_unknown":
                 return {"status": state, "idempotent": True,
@@ -1876,8 +2357,23 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 raise HandoffError("creation reconciliation requires creation_unknown")
             result = _reconcile_creation(receipt, data["native_list"])
             _atomic_json(receipt_path, receipt)
+            if result.get("status") == "created":
+                _release_create_lock(source_id, receipt.get("operation_id"), root_override)
             return result
         if action == "record_no_creation":
+            if state == "prepared":
+                reconciliations = receipt.get("creation_reconciliations")
+                attempts = receipt.get("creation_attempts")
+                latest = reconciliations[-1] if isinstance(reconciliations, list) and reconciliations else None
+                last_attempt = attempts[-1] if isinstance(attempts, list) and attempts else None
+                if (isinstance(latest, dict) and isinstance(last_attempt, dict)
+                        and latest.get("record_no_creation_ref") == request["reconciliation_ref"]
+                        and latest.get("operation_id") == receipt.get("operation_id")
+                        and last_attempt.get("operation_id") == receipt.get("operation_id")
+                        and last_attempt.get("result") == "no_successor_found"):
+                    _release_create_lock(source_id, receipt["operation_id"], root_override)
+                    return {"status": "retry_ready", "idempotent": True, "reconciled": True,
+                            "superseded_operation_id": receipt["operation_id"], "receipt": receipt}
             if state != "creation_unknown":
                 raise HandoffError("negative creation reconciliation requires creation_unknown")
             reconciliations = receipt.get("creation_reconciliations")
@@ -1894,6 +2390,31 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 raise HandoffError("record_no_creation requires the latest complete two-source absence proof")
             if latest.get("operation_id") != receipt.get("operation_id") or latest.get("creation_attempt") != 1:
                 raise HandoffError("negative creation proof does not match the active attempt")
+            now_ms = time.time_ns() // 1_000_000
+            native_proof = latest.get("native")
+            local_proof = latest.get("local")
+            if (type(latest.get("observed_at_epoch_ms")) is not int
+                    or now_ms - latest["observed_at_epoch_ms"] > _CREATE_LOCK_TTL_SECONDS * 1000
+                    or not isinstance(native_proof, dict) or native_proof.get("complete") is not True
+                    or type(native_proof.get("observed_at_epoch_ms")) is not int
+                    or now_ms - native_proof["observed_at_epoch_ms"] > _CREATE_LOCK_TTL_SECONDS * 1000
+                    or not isinstance(local_proof, dict) or local_proof.get("complete") is not True
+                    or type(local_proof.get("observed_at_epoch_ms")) is not int
+                    or now_ms - local_proof["observed_at_epoch_ms"] > _CREATE_LOCK_TTL_SECONDS * 1000):
+                raise HandoffError("record_no_creation requires a fresh complete native and local proof")
+            fresh_local = _scan_local_creation_evidence(
+                source_id=source_id, operation_ids=[receipt["operation_id"]],
+                identity=receipt["native_identity"], successor_title=receipt["successor_title"],
+                started_at_epoch_ms=attempts[0]["started_at_epoch_ms"],
+            )
+            if not fresh_local["complete"] or fresh_local["candidates"] or fresh_local["ambiguous_thread_ids"]:
+                raise HandoffError("fresh local creation evidence requires reconciliation before retry")
+            if _fresh_guardian_allow(
+                fresh_local, source_id=source_id, project_id=receipt["project_id"],
+                operation_id=receipt["operation_id"], started_at_epoch_ms=attempts[0]["started_at_epoch_ms"],
+                newer_than_epoch_ms=latest["observed_at_epoch_ms"], now_ms=now_ms,
+            ):
+                raise HandoffError("in_flight_guardian_allowed prevents a second create_thread attempt")
             attempts[-1]["result"] = "no_successor_found"
             receipt["creation_attempts"] = attempts
             superseded = receipt.get("superseded_operation_ids", [])
@@ -1905,6 +2426,7 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             receipt["creation_reconciliations"] = reconciliations
             receipt["state"] = "prepared"
             _atomic_json(receipt_path, receipt)
+            _release_create_lock(source_id, receipt["operation_id"], root_override)
             return {"status": "retry_ready", "next_action": "mark_pending_creation",
                     "reconciled": True, "superseded_operation_id": receipt["operation_id"],
                     "receipt": receipt}
@@ -1950,22 +2472,41 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             if int(receipt.get("creation_attempt", 0)) >= 2 and "operation_id" not in request:
                 raise HandoffError("attempt 2 record_created requires its durable operation_id")
             if state == "created" and receipt.get("successor_thread_id") == successor:
+                _release_create_lock(source_id, receipt.get("operation_id"), root_override)
                 return {"status": state, "idempotent": True, "archive_ready": _archive_ready(receipt), "receipt": receipt}
             if state not in {"pending_creation", "creation_unknown"}:
                 raise HandoffError("record_created requires pending_creation or creation_unknown")
-            if state == "creation_unknown" and int(receipt.get("creation_attempt", 0)) >= 2:
-                raise HandoffError("second creation attempt requires human reconciliation after creation_unknown")
             attempts = receipt.get("creation_attempts")
             if not isinstance(attempts, list) or not attempts or attempts[-1].get("operation_id") != receipt.get("operation_id"):
                 raise HandoffError("durable creation attempt is missing; reconcile manually")
+            reconciliation_ref = request.get("reconciliation_ref")
+            if state == "creation_unknown" and int(receipt.get("creation_attempt", 0)) >= 2:
+                reconciliations = receipt.get("creation_reconciliations")
+                latest = reconciliations[-1] if isinstance(reconciliations, list) and reconciliations else None
+                if (not isinstance(reconciliation_ref, str) or not isinstance(latest, dict)
+                        or latest.get("reconciliation_id") != reconciliation_ref
+                        or latest.get("result") != "successor_found"
+                        or latest.get("creation_attempt") != 2
+                        or latest.get("operation_id") != receipt.get("operation_id")
+                        or successor not in latest.get("native", {}).get("candidate_thread_ids", [])
+                        or successor not in latest.get("local", {}).get("candidate_thread_ids", [])
+                        or latest.get("native", {}).get("complete") is not True
+                        or latest.get("local", {}).get("complete") is not True
+                        or tool_ref != latest.get("native", {}).get("tool_ref")):
+                    raise HandoffError("attempt 2 record_created requires the latest two-source reconciliation_ref")
+            elif reconciliation_ref is not None:
+                raise HandoffError("reconciliation_ref is accepted only for an unknown second attempt")
             confirmed_at = time.time_ns() // 1_000_000
             attempts[-1]["result"] = "created"
             attempts[-1]["successor_thread_id"] = successor
             attempts[-1]["confirmed_at_epoch_ms"] = confirmed_at
+            if reconciliation_ref is not None:
+                attempts[-1]["reconciliation_ref"] = reconciliation_ref
             receipt["creation_attempts"] = attempts
             receipt.update(state="created", successor_thread_id=successor, successor_id_kind="thread_id", successor_client_thread_id=None, tool_ref=tool_ref)
             receipt["creation_confirmed_at_epoch_ms"] = confirmed_at
             _atomic_json(receipt_path, receipt)
+            _release_create_lock(source_id, receipt.get("operation_id"), root_override)
             return {"status": "created", "archive_ready": _archive_ready(receipt), "receipt": receipt}
         if action == "record_archived":
             archived = _uuid(request["archived_thread_id"], "archived_thread_id")

@@ -142,7 +142,7 @@ def native_list(threads, *, observed_at_epoch_ms=None, complete=True, tool_ref="
     }
 
 
-def local_evidence(candidates=(), *, complete=True, ambiguous=(), observed_at_epoch_ms=None):
+def local_evidence(candidates=(), *, complete=True, ambiguous=(), observed_at_epoch_ms=None, guardian_allowed=()):
     return {
         "complete": complete,
         "observed_at_epoch_ms": observed_at_epoch_ms or time.time_ns() // 1_000_000,
@@ -151,6 +151,7 @@ def local_evidence(candidates=(), *, complete=True, ambiguous=(), observed_at_ep
             for thread_id, operation_id in candidates
         ],
         "ambiguous_thread_ids": list(ambiguous),
+        "guardian_allowed_attempts": list(guardian_allowed),
         "source_refs": ["state_5.sqlite", "session_index.jsonl", "sessions/YYYY/MM/DD/rollout-*.jsonl"],
     }
 
@@ -233,13 +234,15 @@ class HandoffTests(unittest.TestCase):
     def start_retry(self):
         begun = self.begin_unknown()
         self.expire_unknown()
-        with patch.object(handoff, "_scan_local_creation_evidence", return_value=local_evidence()):
+        evidence = local_evidence()
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=evidence):
             proof = self.call(transition("reconcile_creation", native_list=native_list([])))
-        self.call(transition(
-            "record_no_creation", no_successor_confirmed=True,
-            reconciliation_ref=proof["reconciliation_ref"],
-        ))
-        return begun["operation_id"], self.call(drained_transition("mark_pending_creation"))
+            self.call(transition(
+                "record_no_creation", no_successor_confirmed=True,
+                reconciliation_ref=proof["reconciliation_ref"],
+            ))
+            retry = self.call(drained_transition("mark_pending_creation"))
+        return begun["operation_id"], retry
 
     def create_successor(self):
         self.call(prepare_request())
@@ -1089,14 +1092,14 @@ class HandoffTests(unittest.TestCase):
             proof = self.call(transition(
                 "reconcile_creation", native_list=native_list([]),
             ))
-        self.assertEqual(proof["status"], "record_no_creation_ready")
-        reconciled = self.call(transition(
-            "record_no_creation", no_successor_confirmed=True,
-            reconciliation_ref=proof["reconciliation_ref"],
-        ))
+            self.assertEqual(proof["status"], "record_no_creation_ready")
+            reconciled = self.call(transition(
+                "record_no_creation", no_successor_confirmed=True,
+                reconciliation_ref=proof["reconciliation_ref"],
+            ))
+            retry = self.call(drained_transition("mark_pending_creation"))
         self.assertEqual(reconciled["status"], "retry_ready")
         self.assertEqual(reconciled["receipt"]["superseded_operation_ids"], [old_operation_id])
-        retry = self.call(drained_transition("mark_pending_creation"))
         self.assertEqual(retry["status"], "pending_creation")
         self.assertEqual(retry["receipt"]["creation_attempt"], 2)
         self.assertNotEqual(retry["receipt"]["operation_id"], old_operation_id)
@@ -1507,7 +1510,7 @@ class HandoffTests(unittest.TestCase):
         receipt = self.expire_unknown()
         started = receipt["first_create_started_at_epoch_ms"]
         candidate = native_thread(SUCCESSOR, started + 10_000)
-        with patch.object(handoff, "_scan_local_creation_evidence", return_value=local_evidence([(SUCCESSOR, operation_id)])):
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=local_evidence()):
             result = self.call(transition("reconcile_creation", native_list=native_list([candidate])))
         self.assertEqual(result["status"], "creation_unknown")
         self.assertTrue(result["stop_to_human"])
@@ -1518,6 +1521,287 @@ class HandoffTests(unittest.TestCase):
                 "record_no_creation", no_successor_confirmed=True,
                 reconciliation_ref="44444444-4444-4444-8444-444444444444",
             ))
+
+    def test_late_second_attempt_successor_requires_reconciliation_ref_then_dedup_release_accepts(self):
+        _first_operation, retry = self.start_retry()
+        operation_id = retry["receipt"]["operation_id"]
+        self.call(transition("mark_creation_unknown", operation_id=operation_id))
+        receipt = self.expire_unknown()
+        started = receipt["creation_attempts"][-1]["started_at_epoch_ms"]
+        candidate = native_thread(SUCCESSOR, started + 1_000)
+        evidence = local_evidence([(SUCCESSOR, operation_id)])
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=evidence):
+            reconciled = self.call(transition("reconcile_creation", native_list=native_list([candidate])))
+        self.assertEqual(reconciled["status"], "record_created_ready")
+        self.assertEqual(reconciled["receipt"]["state"], "creation_unknown")
+        with self.assertRaisesRegex(handoff.HandoffError, "latest two-source reconciliation_ref"):
+            self.call(transition(
+                "record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id",
+                project_id=PROJECT, tool_ref="native:list_threads:readback", operation_id=operation_id,
+            ))
+        created = self.call(transition(
+            "record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id",
+            project_id=PROJECT, tool_ref="native:list_threads:readback", operation_id=operation_id,
+            reconciliation_ref=reconciled["reconciliation_ref"],
+        ))
+        self.assertEqual(created["status"], "created")
+        self.assertIsNone(handoff._read_create_lock(self.base / "locks" / "create-thread.lock"))
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=evidence):
+            post = self.call(transition(
+                "record_post_dedup", native_list=native_list([candidate]), archived_orphans=[],
+            ))
+        self.assertEqual(post["status"], "post_dedup_recorded")
+        release = self.release()
+        self.assertTrue(release["ownership_released"])
+        accepted = self.accept(operation_id=operation_id)
+        self.assertTrue(accepted["ownership_accepted"])
+
+    def test_guardian_allow_uses_exact_trusted_child_request_and_next_final_answer(self):
+        started = time.time_ns() // 1_000_000 - 10_000
+        operation_id = "55555555-5555-4555-8555-555555555555"
+        prompt = (
+            "Perform the approved rotation.\n"
+            f"CUX_ROTATION_SOURCE_THREAD_ID={SOURCE}\n"
+            f"CUX_ROTATION_OPERATION_ID={operation_id}\n"
+        )
+        request = {
+            "server": "codex_app", "tool": "mcp_tool_call", "tool_name": "create_thread",
+            "arguments": {
+                "model": "gpt-6.2-sol", "target": {"projectId": PROJECT, "type": "project"},
+                "prompt": prompt,
+            },
+        }
+        meta = {
+            "id": OTHER, "thread_source": "guardian_review", "parent_thread_id": SOURCE,
+            "source": {"subagent": {"other": "guardian"}}, "cwd": NATIVE_IDENTITY["cwd"],
+            "project_id": None,
+        }
+        records = [
+            {"timestamp": started - 1_000, "type": "session_meta", "payload": meta},
+            {"timestamp": started + 1_000, "type": "response_item", "payload": {
+                "type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": f"quoted words: {prompt} outcome allow"},
+                    {"type": "input_text", "text": json.dumps(request)},
+                ],
+            }},
+            {"timestamp": started + 1_500, "type": "response_item", "payload": {
+                "type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": json.dumps(request)},
+                ],
+            }},
+            {"timestamp": started + 2_000, "type": "response_item", "payload": {
+                "type": "message", "role": "assistant", "phase": "final_answer",
+                "content": [{"type": "output_text", "text": json.dumps({"outcome": "allow"})}],
+            }},
+        ]
+        path = self.base / "guardian-rollout.jsonl"
+        path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        valid = handoff._scan_guardian_rollout(
+            path, source_id=SOURCE, operation_ids=[operation_id], identity=NATIVE_IDENTITY,
+            started_at_epoch_ms=started,
+        )
+        self.assertTrue(valid["relevant"])
+        self.assertTrue(valid["complete"])
+        self.assertEqual(valid["allowed_attempts"][0]["operation_id"], operation_id)
+        self.assertEqual(valid["allowed_attempts"][0]["request_at_epoch_ms"], started + 1_500)
+
+        mismatches = [
+            ("thread_source", "other"),
+            ("parent_thread_id", THIRD),
+            ("cwd", "F:\\Other"),
+            ("subagent", {"other": "different"}),
+        ]
+        for field, value in mismatches:
+            changed = dict(meta)
+            if field == "subagent":
+                changed["source"] = {"subagent": value}
+            else:
+                changed[field] = value
+            altered = [dict(records[0], payload=changed), *records[1:]]
+            path.write_text("".join(json.dumps(record) + "\n" for record in altered), encoding="utf-8")
+            with self.subTest(field=field):
+                result = handoff._scan_guardian_rollout(
+                    path, source_id=SOURCE, operation_ids=[operation_id], identity=NATIVE_IDENTITY,
+                    started_at_epoch_ms=started,
+                )
+                self.assertFalse(result["relevant"])
+
+        wrong_requests = [
+            dict(request, server="other_server"),
+            dict(request, tool="other_tool"),
+            dict(request, tool_name="other_tool"),
+            dict(request, arguments={**request["arguments"], "target": {"projectId": "project-beta"}}),
+            dict(request, arguments={**request["arguments"], "prompt": prompt.replace(operation_id, THIRD)}),
+        ]
+        for wrong_request in wrong_requests:
+            altered = [records[0], dict(records[1], payload={
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": json.dumps(wrong_request)}],
+            }), records[-1]]
+            path.write_text("".join(json.dumps(record) + "\n" for record in altered), encoding="utf-8")
+            with self.subTest(wrong_request=wrong_request["tool_name"]):
+                rejected = handoff._scan_guardian_rollout(
+                    path, source_id=SOURCE, operation_ids=[operation_id], identity=NATIVE_IDENTITY,
+                    started_at_epoch_ms=started,
+                )
+                self.assertEqual(rejected["allowed_attempts"], [])
+                self.assertTrue(rejected["complete"])
+
+        altered = [records[0], records[1], dict(records[2], payload={
+            "type": "message", "role": "assistant", "phase": "final_answer",
+            "content": [{"type": "output_text", "text": json.dumps({"outcome": "deny"})}],
+        })]
+        path.write_text("".join(json.dumps(record) + "\n" for record in altered), encoding="utf-8")
+        denied = handoff._scan_guardian_rollout(
+            path, source_id=SOURCE, operation_ids=[operation_id], identity=NATIVE_IDENTITY,
+            started_at_epoch_ms=started,
+        )
+        self.assertEqual(denied["allowed_attempts"], [])
+        self.assertTrue(denied["complete"])
+
+    def test_guardian_allow_blocks_second_create_after_negative_proof(self):
+        begun = self.begin_unknown()
+        receipt = self.expire_unknown()
+        now_ms = time.time_ns() // 1_000_000
+        attempt = receipt["creation_attempts"][-1]
+        attempt["started_at_epoch_ms"] = now_ms - 30_000
+        receipt["first_create_started_at_epoch_ms"] = now_ms - 30_000
+        receipt_path = self.base / SOURCE / "CREATION-RECEIPT.json"
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        empty = local_evidence()
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=empty):
+            absent = self.call(transition("reconcile_creation", native_list=native_list([])))
+            self.call(transition("record_no_creation", no_successor_confirmed=True,
+                                 reconciliation_ref=absent["reconciliation_ref"]))
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        fresh_now = time.time_ns() // 1_000_000
+        latest_proof = receipt["creation_reconciliations"][-1]
+        latest_proof["observed_at_epoch_ms"] = fresh_now - 10_000
+        latest_proof["native"]["observed_at_epoch_ms"] = fresh_now - 10_000
+        latest_proof["local"]["observed_at_epoch_ms"] = fresh_now - 10_000
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        guardian_allow = {
+            "guardian_thread_id": OTHER, "source_thread_id": SOURCE,
+            "operation_id": begun["operation_id"], "project_id": PROJECT,
+            "request_at_epoch_ms": fresh_now - 2_000,
+            "allowed_at_epoch_ms": fresh_now - 1_000,
+        }
+        with patch.object(handoff, "_scan_local_creation_evidence",
+                          return_value=local_evidence(guardian_allowed=(guardian_allow,))):
+            with self.assertRaisesRegex(handoff.HandoffError, "in_flight_guardian_allowed"):
+                self.call(drained_transition("mark_pending_creation"))
+
+    def test_guardian_allow_is_in_flight_but_confirmed_successor_is_checked_first(self):
+        begun = self.begin_unknown()
+        receipt = self.expire_unknown()
+        now_ms = time.time_ns() // 1_000_000
+        attempt = receipt["creation_attempts"][-1]
+        attempt["started_at_epoch_ms"] = now_ms - 30_000
+        receipt["first_create_started_at_epoch_ms"] = now_ms - 30_000
+        receipt_path = self.base / SOURCE / "CREATION-RECEIPT.json"
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        guardian_allow = {
+            "guardian_thread_id": OTHER, "source_thread_id": SOURCE,
+            "operation_id": begun["operation_id"], "project_id": PROJECT,
+            "request_at_epoch_ms": now_ms - 1_000, "allowed_at_epoch_ms": now_ms - 500,
+        }
+        incomplete = local_evidence(guardian_allowed=(guardian_allow,))
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=incomplete):
+            in_flight = self.call(transition("reconcile_creation", native_list=native_list([])))
+        self.assertEqual(in_flight["status"], "creation_unknown")
+        self.assertTrue(in_flight["in_flight_guardian_allowed"])
+
+        candidate = native_thread(SUCCESSOR, now_ms - 100)
+        confirmed_local = local_evidence(
+            [(SUCCESSOR, begun["operation_id"])], complete=False,
+            guardian_allowed=(guardian_allow,),
+        )
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=confirmed_local):
+            confirmed = self.call(transition("reconcile_creation", native_list=native_list([candidate])))
+        self.assertEqual(confirmed["status"], "created")
+        self.assertEqual(confirmed["successor_thread_id"], SUCCESSOR)
+        self.assertIsNone(handoff._read_create_lock(self.base / "locks" / "create-thread.lock"))
+
+    def test_create_thread_machine_lock_blocks_other_source_and_releases_on_terminal_states(self):
+        self.call(prepare_request())
+        pending = self.call(drained_transition("mark_pending_creation"))
+        lock_path = self.base / "locks" / "create-thread.lock"
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        self.assertEqual(lock, {
+            "source_thread_id": SOURCE,
+            "operation_id": pending["receipt"]["operation_id"],
+            "owner_thread_id": SOURCE,
+            "acquired_at": lock["acquired_at"],
+            "ttl_seconds": 240,
+        })
+
+        self.call(prepare_request(
+            source_thread_id=THIRD, project_id="project-beta", source_title="Other v1.1",
+        ))
+        other_receipt_path = self.base / THIRD / "CREATION-RECEIPT.json"
+        receipt_before = other_receipt_path.read_bytes()
+        lock_before = lock_path.read_bytes()
+        busy = self.call(drained_transition(
+            "mark_pending_creation", source_thread_id=THIRD,
+            native_identity={"host_id": "local", "project_id": "project-beta", "cwd": "F:\\GPT"},
+        ))
+        self.assertEqual(busy["status"], "create_lock_busy")
+        self.assertEqual(busy["owner_thread_id"], SOURCE)
+        self.assertGreater(busy["remaining_ttl_seconds"], 0)
+        self.assertLessEqual(busy["remaining_ttl_seconds"], 240)
+        self.assertEqual(other_receipt_path.read_bytes(), receipt_before)
+        self.assertEqual(lock_path.read_bytes(), lock_before)
+        self.call(transition("mark_creation_unknown", operation_id=pending["receipt"]["operation_id"]))
+        self.assertTrue(lock_path.exists(), "creation_unknown must retain the machine lock")
+        self.call(transition(
+            "record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id",
+            project_id=PROJECT, tool_ref="confirmed-successor-readback",
+        ))
+        self.assertIsNone(handoff._read_create_lock(lock_path))
+
+        self.call(prepare_request(source_thread_id=THIRD, project_id="project-beta", source_title="Other v1.1"))
+        second = self.call(drained_transition(
+            "mark_pending_creation", source_thread_id=THIRD,
+            native_identity={"host_id": "local", "project_id": "project-beta", "cwd": "F:\\GPT"},
+        ))
+        self.call(transition(
+            "record_creation_error", source_thread_id=THIRD,
+            operation_id=second["receipt"]["operation_id"], error_ref="create_thread:error-readback",
+            error_reason="The native create request returned a terminal error.",
+        ))
+        self.assertIsNone(handoff._read_create_lock(lock_path))
+
+    def test_stale_create_thread_lock_recovery_is_recorded_and_negative_creation_releases_lock(self):
+        self.call(prepare_request())
+        lock_path = self.base / "locks" / "create-thread.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        stale = {
+            "source_thread_id": THIRD, "operation_id": OTHER, "owner_thread_id": THIRD,
+            "acquired_at": time.time_ns() // 1_000_000 - 241_000, "ttl_seconds": 240,
+        }
+        lock_path.write_text(json.dumps(stale), encoding="utf-8")
+        pending = self.call(drained_transition("mark_pending_creation"))
+        recovery = pending["receipt"]["stale_create_lock_recoveries"]
+        self.assertEqual(len(recovery), 1)
+        self.assertEqual(recovery[0]["source_thread_id"], THIRD)
+        self.assertEqual(recovery[0]["operation_id"], OTHER)
+        self.assertEqual(json.loads(lock_path.read_text(encoding="utf-8"))["operation_id"], pending["receipt"]["operation_id"])
+
+        unknown = self.call(transition("mark_creation_unknown", operation_id=pending["receipt"]["operation_id"]))
+        receipt = self.expire_unknown()
+        candidate = native_thread(SUCCESSOR, receipt["first_create_started_at_epoch_ms"] + 1000)
+        evidence = local_evidence()
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=evidence):
+            proof = self.call(transition("reconcile_creation", native_list=native_list([candidate], complete=False)))
+        self.assertNotEqual(proof["status"], "record_no_creation_ready")
+
+        evidence = local_evidence()
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=evidence):
+            absence = self.call(transition("reconcile_creation", native_list=native_list([])))
+            self.call(transition("record_no_creation", no_successor_confirmed=True,
+                                 reconciliation_ref=absence["reconciliation_ref"]))
+        self.assertTrue(lock_path.exists())
+        self.assertIsNone(handoff._read_create_lock(lock_path))
 
     def test_multiple_candidates_stop_without_canonicalizing(self):
         begun = self.begin_unknown()

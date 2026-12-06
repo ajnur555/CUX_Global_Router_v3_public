@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-04T10:31:00+03:00",
+  "generated_at": "2026-12-06T16:32:29+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -16,8 +16,8 @@
     },
     {
       "path": "AGENTS.md",
-      "sha256": "58d218b576ab4c20e6121ba20dc10a0db73aa17d6fc44b29b5cfeff53d91335a",
-      "size": 8149
+      "sha256": "0a52b15f120a3f7c1e0077f9418b49333269acc8e498bee77990175e70c8910b",
+      "size": 8421
     },
     {
       "path": "INSTALL.md",
@@ -221,8 +221,8 @@
     },
     {
       "path": "cux-v3/policies/PROCESS_LIFECYCLE.md",
-      "sha256": "0c1d86d9526d8183dd49e27df510844f2d5e2aa4c823c70859814d6c2f80557d",
-      "size": 52584
+      "sha256": "830e678b3b6c39862a8682e0d45d7d0e6bba9a911d0ecf42c3a3ab195700670d",
+      "size": 56221
     },
     {
       "path": "cux-v3/policies/QUALITY_LOG.md",
@@ -231,8 +231,8 @@
     },
     {
       "path": "cux-v3/policies/ROUTING.md",
-      "sha256": "43f4c28684863fef8242215aa89c81e98c99a5353d7109b69c5bd1e3acab4a9d",
-      "size": 24513
+      "sha256": "2db83ff48f0f65adea708c2f0b9a0546fb63f89156beadd16252032b37bda7e5",
+      "size": 29176
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
@@ -295,6 +295,11 @@
       "size": 3295
     },
     {
+      "path": "cux-v3/templates/INBOX.md",
+      "sha256": "33d77df880bde7dfc68bd644cd234a9acbd09836a196eb7e5fe60d294b38372e",
+      "size": 916
+    },
+    {
       "path": "cux-v3/templates/QUESTIONS.md",
       "sha256": "00b9e4ea442264eb889950a3c8a1478210433a7152c058c1cf39461539d0a513",
       "size": 1372
@@ -316,8 +321,8 @@
     },
     {
       "path": "cux-v3/tools/cux_handoff.py",
-      "sha256": "dd12db438d1b5bf647d5b76779c25a9b24f3d2f827dca4794fa9ec284facc967",
-      "size": 115048
+      "sha256": "d8950307ffa8909d02dcd59570516b65624e25f34c3f840cf989d5ac5b68432d",
+      "size": 144009
     },
     {
       "path": "cux-v3/tools/cux_launch.py",
@@ -511,8 +516,8 @@
     },
     {
       "path": "tests/check-routing-v2.py",
-      "sha256": "41ac752819091a9d084a760793e34e48ba0db5d67bf867661a57c57959c52d47",
-      "size": 20410
+      "sha256": "7f2c3640268d8b5d123ac294452b16494dce77f35e40f42ba3dcdc78347b0423",
+      "size": 22518
     },
     {
       "path": "tests/fixtures/AGENTS.md",
@@ -601,8 +606,8 @@
     },
     {
       "path": "tests/test_cux_handoff.py",
-      "sha256": "1a14ec7fa50b319df1006427e8d1bca2a75395bf53d6be750850da6e2ae74278",
-      "size": 91187
+      "sha256": "208cd59f42ea7c7b8cddddf26ba737c91a201273895024de0dbf74ff544fb3fe",
+      "size": 107349
     },
     {
       "path": "tests/test_cux_launch.py",
