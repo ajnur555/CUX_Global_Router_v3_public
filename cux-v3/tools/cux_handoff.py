@@ -1038,6 +1038,7 @@ def _scan_local_creation_evidence(
     marker_evidence: dict[str, set[tuple[str, str | None]]] = {}
     index_ambiguous_ids: set[str] = set()
     unclassified_db_ids: set[str] = set()
+    unmarked_db_ids: set[str] = set()
     explicit_target_cwd_ids: set[str] = set()
     exact_identity_cwd_ids: set[str] = set()
     database_identity: dict[str, set[tuple[str | None, str | None]]] = {}
@@ -1146,6 +1147,10 @@ def _scan_local_creation_evidence(
                         )
                         if classification[0] == "no_marker":
                             unclassified_db_ids.add(thread_id)
+                            if (cwd and _same_windows_path(cwd, identity["cwd"])
+                                    and isinstance(title, str) and title
+                                    and title != successor_title and row[5] == 0):
+                                unmarked_db_ids.add(thread_id)
                         else:
                             marker_evidence.setdefault(thread_id, set()).add(classification)
             finally:
@@ -1328,6 +1333,8 @@ def _scan_local_creation_evidence(
             migration_conflict_ids.add(thread_id)
     ambiguous_ids.update(index_added_ambiguous_ids)
     ambiguous_ids.update(unclassified_db_ids - set(marker_evidence))
+    unmarked_db_ids.difference_update(marker_evidence)
+    unmarked_db_ids.difference_update(index_ambiguous_ids)
     return {
         "complete": complete,
         "observed_at_epoch_ms": time.time_ns() // 1_000_000,
@@ -1335,6 +1342,7 @@ def _scan_local_creation_evidence(
                        for thread_id, operation_id in sorted(candidates.items())],
         "ambiguous_thread_ids": sorted(ambiguous_ids),
         "index_only_ambiguous_thread_ids": sorted(index_added_ambiguous_ids - non_index_ambiguous_ids),
+        "unmarked_database_thread_ids": sorted(unmarked_db_ids),
         "migration_target_cwd_thread_ids": sorted(explicit_target_cwd_ids),
         "exact_identity_cwd_thread_ids": sorted(exact_identity_cwd_ids),
         "migration_conflicting_thread_ids": sorted(migration_conflict_ids),
@@ -1348,6 +1356,111 @@ def _scan_local_creation_evidence(
         "guardian_allowed_attempts": guardian_allowed_attempts,
         "source_refs": source_refs,
     }
+
+
+def _index_only_ambiguities_without_conflicts(local_scans: list[tuple[dict, str]],
+                                               candidate_ids: set[str]) -> set[str]:
+    ignored = set()
+    for thread_id in candidate_ids:
+        found_index_only = False
+        has_real_ambiguity = False
+        has_migration_conflict = False
+        has_superseded_marker = False
+        has_other_marker = False
+        for local, _ in local_scans:
+            index_only = set(local.get("index_only_ambiguous_thread_ids", []))
+            if thread_id in index_only:
+                found_index_only = True
+            if (thread_id in local.get("ambiguous_thread_ids", [])
+                    and thread_id not in index_only):
+                has_real_ambiguity = True
+            if thread_id in local.get("migration_conflicting_thread_ids", []):
+                has_migration_conflict = True
+            if any(item.get("thread_id") == thread_id for item in local.get("superseded_candidates", [])
+                   if isinstance(item, dict)):
+                has_superseded_marker = True
+            if (any(item.get("thread_id") == thread_id for item in local.get("candidates", [])
+                    if isinstance(item, dict))
+                    or thread_id in local.get("foreign_source_thread_ids", [])):
+                has_other_marker = True
+        if (found_index_only and not has_real_ambiguity and not has_migration_conflict
+                and not (has_superseded_marker and has_other_marker)):
+            ignored.add(thread_id)
+    return ignored
+
+
+def _superseded_candidates_from_scans(local_scans: list[tuple[dict, str]]) -> dict[str, str]:
+    operation_ids: dict[str, set[str]] = {}
+    for local, _ in local_scans:
+        for item in local.get("superseded_candidates", []):
+            if (isinstance(item, dict) and isinstance(item.get("thread_id"), str)
+                    and isinstance(item.get("operation_id"), str)):
+                operation_ids.setdefault(item["thread_id"], set()).add(item["operation_id"])
+    return {
+        thread_id: next(iter(values))
+        for thread_id, values in operation_ids.items() if len(values) == 1
+    }
+
+
+def _confirmed_unmarked_database_noise_ids(
+    local_scans: list[tuple[dict, str]], native_list: dict, *, identity: dict,
+    successor_title: str, created_not_before: int, excluded_ids: set[str] | None = None,
+) -> set[str]:
+    if (not local_scans or not native_list.get("complete")
+            or any(local.get("complete") is not True for local, _ in local_scans)):
+        return set()
+    excluded_ids = excluded_ids or set()
+    potential_ids = set().union(*(
+        set(local.get("unmarked_database_thread_ids", [])) for local, _ in local_scans
+    ))
+    native_by_id: dict[str, list[dict]] = {}
+    for row in native_list.get("threads", []):
+        if isinstance(row, dict) and isinstance(row.get("thread_id"), str):
+            native_by_id.setdefault(row["thread_id"], []).append(row)
+    candidates = set()
+    superseded = set()
+    foreign = set()
+    for local, _ in local_scans:
+        candidates.update(
+            item["thread_id"] for item in local.get("candidates", [])
+            if isinstance(item, dict) and isinstance(item.get("thread_id"), str)
+        )
+        superseded.update(
+            item["thread_id"] for item in local.get("superseded_candidates", [])
+            if isinstance(item, dict) and isinstance(item.get("thread_id"), str)
+        )
+        foreign.update(local.get("foreign_source_thread_ids", []))
+    confirmed = set()
+    for thread_id in potential_ids - excluded_ids:
+        if thread_id in candidates | superseded | foreign:
+            continue
+        conflicted = False
+        has_exact_local_cwd = False
+        for local, _ in local_scans:
+            unmarked = set(local.get("unmarked_database_thread_ids", []))
+            index_only = set(local.get("index_only_ambiguous_thread_ids", []))
+            if thread_id in unmarked and thread_id in local.get("exact_identity_cwd_thread_ids", []):
+                has_exact_local_cwd = True
+            if (thread_id in local.get("migration_conflicting_thread_ids", [])
+                    or thread_id in index_only
+                    or (thread_id in local.get("ambiguous_thread_ids", [])
+                        and thread_id not in unmarked)):
+                conflicted = True
+                break
+        rows = native_by_id.get(thread_id, [])
+        if (conflicted or not has_exact_local_cwd or len(rows) != 1):
+            continue
+        row = rows[0]
+        if (row.get("host_id") != identity.get("host_id")
+                or row.get("project_id") != identity.get("project_id")
+                or type(row.get("created_at_epoch_ms")) is not int
+                or row["created_at_epoch_ms"] < created_not_before
+                or row.get("archived") is not False
+                or not isinstance(row.get("title"), str) or not row["title"]
+                or row["title"] == successor_title):
+            continue
+        confirmed.add(thread_id)
+    return confirmed
 
 
 def _verified_archived_attempt1_project_proof(
@@ -1584,7 +1697,8 @@ def _orphan_bootstrap_result(request: dict, receipt: dict) -> dict | None:
 def _reconciliation_record(receipt: dict, native_list: dict, local: dict, result: str,
                            native_ids: list[str], local_ids: list[str],
                            cwd_migration: dict | None = None,
-                           archived_project_proof: dict | None = None) -> dict:
+                           archived_project_proof: dict | None = None,
+                           canonical_successor_thread_id: str | None = None) -> dict:
     attempts = receipt.get("creation_attempts")
     attempt = attempts[-1]
     record = {
@@ -1592,6 +1706,7 @@ def _reconciliation_record(receipt: dict, native_list: dict, local: dict, result
         "creation_attempt": attempt["creation_attempt"],
         "operation_id": attempt["operation_id"],
         "result": result,
+        "canonical_successor_thread_id": canonical_successor_thread_id,
         "observed_at_epoch_ms": time.time_ns() // 1_000_000,
         "native": {
             "complete": native_list["complete"],
@@ -1610,6 +1725,7 @@ def _reconciliation_record(receipt: dict, native_list: dict, local: dict, result
                 item["thread_id"] for item in local.get("superseded_candidates", [])
             ],
             "ignored_archived_superseded_thread_ids": local.get("ignored_archived_superseded_thread_ids", []),
+            "ignored_unmarked_db_thread_ids": local.get("ignored_unmarked_db_thread_ids", []),
             "guardian_allowed_attempts": local.get("guardian_allowed_attempts", []),
             "confirmed_worker_ids": local.get("confirmed_worker_ids", []),
         },
@@ -1758,9 +1874,8 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
     )
     native_by_id = {row["thread_id"]: row for row in native_list["threads"]}
     ignored_archived_superseded_ids = set()
-    for candidate in local.get("superseded_candidates", []):
-        thread_id = candidate["thread_id"]
-        operation_id = candidate["operation_id"]
+    superseded_candidates = _superseded_candidates_from_scans(proof_scans)
+    for thread_id, operation_id in superseded_candidates.items():
         row = native_by_id.get(thread_id)
         if (operation_id in superseded_operation_ids and isinstance(row, dict)
                 and row["host_id"] == identity["host_id"]
@@ -1769,7 +1884,9 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
                          and thread_id == (archived_project_proof or {}).get("thread_id")))
                 and row["created_at_epoch_ms"] >= (first_started // 1000) * 1000
                 and row["archived"] is True):
-            ignored_archived_superseded_ids.add(thread_id)
+            index_only = _index_only_ambiguities_without_conflicts(proof_scans, {thread_id})
+            if (thread_id not in local["ambiguous_thread_ids"] or thread_id in index_only):
+                ignored_archived_superseded_ids.add(thread_id)
         else:
             local["ambiguous_thread_ids"] = sorted(set(local["ambiguous_thread_ids"]) | {thread_id})
     local["ignored_archived_superseded_thread_ids"] = sorted(ignored_archived_superseded_ids)
@@ -1813,6 +1930,30 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
         native_candidates.append(row)
     native_ids = sorted(row["thread_id"] for row in native_candidates)
     local_ids = sorted(local_candidates)
+    positive_candidate_match = (
+        len(native_ids) == 1 and len(local_ids) == 1 and native_ids[0] == local_ids[0]
+        and native_candidates[0]["archived"] is False and not native_conflicts
+        and local["complete"] and all(scan["complete"] is True for scan, _ in proof_scans)
+    )
+    if positive_candidate_match:
+        ignored_archived_index_ids = _index_only_ambiguities_without_conflicts(
+            proof_scans, ignored_archived_superseded_ids,
+        )
+        local["ambiguous_thread_ids"] = sorted(
+            set(local["ambiguous_thread_ids"]) - ignored_archived_index_ids
+        )
+    ignored_unmarked_db_ids = set()
+    if positive_candidate_match:
+        ignored_unmarked_db_ids = (
+            _confirmed_unmarked_database_noise_ids(
+                proof_scans, native_list, identity=identity,
+                successor_title=receipt["successor_title"], created_not_before=lower_bound,
+                excluded_ids={local_ids[0]},
+            ) & set(local["ambiguous_thread_ids"])
+        )
+        local["ambiguous_thread_ids"] = sorted(
+            set(local["ambiguous_thread_ids"]) - ignored_unmarked_db_ids
+        )
     result = "manual_reconciliation_required"
     canonical = None
     if not local["ambiguous_thread_ids"] and not native_conflicts:
@@ -1854,9 +1995,12 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
                     or any(prior.get(key) != archived_project_proof.get(key)
                            for key in ("thread_id", "superseded_operation_id"))):
                 raise HandoffError("reconciliation requires the saved archive project proof again")
+    local["ignored_unmarked_db_thread_ids"] = (
+        sorted(ignored_unmarked_db_ids) if result == "successor_found" else []
+    )
     proof = _reconciliation_record(
         receipt, native_list, local, result, native_ids, local_ids, migration,
-        archived_project_proof,
+        archived_project_proof, canonical_successor_thread_id=canonical,
     )
     if len(previous) >= 20:
         raise HandoffError("creation reconciliation history is exhausted")
@@ -2019,6 +2163,11 @@ def _post_dedup_valid(receipt: dict) -> bool:
     if (not isinstance(ignored_foreign, list)
             or any(not isinstance(value, str) or not _UUID.fullmatch(value) for value in ignored_foreign)
             or len(ignored_foreign) != len(set(ignored_foreign))):
+        return False
+    ignored_unmarked = proof.get("ignored_unmarked_db_thread_ids", [])
+    if (not isinstance(ignored_unmarked, list)
+            or any(not isinstance(value, str) or not _UUID.fullmatch(value) for value in ignored_unmarked)
+            or len(ignored_unmarked) != len(set(ignored_unmarked))):
         return False
     known_ids = {item.get("operation_id") for item in attempts if isinstance(item, dict)}
     archived_project_proofs = proof.get("archived_project_proofs", [])
@@ -2189,20 +2338,6 @@ def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[
             (source_local, identity["cwd"]),
             (target_local, cwd_migration["successor_cwd"]),
         ]
-    existing_orphans = receipt.get("orphan_duplicates", [])
-    if not isinstance(existing_orphans, list):
-        raise HandoffError("orphan duplicate receipt is invalid")
-    previous_orphan_ids = {item.get("thread_id") for item in existing_orphans if isinstance(item, dict)}
-    if (not local["complete"]
-            or any(thread_id not in previous_orphan_ids for thread_id in local["ambiguous_thread_ids"])):
-        raise HandoffError("post-dedup local session evidence is incomplete or ambiguous")
-    local_candidates = {item["thread_id"]: item["operation_id"] for item in local["candidates"]}
-    for item in local.get("superseded_candidates", []):
-        if (isinstance(item, dict) and item.get("operation_id") in superseded_operation_ids
-                and isinstance(item.get("thread_id"), str)):
-            local_candidates[item["thread_id"]] = item["operation_id"]
-    if local_candidates.get(canonical) != attempts[-1]["operation_id"]:
-        raise HandoffError("post-dedup local evidence does not identify the canonical attempt 2 successor")
     verified_archived_project_proof = _verified_archived_attempt1_project_proof(
         archived_project_proof, receipt=receipt, native_list=native_list,
         local_scans=proof_scans, migration=cwd_migration,
@@ -2222,6 +2357,78 @@ def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[
                 or verified_archived_project_proof["list_projects"]["tool_ref"]
                 == prior["list_projects"]["tool_ref"]):
             raise HandoffError("post-dedup requires fresh repeated evidence for the archived attempt 1 project binding")
+    existing_orphans = receipt.get("orphan_duplicates", [])
+    if not isinstance(existing_orphans, list):
+        raise HandoffError("orphan duplicate receipt is invalid")
+    previous_orphan_ids = {item.get("thread_id") for item in existing_orphans if isinstance(item, dict)}
+    recorded_unmarked_ids = []
+    if isinstance(latest_reconciliation, dict):
+        reconciliation_local = latest_reconciliation.get("local")
+        if isinstance(reconciliation_local, dict):
+            recorded_unmarked_ids = reconciliation_local.get("ignored_unmarked_db_thread_ids", [])
+    if (not isinstance(recorded_unmarked_ids, list)
+            or any(not isinstance(value, str) or not _UUID.fullmatch(value) for value in recorded_unmarked_ids)
+            or len(recorded_unmarked_ids) != len(set(recorded_unmarked_ids))):
+        raise HandoffError("saved unmarked database ignore list is invalid")
+    reconciliation_native = (
+        latest_reconciliation.get("native") if isinstance(latest_reconciliation, dict) else None
+    )
+    reconciliation_local = (
+        latest_reconciliation.get("local") if isinstance(latest_reconciliation, dict) else None
+    )
+    if recorded_unmarked_ids and (
+            not isinstance(latest_reconciliation, dict)
+            or latest_reconciliation.get("creation_attempt") != 2
+            or latest_reconciliation.get("operation_id") != attempts[-1]["operation_id"]
+            or latest_reconciliation.get("result") != "successor_found"
+            or latest_reconciliation.get("canonical_successor_thread_id") != canonical
+            or not isinstance(reconciliation_native, dict)
+            or reconciliation_native.get("candidate_thread_ids") != [canonical]
+            or not isinstance(reconciliation_local, dict)
+            or reconciliation_local.get("candidate_thread_ids") != [canonical]):
+        raise HandoffError("saved unmarked database ignores do not match the canonical attempt 2 reconciliation")
+    if recorded_unmarked_ids and (
+            not isinstance(reconciliation_native, dict)
+            or native_list["observed_at_epoch_ms"] <= reconciliation_native.get("observed_at_epoch_ms", 0)
+            or native_list["tool_ref"] == reconciliation_native.get("tool_ref")):
+        raise HandoffError("post-dedup requires a fresh native readback for saved unmarked database ignores")
+    superseded_scan_candidates = _superseded_candidates_from_scans(proof_scans)
+    confirmed_archived_superseded_ids = set()
+    for thread_id, operation_id in superseded_scan_candidates.items():
+        rows = [row for row in native_list["threads"] if row["thread_id"] == thread_id]
+        if (operation_id in superseded_operation_ids and len(rows) == 1
+                and rows[0]["host_id"] == identity["host_id"]
+                and (rows[0]["project_id"] == identity["project_id"]
+                     or (rows[0]["project_id"] is None
+                         and thread_id == (verified_archived_project_proof or {}).get("thread_id")))
+                and rows[0]["created_at_epoch_ms"] >= (first_started // 1000) * 1000
+                and rows[0]["archived"] is True):
+            confirmed_archived_superseded_ids.add(thread_id)
+    ignored_archived_index_ids = _index_only_ambiguities_without_conflicts(
+        proof_scans, confirmed_archived_superseded_ids,
+    )
+    local["ambiguous_thread_ids"] = sorted(
+        set(local["ambiguous_thread_ids"]) - ignored_archived_index_ids
+    )
+    confirmed_unmarked_ids = _confirmed_unmarked_database_noise_ids(
+        proof_scans, native_list, identity=identity,
+        successor_title=receipt["successor_title"],
+        created_not_before=(first_started // 1000) * 1000,
+        excluded_ids={canonical},
+    )
+    ignored_unmarked_ids = set(recorded_unmarked_ids) & confirmed_unmarked_ids
+    local["ambiguous_thread_ids"] = sorted(
+        set(local["ambiguous_thread_ids"]) - ignored_unmarked_ids
+    )
+    if (not local["complete"]
+            or any(thread_id not in previous_orphan_ids for thread_id in local["ambiguous_thread_ids"])):
+        raise HandoffError("post-dedup local session evidence is incomplete or ambiguous")
+    local_candidates = {item["thread_id"]: item["operation_id"] for item in local["candidates"]}
+    for thread_id, operation_id in superseded_scan_candidates.items():
+        if operation_id in superseded_operation_ids and thread_id not in local["ambiguous_thread_ids"]:
+            local_candidates[thread_id] = operation_id
+    if local_candidates.get(canonical) != attempts[-1]["operation_id"]:
+        raise HandoffError("post-dedup local evidence does not identify the canonical attempt 2 successor")
     existing_by_id = {}
     for item in existing_orphans:
         if not isinstance(item, dict) or item.get("thread_id") in existing_by_id:
@@ -2325,6 +2532,7 @@ def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[
             "local_observed_at_epoch_ms": local["observed_at_epoch_ms"],
             "local_source_refs": local["source_refs"],
             "ignored_foreign_source_thread_ids": sorted(foreign_source_ids),
+            "ignored_unmarked_db_thread_ids": sorted(ignored_unmarked_ids),
         }
         if cwd_migration is not None:
             receipt["post_dedup_scan"]["cwd_migration"] = cwd_migration
@@ -2344,6 +2552,7 @@ def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[
         "local_observed_at_epoch_ms": local["observed_at_epoch_ms"],
         "local_source_refs": local["source_refs"],
         "ignored_foreign_source_thread_ids": sorted(foreign_source_ids),
+        "ignored_unmarked_db_thread_ids": sorted(ignored_unmarked_ids),
         "orphan_thread_ids": orphan_ids,
         "archived_project_proofs": (
             [verified_archived_project_proof] if verified_archived_project_proof is not None else []

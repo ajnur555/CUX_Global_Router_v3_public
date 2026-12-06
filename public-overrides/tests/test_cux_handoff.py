@@ -1646,6 +1646,28 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(result["successor_thread_id"], SUCCESSOR)
         self.assertEqual(result["receipt"]["creation_attempt"], 1)
 
+    def test_unmarked_database_ambiguity_does_not_prove_creation_absence(self):
+        self.begin_unknown()
+        self.expire_unknown()
+        ambiguous_local = local_evidence(ambiguous=[THIRD])
+        ambiguous_local["unmarked_database_thread_ids"] = [THIRD]
+        ambiguous_local["exact_identity_cwd_thread_ids"] = [THIRD]
+
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=ambiguous_local):
+            blocked = self.call(transition(
+                "reconcile_creation", native_list=native_list([]),
+            ))
+        self.assertEqual(blocked["status"], "creation_unknown")
+        self.assertTrue(blocked["stop_to_human"])
+        proof = blocked["receipt"]["creation_reconciliations"][-1]
+        self.assertEqual(proof["local"]["ambiguous_thread_ids"], [THIRD])
+        self.assertEqual(proof["local"]["ignored_unmarked_db_thread_ids"], [])
+        with self.assertRaisesRegex(handoff.HandoffError, "history is invalid or exhausted"):
+            self.call(transition(
+                "record_no_creation", no_successor_confirmed=True,
+                reconciliation_ref=proof["reconciliation_id"],
+            ))
+
     def test_second_creation_unknown_is_a_human_stop_without_a_third_attempt(self):
         _first_operation, retry = self.start_retry()
         operation_id = retry["receipt"]["operation_id"]
@@ -1719,6 +1741,7 @@ class HandoffTests(unittest.TestCase):
         second_started = receipt["creation_attempts"][-1]["started_at_epoch_ms"]
         migration = cwd_migration(operation_id)
         tool_ref = "native:list_threads:migrated-readback"
+        archived_duplicate_is_index_only = [False]
 
         def local_scan(**kwargs):
             scan_calls.append(kwargs)
@@ -1726,32 +1749,36 @@ class HandoffTests(unittest.TestCase):
             operations = set(kwargs["operation_ids"])
             superseded = set(kwargs.get("superseded_operation_ids", []))
             if path == MIGRATION_SOURCE_IDENTITY["cwd"]:
-                result = local_evidence(
-                    [(OTHER, old_operation_id)] if old_operation_id in operations else [],
-                    ambiguous=[SUCCESSOR],
-                )
+                result = local_evidence(ambiguous=[SUCCESSOR, OTHER])
                 result["index_only_ambiguous_thread_ids"] = [SUCCESSOR]
+                if archived_duplicate_is_index_only[0]:
+                    result["index_only_ambiguous_thread_ids"].append(OTHER)
                 result["migration_target_cwd_thread_ids"] = [SUCCESSOR]
                 if old_operation_id in superseded:
                     result["superseded_candidates"] = [{"thread_id": OTHER, "operation_id": old_operation_id}]
                 return result
             if path == MIGRATION_SUCCESSOR_CWD:
-                return local_evidence([(SUCCESSOR, operation_id)] if operation_id in operations else [])
+                result = local_evidence(
+                    [(SUCCESSOR, operation_id)] if operation_id in operations else [],
+                    ambiguous=[THIRD],
+                )
+                result["unmarked_database_thread_ids"] = [THIRD]
+                result["exact_identity_cwd_thread_ids"].append(THIRD)
+                return result
             return local_evidence(complete=False)
 
         scan_calls = []
         native = native_list([
             native_thread(OTHER, first_started + 1_000, archived=True),
             native_thread(SUCCESSOR, second_started + 1_000),
+            native_thread(THIRD, second_started + 2_000, title="Other active project chat"),
         ], tool_ref=tool_ref)
         with patch.object(handoff, "_scan_local_creation_evidence", side_effect=local_scan):
-            uncorrelated = native_list(native["threads"] + [
-                native_thread(THIRD, second_started + 2_000),
-            ])
             blocked = self.call(transition(
-                "reconcile_creation", native_list=uncorrelated, cwd_migration=migration,
+                "reconcile_creation", native_list=native, cwd_migration=migration,
             ))
             self.assertEqual(blocked["status"], "reconciliation_incomplete")
+            archived_duplicate_is_index_only[0] = True
             reconciled = self.call(transition(
                 "reconcile_creation", native_list=native, cwd_migration=migration,
             ))
@@ -1762,8 +1789,10 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(all(call.get("read_guardian_decisions") is False for call in scan_calls))
         proof = reconciled["receipt"]["creation_reconciliations"][-1]
         self.assertEqual(proof["cwd_migration"], migration)
+        self.assertEqual(proof["canonical_successor_thread_id"], SUCCESSOR)
         self.assertEqual(proof["local"]["candidate_thread_ids"], [SUCCESSOR])
         self.assertEqual(proof["local"]["ignored_archived_superseded_thread_ids"], [OTHER])
+        self.assertEqual(proof["local"]["ignored_unmarked_db_thread_ids"], [THIRD])
 
         created = self.call(transition(
             "record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id",
@@ -1779,6 +1808,8 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(post["status"], "post_dedup_recorded")
         self.assertEqual(post["receipt"]["post_dedup"]["orphan_thread_ids"], [OTHER])
         self.assertEqual(post["receipt"]["post_dedup"]["cwd_migration"], migration)
+        self.assertEqual(post["receipt"]["post_dedup"]["canonical_successor_thread_id"], SUCCESSOR)
+        self.assertEqual(post["receipt"]["post_dedup"]["ignored_unmarked_db_thread_ids"], [THIRD])
         self.assertTrue(all(call.get("read_guardian_decisions") is False for call in scan_calls))
         release = self.release()
         self.assertTrue(release["ownership_released"])
