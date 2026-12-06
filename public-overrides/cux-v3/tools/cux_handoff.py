@@ -65,7 +65,8 @@ _OPTIONAL_TRANSITION_FIELDS = {
     "mark_pending_creation": {"native_identity"},
     "mark_creation_unknown": {"operation_id"},
     "record_created": {"operation_id", "reconciliation_ref"},
-    "reconcile_creation": {"cwd_migration"},
+    "reconcile_creation": {"cwd_migration", "archived_project_proof"},
+    "record_post_dedup": {"archived_project_proof"},
 }
 _EXTERNAL_WAIT_TARGETS = {"another chat", "server", "provider", "human"}
 _TRANSITIONS = {
@@ -76,8 +77,8 @@ _TRANSITIONS = {
     "mark_creation_unknown": _COMMON | {"operation_id"},
     "record_creation_error": _COMMON | {"operation_id", "error_ref", "error_reason"},
     "record_no_creation": _COMMON | {"no_successor_confirmed", "reconciliation_ref"},
-    "reconcile_creation": _COMMON | {"native_list", "cwd_migration"},
-    "record_post_dedup": _COMMON | {"native_list", "archived_orphans"},
+    "reconcile_creation": _COMMON | {"native_list", "cwd_migration", "archived_project_proof"},
+    "record_post_dedup": _COMMON | {"native_list", "archived_orphans", "archived_project_proof"},
     "mark_project_connected": _COMMON | {"successor_thread_id", "project_id", "canonical_direction", "project_readback_confirmed", "tool_ref"},
     "record_created": _COMMON | {"successor_thread_id", "successor_id_kind", "project_id", "tool_ref", "operation_id", "reconciliation_ref"},
     "record_archived": _COMMON | {"archived_thread_id", "tool_ref", "release_id"},
@@ -503,6 +504,7 @@ def _merge_local_creation_evidence(scans: list[dict], *, guardian_scan: dict) ->
     candidates: dict[str, str] = {}
     superseded_candidates: dict[str, str] = {}
     foreign_source_ids: set[str] = set()
+    confirmed_worker_ids: set[str] = set()
     ambiguous_ids: set[str] = set()
     source_refs = []
     for scan in scans:
@@ -523,6 +525,7 @@ def _merge_local_creation_evidence(scans: list[dict], *, guardian_scan: dict) ->
             else:
                 superseded_candidates[thread_id] = operation_id
         foreign_source_ids.update(scan.get("foreign_source_thread_ids", []))
+        confirmed_worker_ids.update(scan.get("confirmed_worker_ids", []))
         ambiguous_ids.update(scan["ambiguous_thread_ids"])
         source_refs.extend(scan["source_refs"])
     ambiguous_ids.update(set(candidates) & set(superseded_candidates))
@@ -541,6 +544,7 @@ def _merge_local_creation_evidence(scans: list[dict], *, guardian_scan: dict) ->
         ],
         "ambiguous_thread_ids": sorted(ambiguous_ids),
         "foreign_source_thread_ids": sorted(foreign_source_ids),
+        "confirmed_worker_ids": sorted(confirmed_worker_ids),
         "superseded_candidates": [
             {"thread_id": thread_id, "operation_id": operation_id}
             for thread_id, operation_id in sorted(superseded_candidates.items())
@@ -573,11 +577,17 @@ def _normalized_native_list(value: object) -> dict:
         seen.add(thread_id)
         if not isinstance(row["archived"], bool):
             raise HandoffError("native_list.archived must be boolean")
+        project_id = row["project_id"]
+        if project_id is not None:
+            project_id = _text(project_id, "native_list.project_id", 256)
+        title = row["title"]
+        if title is not None:
+            title = _text(title, "native_list.title", 200)
         normalized.append({
             "thread_id": thread_id,
             "host_id": _text(row["host_id"], "native_list.host_id", 256),
-            "project_id": _text(row["project_id"], "native_list.project_id", 256),
-            "title": _text(row["title"], "native_list.title", 200),
+            "project_id": project_id,
+            "title": title,
             "created_at_epoch_ms": _epoch_ms(row["created_at_epoch_ms"], "native_list.created_at_epoch_ms"),
             "archived": row["archived"],
         })
@@ -586,6 +596,68 @@ def _normalized_native_list(value: object) -> dict:
         "complete": value["complete"],
         "tool_ref": tool_ref,
         "threads": normalized,
+    }
+
+
+def _normalized_archived_project_proof(value: object) -> dict:
+    fields = {"read_thread", "list_projects"}
+    if not isinstance(value, dict) or set(value) != fields:
+        raise HandoffError("archived_project_proof must contain read_thread and list_projects")
+    thread = value["read_thread"]
+    thread_fields = {
+        "thread_id", "host_id", "project_id", "title", "cwd", "observed_at_epoch_ms", "tool_ref",
+    }
+    if not isinstance(thread, dict) or set(thread) != thread_fields:
+        raise HandoffError("archived_project_proof.read_thread has invalid fields")
+    if thread["project_id"] is not None:
+        raise HandoffError("archived_project_proof requires native project_id=null")
+    thread_ref = _text(thread["tool_ref"], "archived_project_proof.read_thread.tool_ref", 512)
+    if "read_thread" not in thread_ref.lower():
+        raise HandoffError("archived_project_proof readback reference must identify read_thread")
+    normalized_thread = {
+        "thread_id": _uuid(thread["thread_id"], "archived_project_proof.read_thread.thread_id"),
+        "host_id": _text(thread["host_id"], "archived_project_proof.read_thread.host_id", 256),
+        "project_id": None,
+        "title": None if thread["title"] is None else _text(
+            thread["title"], "archived_project_proof.read_thread.title", 200,
+        ),
+        "cwd": _text(thread["cwd"], "archived_project_proof.read_thread.cwd", 1024),
+        "observed_at_epoch_ms": _epoch_ms(
+            thread["observed_at_epoch_ms"], "archived_project_proof.read_thread.observed_at_epoch_ms",
+        ),
+        "tool_ref": thread_ref,
+    }
+    projects = value["list_projects"]
+    project_fields = {"host_id", "complete", "observed_at_epoch_ms", "tool_ref", "projects"}
+    if not isinstance(projects, dict) or set(projects) != project_fields:
+        raise HandoffError("archived_project_proof.list_projects has invalid fields")
+    if projects["complete"] is not True:
+        raise HandoffError("archived_project_proof requires a complete native list_projects readback")
+    projects_ref = _text(projects["tool_ref"], "archived_project_proof.list_projects.tool_ref", 512)
+    if "list_projects" not in projects_ref.lower():
+        raise HandoffError("archived_project_proof reference must identify list_projects")
+    rows = projects["projects"]
+    if not isinstance(rows, list) or not rows or len(rows) > 500:
+        raise HandoffError("archived_project_proof.list_projects.projects must be a non-empty full list")
+    normalized_projects = []
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"project_id", "cwd"}:
+            raise HandoffError("archived_project_proof project rows require project_id and cwd")
+        normalized_projects.append({
+            "project_id": _text(row["project_id"], "archived_project_proof.project_id", 256),
+            "cwd": _text(row["cwd"], "archived_project_proof.cwd", 1024),
+        })
+    return {
+        "read_thread": normalized_thread,
+        "list_projects": {
+            "host_id": _text(projects["host_id"], "archived_project_proof.list_projects.host_id", 256),
+            "complete": True,
+            "observed_at_epoch_ms": _epoch_ms(
+                projects["observed_at_epoch_ms"], "archived_project_proof.list_projects.observed_at_epoch_ms",
+            ),
+            "tool_ref": projects_ref,
+            "projects": normalized_projects,
+        },
     }
 
 
@@ -666,6 +738,65 @@ def _record_create_thread_prompt(record: object) -> str | None:
         return None
     output = payload.get("output")
     return output if isinstance(output, str) else None
+
+
+def _confirmed_rollout_path(root: Path, rollout_path: object, thread_id: str, *, archived: bool) -> Path | None:
+    """Accept only an exact thread rollout path in the registered sessions tree."""
+    if not _UUID.fullmatch(thread_id) or not isinstance(rollout_path, str) or not rollout_path:
+        return None
+    candidate = Path(rollout_path)
+    if not candidate.is_absolute():
+        return None
+    try:
+        resolved_root = root.resolve(strict=True)
+        resolved_path = candidate.resolve(strict=True)
+        relative = resolved_path.relative_to(resolved_root)
+    except (OSError, ValueError):
+        return None
+    parts = relative.parts
+    expected_tree = "archived_sessions" if archived else "sessions"
+    expected_depth = 2 if archived else 5
+    if len(parts) != expected_depth or parts[0] != expected_tree:
+        return None
+    filename = parts[-1]
+    suffix = f"-{thread_id}.jsonl"
+    if not filename.startswith("rollout-") or not filename.endswith(suffix):
+        return None
+    try:
+        from datetime import datetime
+        datetime.strptime(filename[len("rollout-"):-len(suffix)], "%Y-%m-%dT%H-%M-%S")
+    except ValueError:
+        return None
+    if not archived:
+        year, month, day = parts[1:4]
+        try:
+            from datetime import date
+            date(int(year), int(month), int(day))
+        except ValueError:
+            return None
+        if (year, month, day) != tuple(filename[len("rollout-"):len("rollout-") + 10].split("-")):
+            return None
+    return resolved_path
+
+
+def _read_rollout_identity(path: Path, expected_thread_id: str) -> tuple[dict | None, str | None]:
+    """Read only the session header and first create_thread output for an exact rollout."""
+    meta = None
+    create_output = None
+    with path.open("r", encoding="utf-8") as stream:
+        for line in stream:
+            record = json.loads(line)
+            if isinstance(record, dict) and record.get("type") == "session_meta":
+                payload = record.get("payload")
+                if isinstance(payload, dict) and meta is None:
+                    meta = payload
+                    if meta.get("id") != expected_thread_id:
+                        return None, None
+            if create_output is None:
+                create_output = _record_create_thread_prompt(record)
+            if meta is not None and create_output is not None:
+                break
+    return meta, create_output
 
 
 def _guardian_create_thread_request(record: object, *, source_id: str,
@@ -862,6 +993,8 @@ def _scan_local_creation_evidence(
     exact_identity_cwd_ids: set[str] = set()
     database_identity: dict[str, set[tuple[str | None, str | None]]] = {}
     rollout_identity: dict[str, set[tuple[str | None, str | None]]] = {}
+    sqlite_subagent_records: dict[str, dict[str, object]] = {}
+    confirmed_subagent_ids: set[str] = set()
     superseded_operation_ids = superseded_operation_ids or []
     guardian_allowed_attempts = []
     source_refs = []
@@ -872,6 +1005,59 @@ def _scan_local_creation_evidence(
         cwd_value = cwd if isinstance(cwd, str) and cwd else None
         project_value = project_id if isinstance(project_id, str) and project_id else None
         records.setdefault(thread_id, set()).add((cwd_value, project_value))
+
+    def registered_parent_create_output(parent_thread_id: str, worker_cwd: str,
+                                        worker_project_id: str) -> str | None:
+        if not _UUID.fullmatch(parent_thread_id) or not db_path.is_file():
+            return None
+        try:
+            db_uri = "file:" + quote(db_path.resolve().as_posix(), safe="/:") + "?mode=ro"
+            parent_connection = sqlite3.connect(db_uri, uri=True)
+            try:
+                columns = {row[1] for row in parent_connection.execute("PRAGMA table_info(threads)")}
+                required = {"id", "cwd", "project_id", "rollout_path", "archived"}
+                if not required.issubset(columns):
+                    return None
+                has_thread_source = "thread_source" in columns
+                select_columns = "SELECT id, cwd, project_id, rollout_path, archived"
+                if has_thread_source:
+                    select_columns += ", thread_source"
+                parent_rows = list(parent_connection.execute(
+                    select_columns + " FROM threads WHERE id = ?", (parent_thread_id,),
+                ))
+            finally:
+                parent_connection.close()
+            if len(parent_rows) != 1:
+                return None
+            row = parent_rows[0]
+            if type(row[4]) is not int or row[4] not in {0, 1}:
+                return None
+            parent_cwd = row[1] if isinstance(row[1], str) else ""
+            parent_project_id = row[2] if isinstance(row[2], str) else ""
+            if (not parent_cwd or not _same_windows_path(parent_cwd, worker_cwd)
+                    or not _same_windows_path(parent_cwd, identity["cwd"])
+                    or parent_project_id != worker_project_id
+                    or (parent_project_id and parent_project_id != identity["project_id"])):
+                return None
+            parent_path = _confirmed_rollout_path(
+                root, row[3], parent_thread_id, archived=(row[4] == 1),
+            )
+            if parent_path is None:
+                return None
+            parent_meta, parent_output = _read_rollout_identity(parent_path, parent_thread_id)
+            if not isinstance(parent_meta, dict):
+                return None
+            meta_cwd = parent_meta.get("cwd")
+            meta_project_id = parent_meta.get("project_id")
+            meta_project_id = meta_project_id if isinstance(meta_project_id, str) else ""
+            if (not isinstance(meta_cwd, str) or not _same_windows_path(meta_cwd, parent_cwd)
+                    or meta_project_id != parent_project_id):
+                return None
+            if has_thread_source and parent_meta.get("thread_source") != row[5]:
+                return None
+            return parent_output
+        except (OSError, sqlite3.Error, UnicodeError, json.JSONDecodeError, ValueError):
+            return None
 
     if not db_path.is_file():
         complete = False
@@ -888,9 +1074,15 @@ def _scan_local_creation_evidence(
                 if not required.issubset(columns):
                     complete = False
                 else:
-                    rows = connection.execute(
+                    has_thread_source = "thread_source" in columns
+                    select_columns = (
                         "SELECT id, created_at, created_at_ms, cwd, title, archived, project_id, "
-                        "first_user_message, preview, rollout_path FROM threads "
+                        "first_user_message, preview, rollout_path"
+                    )
+                    if has_thread_source:
+                        select_columns += ", thread_source"
+                    rows = connection.execute(
+                        select_columns + " FROM threads "
                         "WHERE (created_at_ms >= ? OR (created_at_ms IS NULL AND created_at * 1000 >= ?))",
                         (started_at_epoch_ms, started_at_epoch_ms),
                     )
@@ -911,6 +1103,18 @@ def _scan_local_creation_evidence(
                         if (migration_target_cwd and cwd
                                 and _same_windows_path(cwd, migration_target_cwd)):
                             explicit_target_cwd_ids.add(thread_id)
+                        if has_thread_source and row[10] == "subagent" and (
+                                not cwd or _same_windows_path(cwd, identity["cwd"])):
+                            archived = bool(row[5]) if type(row[5]) is int and row[5] in {0, 1} else None
+                            sqlite_subagent_records[thread_id] = {
+                                "rollout_path": row[9] if isinstance(row[9], str) else "",
+                                "cwd": cwd,
+                                "project_id": project_id,
+                                "archived": archived,
+                                "unmarked_messages": all(
+                                    _correlation_identity(message) is None for message in (row[7], row[8])
+                                ),
+                            }
                         if cwd and not _same_windows_path(cwd, identity["cwd"]):
                             continue
                         if cwd:
@@ -948,6 +1152,8 @@ def _scan_local_creation_evidence(
         except (OSError, UnicodeError, json.JSONDecodeError):
             complete = False
 
+    rollout_paths: set[Path] = set()
+    archived_rollout_ids: dict[Path, str] = {}
     if not sessions_root.is_dir():
         complete = False
     else:
@@ -962,99 +1168,192 @@ def _scan_local_creation_evidence(
                 for offset in range(days + 1):
                     day = start_day + timedelta(days=offset)
                     day_dir = sessions_root / day.strftime("%Y") / day.strftime("%m") / day.strftime("%d")
-                    if not day_dir.is_dir():
-                        continue
-                    for rollout_path in day_dir.glob("rollout-*.jsonl"):
-                        try:
-                            if int(rollout_path.stat().st_mtime * 1000) < started_at_epoch_ms - 60_000:
-                                continue
-                            guardian = _scan_guardian_rollout(
-                                rollout_path, source_id=source_id, operation_ids=operation_ids,
-                                identity=identity, started_at_epoch_ms=started_at_epoch_ms,
-                            )
-                            if guardian["relevant"]:
-                                guardian_allowed_attempts.extend(guardian["allowed_attempts"])
-                                if not guardian["complete"]:
-                                    complete = False
-                            meta = None
-                            create_prompt = None
-                            first_record_time = None
-                            with rollout_path.open("r", encoding="utf-8") as stream:
-                                for line in stream:
-                                    record = json.loads(line)
-                                    if first_record_time is None and isinstance(record, dict):
-                                        first_record_time = _timestamp_ms(record.get("timestamp"))
-                                    if isinstance(record, dict) and record.get("type") == "session_meta":
-                                        payload = record.get("payload")
-                                        if isinstance(payload, dict):
-                                            meta = payload
-                                            meta_id = meta.get("id")
-                                            meta_project = meta.get("project_id")
-                                            meta_cwd = meta.get("cwd")
-                                            meta_created = _timestamp_ms(meta.get("created_at") or meta.get("timestamp")) or first_record_time
-                                            if meta_id == source_id:
-                                                break
-                                            if (isinstance(meta_id, str) and meta_created is not None
-                                                    and meta_created >= started_at_epoch_ms):
-                                                record_runtime_identity(
-                                                    rollout_identity, meta_id, meta_cwd, meta_project,
-                                                )
-                                            if isinstance(meta_project, str) and meta_project and meta_project != identity["project_id"]:
-                                                break
-                                            if isinstance(meta_cwd, str) and meta_cwd and not _same_windows_path(meta_cwd, identity["cwd"]):
-                                                break
-                                            if meta_created is not None and meta_created < started_at_epoch_ms:
-                                                break
-                                    if create_prompt is None:
-                                        create_prompt = _record_create_thread_prompt(record)
-                                    if meta is not None and create_prompt is not None:
-                                        break
-                            if meta is None:
-                                complete = False
-                                continue
-                            thread_id = meta.get("id")
-                            if not isinstance(thread_id, str) or thread_id == source_id:
-                                continue
-                            project_id = meta.get("project_id") if isinstance(meta.get("project_id"), str) else ""
-                            cwd = meta.get("cwd") if isinstance(meta.get("cwd"), str) else ""
-                            if project_id and project_id != identity["project_id"]:
-                                continue
-                            created_at = _timestamp_ms(meta.get("created_at") or meta.get("timestamp")) or first_record_time
-                            if (migration_target_cwd and cwd
-                                    and created_at is not None and created_at >= started_at_epoch_ms
-                                    and _same_windows_path(cwd, migration_target_cwd)):
-                                explicit_target_cwd_ids.add(thread_id)
-                            if cwd and not _same_windows_path(cwd, identity["cwd"]):
-                                continue
-                            if created_at is None:
-                                if thread_id in recent_index_ids and recent_index_ids[thread_id] == successor_title:
-                                    index_ambiguous_ids.add(thread_id)
-                                else:
-                                    complete = False
-                                continue
-                            if created_at < started_at_epoch_ms:
-                                continue
-                            if cwd:
-                                exact_identity_cwd_ids.add(thread_id)
-                            if create_prompt is None:
-                                # An incomplete same-project rollout may hide the initial
-                                # create_thread output; do not treat it as proven absence.
-                                if thread_id in marker_evidence:
-                                    continue
-                                complete = False
-                                continue
-                            classification = _local_marker_classification(
-                                (create_prompt,), source_id, operation_ids, superseded_operation_ids,
-                            )
-                            if classification[0] != "no_marker":
-                                marker_evidence.setdefault(thread_id, set()).add(classification)
-                        except (OSError, UnicodeError, json.JSONDecodeError):
-                            complete = False
+                    if day_dir.is_dir():
+                        rollout_paths.update(day_dir.glob("rollout-*.jsonl"))
             source_refs.append("sessions/YYYY/MM/DD/rollout-*.jsonl")
-            if guardian_allowed_attempts:
-                source_refs.append("guardian_review_rollouts")
         except OSError:
             complete = False
+
+    for thread_id, sqlite_subagent in sqlite_subagent_records.items():
+        archived = sqlite_subagent.get("archived")
+        if archived is None:
+            complete = False
+            ambiguous_ids.add(thread_id)
+            continue
+        if archived:
+            archived_path = _confirmed_rollout_path(
+                root, sqlite_subagent.get("rollout_path"), thread_id, archived=True,
+            )
+            if archived_path is None:
+                complete = False
+                ambiguous_ids.add(thread_id)
+                continue
+            rollout_paths.add(archived_path)
+            archived_rollout_ids[archived_path] = thread_id
+    if archived_rollout_ids:
+        source_refs.append("archived_sessions/rollout-<timestamp>-<thread_id>.jsonl")
+
+    for rollout_path in sorted(rollout_paths, key=str):
+        archive_thread_id = archived_rollout_ids.get(rollout_path)
+        try:
+            if (archive_thread_id is None
+                    and int(rollout_path.stat().st_mtime * 1000) < started_at_epoch_ms - 60_000):
+                continue
+            if archive_thread_id is None:
+                guardian = _scan_guardian_rollout(
+                    rollout_path, source_id=source_id, operation_ids=operation_ids,
+                    identity=identity, started_at_epoch_ms=started_at_epoch_ms,
+                )
+                if guardian["relevant"]:
+                    guardian_allowed_attempts.extend(guardian["allowed_attempts"])
+                    if not guardian["complete"]:
+                        complete = False
+            meta = None
+            create_prompt = None
+            first_record_time = None
+            with rollout_path.open("r", encoding="utf-8") as stream:
+                for line in stream:
+                    record = json.loads(line)
+                    if first_record_time is None and isinstance(record, dict):
+                        first_record_time = _timestamp_ms(record.get("timestamp"))
+                    if isinstance(record, dict) and record.get("type") == "session_meta":
+                        payload = record.get("payload")
+                        if isinstance(payload, dict):
+                            meta = payload
+                            meta_id = meta.get("id")
+                            meta_project = meta.get("project_id")
+                            meta_cwd = meta.get("cwd")
+                            meta_created = _timestamp_ms(meta.get("created_at") or meta.get("timestamp")) or first_record_time
+                            if meta_id == source_id:
+                                break
+                            if (isinstance(meta_id, str) and meta_created is not None
+                                    and meta_created >= started_at_epoch_ms):
+                                record_runtime_identity(
+                                    rollout_identity, meta_id, meta_cwd, meta_project,
+                                )
+                            if isinstance(meta_project, str) and meta_project and meta_project != identity["project_id"]:
+                                break
+                            if isinstance(meta_cwd, str) and meta_cwd and not _same_windows_path(meta_cwd, identity["cwd"]):
+                                break
+                            if meta_created is not None and meta_created < started_at_epoch_ms:
+                                break
+                    if create_prompt is None:
+                        create_prompt = _record_create_thread_prompt(record)
+                    if meta is not None and create_prompt is not None:
+                        break
+            if meta is None:
+                complete = False
+                if archive_thread_id is not None:
+                    ambiguous_ids.add(archive_thread_id)
+                continue
+            thread_id = meta.get("id")
+            if not isinstance(thread_id, str) or thread_id == source_id:
+                continue
+            if archive_thread_id is not None and archive_thread_id != thread_id:
+                complete = False
+                ambiguous_ids.add(archive_thread_id)
+                continue
+            project_id = meta.get("project_id") if isinstance(meta.get("project_id"), str) else ""
+            cwd = meta.get("cwd") if isinstance(meta.get("cwd"), str) else ""
+            if project_id and project_id != identity["project_id"]:
+                continue
+            created_at = _timestamp_ms(meta.get("created_at") or meta.get("timestamp")) or first_record_time
+            if (migration_target_cwd and cwd
+                    and created_at is not None and created_at >= started_at_epoch_ms
+                    and _same_windows_path(cwd, migration_target_cwd)):
+                explicit_target_cwd_ids.add(thread_id)
+            if cwd and not _same_windows_path(cwd, identity["cwd"]):
+                continue
+            if created_at is None:
+                if thread_id in recent_index_ids and recent_index_ids[thread_id] == successor_title:
+                    index_ambiguous_ids.add(thread_id)
+                else:
+                    complete = False
+                continue
+            if created_at < started_at_epoch_ms:
+                continue
+            if cwd:
+                exact_identity_cwd_ids.add(thread_id)
+            sqlite_subagent = sqlite_subagent_records.get(thread_id)
+            parent_thread_id = meta.get("parent_thread_id")
+            source = meta.get("source")
+            subagent = source.get("subagent") if isinstance(source, dict) else None
+            thread_spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+            spawn_parent_id = thread_spawn.get("parent_thread_id") if isinstance(thread_spawn, dict) else None
+            spawn_depth = thread_spawn.get("depth") if isinstance(thread_spawn, dict) else None
+            agent_path = thread_spawn.get("agent_path") if isinstance(thread_spawn, dict) else None
+            db_subagent_path = sqlite_subagent.get("rollout_path", "") if sqlite_subagent else ""
+            same_subagent_rollout = bool(db_subagent_path) and _same_windows_path(
+                db_subagent_path, str(rollout_path),
+            )
+            db_subagent_project = sqlite_subagent.get("project_id") if sqlite_subagent else None
+            db_subagent_project = db_subagent_project if isinstance(db_subagent_project, str) else ""
+            db_subagent_cwd = sqlite_subagent.get("cwd", "") if sqlite_subagent else ""
+            same_subagent_cwd = bool(db_subagent_cwd and cwd) and _same_windows_path(
+                db_subagent_cwd, cwd,
+            )
+            subagent_path_matches = (
+                sqlite_subagent is not None
+                and sqlite_subagent.get("archived") is (archive_thread_id is not None)
+                and _confirmed_rollout_path(
+                    root, db_subagent_path, thread_id, archived=(archive_thread_id is not None),
+                ) == rollout_path.resolve()
+            )
+            subagent_metadata_matches = (
+                sqlite_subagent is not None
+                and subagent_path_matches
+                and same_subagent_rollout
+                and db_subagent_project == project_id
+                and (not db_subagent_project or db_subagent_project == identity["project_id"])
+                and same_subagent_cwd
+                and meta.get("id") == thread_id
+                and meta.get("thread_source") == "subagent"
+                and isinstance(parent_thread_id, str)
+                and _UUID.fullmatch(parent_thread_id)
+                and isinstance(spawn_parent_id, str)
+                and _UUID.fullmatch(spawn_parent_id)
+                and parent_thread_id.casefold() == spawn_parent_id.casefold()
+                and parent_thread_id.casefold() != thread_id.casefold()
+                and type(spawn_depth) is int
+                and spawn_depth > 0
+                and isinstance(agent_path, str)
+                and agent_path.startswith("/root/")
+                and len(agent_path) > len("/root/")
+            )
+            if (subagent_metadata_matches and sqlite_subagent.get("unmarked_messages") is True
+                    and thread_id not in candidates):
+                inherited_identity = _correlation_identity(create_prompt)
+                if inherited_identity is None:
+                    confirmed_subagent_ids.add(thread_id)
+                    continue
+                if (inherited_identity[0] is not None and inherited_identity[1] is not None
+                        and registered_parent_create_output(
+                            parent_thread_id, cwd, db_subagent_project,
+                        ) == create_prompt):
+                    confirmed_subagent_ids.add(thread_id)
+                    continue
+            if create_prompt is None:
+                # An incomplete same-project rollout may hide the initial
+                # create_thread output; do not treat it as proven absence.
+                if thread_id not in marker_evidence:
+                    complete = False
+                continue
+            classification = _local_marker_classification(
+                (create_prompt,), source_id, operation_ids, superseded_operation_ids,
+            )
+            if classification[0] != "no_marker":
+                marker_evidence.setdefault(thread_id, set()).add(classification)
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            complete = False
+            if archive_thread_id is not None:
+                ambiguous_ids.add(archive_thread_id)
+
+    conflicting_archived_worker_ids = {
+        thread_id for thread_id in confirmed_subagent_ids
+        if thread_id in marker_evidence
+        and sqlite_subagent_records.get(thread_id, {}).get("archived") is True
+    }
+    confirmed_subagent_ids.difference_update(conflicting_archived_worker_ids)
 
     for thread_id, evidence in marker_evidence.items():
         if len(evidence) != 1:
@@ -1069,7 +1368,18 @@ def _scan_local_creation_evidence(
             superseded_candidates[thread_id] = value
         else:
             ambiguous_ids.add(thread_id)
-    index_added_ambiguous_ids = index_ambiguous_ids - set(marker_evidence)
+    for thread_id in confirmed_subagent_ids:
+        candidates.pop(thread_id, None)
+        superseded_candidates.pop(thread_id, None)
+        foreign_source_ids.discard(thread_id)
+        ambiguous_ids.discard(thread_id)
+    for thread_id in sqlite_subagent_records.keys() - confirmed_subagent_ids:
+        candidates.pop(thread_id, None)
+        superseded_candidates.pop(thread_id, None)
+        foreign_source_ids.discard(thread_id)
+        ambiguous_ids.add(thread_id)
+        complete = False
+    index_added_ambiguous_ids = index_ambiguous_ids - set(marker_evidence) - confirmed_subagent_ids
     non_index_ambiguous_ids = set(ambiguous_ids) | (unclassified_db_ids - set(marker_evidence))
     migration_conflict_ids = set(database_identity) | set(rollout_identity)
     migration_conflict_ids = {
@@ -1083,7 +1393,7 @@ def _scan_local_creation_evidence(
                for rollout_cwd, _ in rollout_identity[thread_id]):
             migration_conflict_ids.add(thread_id)
     ambiguous_ids.update(index_added_ambiguous_ids)
-    ambiguous_ids.update(unclassified_db_ids - set(marker_evidence))
+    ambiguous_ids.update(unclassified_db_ids - set(marker_evidence) - confirmed_subagent_ids)
     return {
         "complete": complete,
         "observed_at_epoch_ms": time.time_ns() // 1_000_000,
@@ -1095,6 +1405,7 @@ def _scan_local_creation_evidence(
         "exact_identity_cwd_thread_ids": sorted(exact_identity_cwd_ids),
         "migration_conflicting_thread_ids": sorted(migration_conflict_ids),
         "foreign_source_thread_ids": sorted(foreign_source_ids),
+        "confirmed_worker_ids": sorted(confirmed_subagent_ids),
         "superseded_candidates": [
             {"thread_id": thread_id, "operation_id": operation_id}
             for thread_id, operation_id in sorted(superseded_candidates.items())
@@ -1102,6 +1413,133 @@ def _scan_local_creation_evidence(
         "guardian_allowed_attempts": guardian_allowed_attempts,
         "source_refs": source_refs,
     }
+
+
+def _verified_archived_attempt1_project_proof(
+    value: dict | None, *, receipt: dict, native_list: dict,
+    local_scans: list[tuple[dict, str]], migration: dict | None,
+) -> dict | None:
+    null_rows = [row for row in native_list["threads"] if row["project_id"] is None]
+    null_title_rows = [row for row in native_list["threads"] if row["title"] is None]
+    if not null_rows:
+        if value is not None:
+            raise HandoffError("archived_project_proof does not match a native null-project thread")
+        if null_title_rows:
+            raise HandoffError("native title=null is accepted only for the verified archived attempt 1 row")
+        return None
+    if len(null_rows) != 1:
+        raise HandoffError("only one archived attempt 1 may have native project_id=null")
+    if value is None:
+        raise HandoffError("native project_id=null requires archived_project_proof for the archived attempt 1")
+    attempts = receipt.get("creation_attempts")
+    identity = receipt.get("native_identity")
+    superseded = receipt.get("superseded_operation_ids")
+    if (not isinstance(attempts, list) or len(attempts) != 2 or not isinstance(identity, dict)
+            or not isinstance(superseded, list)):
+        raise HandoffError("archived_project_proof requires exactly two attempts and a valid source identity")
+    first = attempts[0]
+    second = attempts[1]
+    first_operation = first.get("operation_id") if isinstance(first, dict) else None
+    second_started = second.get("started_at_epoch_ms") if isinstance(second, dict) else None
+    first_started = receipt.get("first_create_started_at_epoch_ms")
+    if (not isinstance(first_operation, str) or superseded != [first_operation]
+            or type(second_started) is not int or type(first_started) is not int):
+        raise HandoffError("archived_project_proof does not identify superseded attempt 1")
+
+    thread = value["read_thread"]
+    projects = value["list_projects"]
+    thread_id = thread["thread_id"]
+    row = next((item for item in null_rows if item["thread_id"] == thread_id), None)
+    if row is None:
+        raise HandoffError("archived_project_proof thread_id does not match the native archived row")
+    identity_cwd = migration["successor_cwd"] if migration is not None else identity["cwd"]
+    if (identity["host_id"] != "local" or thread["host_id"] != "local"
+            or thread["host_id"] != identity["host_id"] or thread["project_id"] is not None
+            or thread["title"] not in {None, receipt.get("successor_title")}
+            or not _same_windows_path(thread["cwd"], identity_cwd)
+            or _has_windows_dot_segment(thread["cwd"])
+            or _has_windows_dot_segment(identity_cwd)
+            or projects["host_id"] != identity["host_id"]):
+        raise HandoffError("archived_project_proof host or exact cwd conflicts with the registered project")
+    if any(item["thread_id"] != thread_id for item in null_title_rows):
+        raise HandoffError("native title=null is accepted only for the verified archived attempt 1 row")
+    if (row["host_id"] != thread["host_id"] or row["archived"] is not True
+            or row["title"] not in {None, receipt.get("successor_title")}
+            or (thread["title"] is not None and row["title"] is not None
+                and thread["title"] != row["title"])
+            or row["created_at_epoch_ms"] < (first_started // 1000) * 1000):
+        raise HandoffError("native null-project row is not the exact archived attempt 1 duplicate")
+    now_ms = time.time_ns() // 1_000_000
+    if (thread["observed_at_epoch_ms"] < second_started
+            or projects["observed_at_epoch_ms"] < second_started
+            or thread["observed_at_epoch_ms"] > now_ms
+            or projects["observed_at_epoch_ms"] > now_ms
+            or native_list["observed_at_epoch_ms"] > now_ms
+            or now_ms - thread["observed_at_epoch_ms"] > _CREATE_LOCK_TTL_SECONDS * 1000
+            or now_ms - projects["observed_at_epoch_ms"] > _CREATE_LOCK_TTL_SECONDS * 1000
+            or now_ms - native_list["observed_at_epoch_ms"] > _CREATE_LOCK_TTL_SECONDS * 1000):
+        raise HandoffError("archived_project_proof requires fresh native read_thread and list_projects evidence")
+    matching_projects = [
+        item for item in projects["projects"]
+        if _same_windows_path(item["cwd"], identity_cwd)
+    ]
+    if any(_has_windows_dot_segment(item["cwd"]) for item in matching_projects):
+        raise HandoffError("archived_project_proof list_projects contains a dotted cwd match")
+    if len(matching_projects) != 1 or matching_projects[0]["project_id"] != receipt.get("project_id"):
+        raise HandoffError("archived_project_proof requires exactly one matching project in the complete list_projects readback")
+
+    matching_scans = []
+    for local, scan_cwd in local_scans:
+        if (not _same_windows_path(scan_cwd, identity_cwd)
+                or _has_windows_dot_segment(scan_cwd)):
+            continue
+        marker = any(
+            isinstance(item, dict) and item.get("thread_id") == thread_id
+            and item.get("operation_id") == first_operation
+            for item in local.get("superseded_candidates", [])
+        )
+        if (local.get("complete") is True and marker
+                and thread_id in local.get("exact_identity_cwd_thread_ids", [])
+                and thread_id not in local.get("ambiguous_thread_ids", [])
+                and thread_id not in local.get("migration_conflicting_thread_ids", [])):
+            matching_scans.append(local)
+    if not matching_scans:
+        raise HandoffError("archived_project_proof lacks complete local cwd and superseded source/operation evidence")
+    local_refs = sorted({
+        ref for local in matching_scans for ref in local.get("source_refs", [])
+        if isinstance(ref, str)
+    })
+    if not local_refs:
+        raise HandoffError("archived_project_proof lacks local SQLite or rollout source references")
+    return {
+        "thread_id": thread_id,
+        "source_thread_id": receipt["source_thread_id"],
+        "superseded_operation_id": first_operation,
+        "bound_project_id": receipt["project_id"],
+        "read_thread": thread,
+        "local_marker": {
+            "thread_id": thread_id,
+            "source_thread_id": receipt["source_thread_id"],
+            "operation_id": first_operation,
+            "cwd": identity_cwd,
+            "source_refs": local_refs,
+        },
+        "native_archive_readback": {
+            "thread_id": row["thread_id"],
+            "host_id": row["host_id"],
+            "project_id": None,
+            "title": row["title"],
+            "archived": row["archived"],
+            "observed_at_epoch_ms": native_list["observed_at_epoch_ms"],
+            "tool_ref": native_list["tool_ref"],
+        },
+        "list_projects": projects,
+        "local_source_refs": local_refs,
+    }
+
+
+def _has_windows_dot_segment(value: str) -> bool:
+    return any(part in {".", ".."} for part in value.replace("/", "\\").split("\\"))
 
 
 def _corroborate_cwd_migration_index_id(source_local: dict, target_local: dict,
@@ -1210,7 +1648,8 @@ def _orphan_bootstrap_result(request: dict, receipt: dict) -> dict | None:
 
 def _reconciliation_record(receipt: dict, native_list: dict, local: dict, result: str,
                            native_ids: list[str], local_ids: list[str],
-                           cwd_migration: dict | None = None) -> dict:
+                           cwd_migration: dict | None = None,
+                           archived_project_proof: dict | None = None) -> dict:
     attempts = receipt.get("creation_attempts")
     attempt = attempts[-1]
     record = {
@@ -1237,10 +1676,13 @@ def _reconciliation_record(receipt: dict, native_list: dict, local: dict, result
             ],
             "ignored_archived_superseded_thread_ids": local.get("ignored_archived_superseded_thread_ids", []),
             "guardian_allowed_attempts": local.get("guardian_allowed_attempts", []),
+            "confirmed_worker_ids": local.get("confirmed_worker_ids", []),
         },
     }
     if cwd_migration is not None:
         record["cwd_migration"] = dict(cwd_migration)
+    if archived_project_proof is not None:
+        record["archived_project_proof"] = archived_project_proof
     return record
 
 
@@ -1263,7 +1705,8 @@ def _fresh_guardian_allow(local: dict, *, source_id: str, project_id: str,
     )
 
 
-def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | None = None) -> dict:
+def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | None = None,
+                        archived_project_proof: dict | None = None) -> dict:
     attempt_number = int(receipt.get("creation_attempt", 0))
     attempts = receipt.get("creation_attempts")
     if not isinstance(attempts, list) or not attempts or len(attempts) != attempt_number:
@@ -1357,6 +1800,10 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
         local = _merge_local_creation_evidence(
             [source_local, target_local], guardian_scan=source_local,
         )
+        proof_scans = [
+            (source_local, identity["cwd"]),
+            (target_local, migration["successor_cwd"]),
+        ]
     else:
         local = _scan_local_creation_evidence(
             source_id=receipt["source_thread_id"],
@@ -1366,6 +1813,11 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
             started_at_epoch_ms=first_started,
             superseded_operation_ids=superseded_operation_ids,
         )
+        proof_scans = [(local, identity["cwd"])]
+    archived_project_proof = _verified_archived_attempt1_project_proof(
+        archived_project_proof, receipt=receipt, native_list=native_list,
+        local_scans=proof_scans, migration=migration,
+    )
     native_by_id = {row["thread_id"]: row for row in native_list["threads"]}
     ignored_archived_superseded_ids = set()
     for candidate in local.get("superseded_candidates", []):
@@ -1374,7 +1826,9 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
         row = native_by_id.get(thread_id)
         if (operation_id in superseded_operation_ids and isinstance(row, dict)
                 and row["host_id"] == identity["host_id"]
-                and row["project_id"] == identity["project_id"]
+                and (row["project_id"] == identity["project_id"]
+                     or (row["project_id"] is None
+                         and thread_id == (archived_project_proof or {}).get("thread_id")))
                 and row["created_at_epoch_ms"] >= (first_started // 1000) * 1000
                 and row["archived"] is True):
             ignored_archived_superseded_ids.add(thread_id)
@@ -1414,7 +1868,8 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
         if row["thread_id"] not in local_candidates and row["title"] != receipt["successor_title"]:
             continue
         if row["host_id"] != identity["host_id"] or row["project_id"] != identity["project_id"]:
-            if row["thread_id"] in local_candidates:
+            if (row["thread_id"] in local_candidates
+                    or (row["archived"] and row["title"] == receipt["successor_title"])):
                 native_conflicts.append(row["thread_id"])
             continue
         native_candidates.append(row)
@@ -1444,8 +1899,22 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
     if not local["complete"] and result != "successor_found":
         return {"status": "reconciliation_incomplete", "stop_to_human": False,
                 "retry_action": "reconcile_creation", "reason": "local Codex evidence is incomplete"}
+    if attempt_number == 2:
+        for earlier in previous:
+            if (not isinstance(earlier, dict) or earlier.get("creation_attempt") != 2
+                    or earlier.get("operation_id") != attempt["operation_id"]
+                    or earlier.get("archived_project_proof") is None):
+                continue
+            prior = earlier["archived_project_proof"]
+            if not _stored_archived_project_proof_valid(prior, receipt):
+                raise HandoffError("saved reconciliation archive project proof is invalid")
+            if (archived_project_proof is None
+                    or any(prior.get(key) != archived_project_proof.get(key)
+                           for key in ("thread_id", "superseded_operation_id"))):
+                raise HandoffError("reconciliation requires the saved archive project proof again")
     proof = _reconciliation_record(
         receipt, native_list, local, result, native_ids, local_ids, migration,
+        archived_project_proof,
     )
     if len(previous) >= 20:
         raise HandoffError("creation reconciliation history is exhausted")
@@ -1499,6 +1968,94 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
             "receipt": receipt}
 
 
+def _stored_archived_project_proof_valid(value: object, receipt: dict) -> bool:
+    fields = {
+        "thread_id", "source_thread_id", "superseded_operation_id", "bound_project_id",
+        "read_thread", "local_marker", "native_archive_readback", "list_projects", "local_source_refs",
+    }
+    if not isinstance(value, dict) or set(value) != fields:
+        return False
+    attempts = receipt.get("creation_attempts")
+    identity = receipt.get("native_identity")
+    superseded = receipt.get("superseded_operation_ids")
+    read_thread = value.get("read_thread")
+    local_marker = value.get("local_marker")
+    archived = value.get("native_archive_readback")
+    projects = value.get("list_projects")
+    local_refs = value.get("local_source_refs")
+    if not isinstance(attempts, list) or len(attempts) != 2 or not isinstance(identity, dict):
+        return False
+    if not isinstance(superseded, list) or not isinstance(read_thread, dict):
+        return False
+    if not isinstance(local_marker, dict):
+        return False
+    if not isinstance(archived, dict) or not isinstance(projects, dict):
+        return False
+    if (value.get("source_thread_id") != receipt.get("source_thread_id")
+            or value.get("superseded_operation_id") != attempts[0].get("operation_id")
+            or superseded != [attempts[0].get("operation_id")]
+            or value.get("bound_project_id") != receipt.get("project_id")
+            or value.get("thread_id") != read_thread.get("thread_id")
+            or value.get("thread_id") != local_marker.get("thread_id")
+            or local_marker.get("source_thread_id") != receipt.get("source_thread_id")
+            or local_marker.get("operation_id") != attempts[0].get("operation_id")
+            or not isinstance(local_marker.get("cwd"), str)
+            or not isinstance(read_thread.get("cwd"), str)
+            or not _same_windows_path(local_marker.get("cwd"), read_thread.get("cwd"))
+            or _has_windows_dot_segment(local_marker.get("cwd", ""))
+            or value.get("thread_id") != archived.get("thread_id")
+            or read_thread.get("project_id", "missing") is not None
+            or archived.get("project_id", "missing") is not None
+            or not (read_thread.get("title") is None or isinstance(read_thread.get("title"), str))
+            or not (archived.get("title") is None or isinstance(archived.get("title"), str))
+            or read_thread.get("title") not in {None, receipt.get("successor_title")}
+            or archived.get("title") not in {None, receipt.get("successor_title")}
+            or (read_thread.get("title") is not None and archived.get("title") is not None
+                and read_thread["title"] != archived["title"])
+            or archived.get("archived") is not True
+            or archived.get("host_id") != identity.get("host_id")
+            or read_thread.get("host_id") != identity.get("host_id")
+            or identity.get("host_id") != "local"
+            or projects.get("host_id") != "local"
+            or projects.get("complete") is not True):
+        return False
+    try:
+        migration = _current_cwd_migration(receipt)
+    except HandoffError:
+        return False
+    expected_cwd = migration["successor_cwd"] if migration is not None else identity.get("cwd")
+    if (not isinstance(expected_cwd, str) or not isinstance(read_thread.get("cwd"), str)
+            or not _same_windows_path(read_thread["cwd"], expected_cwd)
+            or _has_windows_dot_segment(read_thread["cwd"])
+            or _has_windows_dot_segment(expected_cwd)):
+        return False
+    project_rows = projects.get("projects")
+    if not isinstance(project_rows, list):
+        return False
+    matches = [item for item in project_rows
+               if isinstance(item, dict) and isinstance(item.get("cwd"), str)
+               and _same_windows_path(item["cwd"], expected_cwd)]
+    if any(_has_windows_dot_segment(item["cwd"]) for item in matches):
+        return False
+    if len(matches) != 1 or matches[0].get("project_id") != receipt.get("project_id"):
+        return False
+    if (not isinstance(local_refs, list) or not local_refs
+            or any(not isinstance(item, str) or not item for item in local_refs)):
+        return False
+    if local_marker.get("source_refs") != local_refs:
+        return False
+    return bool(
+        isinstance(read_thread.get("tool_ref"), str)
+        and "read_thread" in read_thread["tool_ref"].lower()
+        and isinstance(archived.get("tool_ref"), str)
+        and bool(archived["tool_ref"])
+        and isinstance(projects.get("tool_ref"), str)
+        and "list_projects" in projects["tool_ref"].lower()
+        and type(projects.get("observed_at_epoch_ms")) is int
+        and type(archived.get("observed_at_epoch_ms")) is int
+    )
+
+
 def _post_dedup_valid(receipt: dict) -> bool:
     proof = receipt.get("post_dedup")
     attempts = receipt.get("creation_attempts")
@@ -1522,6 +2079,16 @@ def _post_dedup_valid(receipt: dict) -> bool:
             or len(ignored_foreign) != len(set(ignored_foreign))):
         return False
     known_ids = {item.get("operation_id") for item in attempts if isinstance(item, dict)}
+    archived_project_proofs = proof.get("archived_project_proofs", [])
+    nested_archived_proofs = [
+        item["archived_project_proof"] for item in duplicates
+        if isinstance(item, dict) and "archived_project_proof" in item
+    ]
+    if (not isinstance(archived_project_proofs, list)
+            or archived_project_proofs != nested_archived_proofs
+            or any(not _stored_archived_project_proof_valid(item, receipt)
+                   for item in archived_project_proofs)):
+        return False
     return bool(
         proof.get("creation_attempt") == 2
         and proof.get("operation_id") == current.get("operation_id")
@@ -1577,7 +2144,8 @@ def _current_cwd_migration(receipt: dict) -> dict | None:
     return migration
 
 
-def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[dict]) -> dict:
+def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[dict],
+                       archived_project_proof: dict | None = None) -> dict:
     if receipt.get("ownership_release") is not None:
         raise HandoffError("post-dedup cannot be changed after ownership release")
     attempts = receipt.get("creation_attempts")
@@ -1589,24 +2157,71 @@ def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[
         raise HandoffError("confirmed source identity or first create time is missing")
     if not native_list["complete"] or native_list["observed_at_epoch_ms"] < attempts[-1].get("started_at_epoch_ms", 0):
         raise HandoffError("post-dedup native list must be complete and observed after attempt 2 started")
-    operation_ids = [item["operation_id"] for item in attempts]
+    operation_ids = [attempts[-1]["operation_id"]]
+    superseded_operation_ids = receipt.get("superseded_operation_ids", [])
+    if (not isinstance(superseded_operation_ids, list)
+            or any(not isinstance(value, str) or not _UUID.fullmatch(value)
+                   for value in superseded_operation_ids)
+            or superseded_operation_ids != [attempts[0]["operation_id"]]
+            or attempts[-1]["operation_id"] in superseded_operation_ids):
+        raise HandoffError("post-dedup superseded operation history is invalid")
+    reconciliations = receipt.get("creation_reconciliations")
+    latest_reconciliation = (
+        reconciliations[-1]
+        if isinstance(reconciliations, list) and reconciliations
+        and isinstance(reconciliations[-1], dict)
+        else None
+    )
+    if (latest_reconciliation is not None
+            and latest_reconciliation.get("creation_attempt") == 2
+            and latest_reconciliation.get("operation_id") == attempts[-1]["operation_id"]
+            and latest_reconciliation.get("archived_project_proof") is not None):
+        reconciled_native = latest_reconciliation.get("native")
+        if (not isinstance(reconciled_native, dict)
+                or reconciled_native.get("complete") is not True
+                or type(reconciled_native.get("observed_at_epoch_ms")) is not int
+                or not isinstance(reconciled_native.get("tool_ref"), str)
+                or not reconciled_native["tool_ref"]
+                or native_list["observed_at_epoch_ms"] <= reconciled_native["observed_at_epoch_ms"]
+                or native_list["tool_ref"] == reconciled_native["tool_ref"]):
+            raise HandoffError(
+                "post-dedup requires a fresh native observation newer than the latest attempt 2 reconciliation"
+            )
+    prior = (
+        latest_reconciliation.get("archived_project_proof")
+        if isinstance(latest_reconciliation, dict) else None
+    )
+    if prior is not None:
+        if not _stored_archived_project_proof_valid(prior, receipt):
+            raise HandoffError("saved reconciliation archive project proof is invalid")
+        saved_thread_id = prior["thread_id"]
+        saved_rows = [row for row in native_list["threads"] if row["thread_id"] == saved_thread_id]
+        if (len(saved_rows) != 1 or saved_rows[0]["archived"] is not True
+                or saved_rows[0]["project_id"] is not None):
+            raise HandoffError(
+                "post-dedup native list must still confirm the saved archived attempt 1 thread"
+            )
     canonical = receipt.get("successor_thread_id")
     cwd_migration = _current_cwd_migration(receipt)
     if cwd_migration is None:
         local = _scan_local_creation_evidence(
             source_id=receipt["source_thread_id"], operation_ids=operation_ids, identity=identity,
             successor_title=receipt["successor_title"], started_at_epoch_ms=first_started,
+            superseded_operation_ids=superseded_operation_ids,
         )
+        proof_scans = [(local, identity["cwd"])]
     else:
         source_local = _scan_local_creation_evidence(
             source_id=receipt["source_thread_id"], operation_ids=operation_ids, identity=identity,
             successor_title=receipt["successor_title"], started_at_epoch_ms=first_started,
+            superseded_operation_ids=superseded_operation_ids,
             migration_target_cwd=cwd_migration["successor_cwd"],
         )
         target_identity = {**identity, "cwd": cwd_migration["successor_cwd"]}
         target_local = _scan_local_creation_evidence(
             source_id=receipt["source_thread_id"], operation_ids=operation_ids, identity=target_identity,
             successor_title=receipt["successor_title"], started_at_epoch_ms=first_started,
+            superseded_operation_ids=superseded_operation_ids,
         )
         target_candidates = {
             item["thread_id"]: item["operation_id"] for item in target_local["candidates"]
@@ -1625,6 +2240,10 @@ def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[
         local = _merge_local_creation_evidence(
             [source_local, target_local], guardian_scan=source_local,
         )
+        proof_scans = [
+            (source_local, identity["cwd"]),
+            (target_local, cwd_migration["successor_cwd"]),
+        ]
     existing_orphans = receipt.get("orphan_duplicates", [])
     if not isinstance(existing_orphans, list):
         raise HandoffError("orphan duplicate receipt is invalid")
@@ -1633,8 +2252,31 @@ def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[
             or any(thread_id not in previous_orphan_ids for thread_id in local["ambiguous_thread_ids"])):
         raise HandoffError("post-dedup local session evidence is incomplete or ambiguous")
     local_candidates = {item["thread_id"]: item["operation_id"] for item in local["candidates"]}
+    for item in local.get("superseded_candidates", []):
+        if (isinstance(item, dict) and item.get("operation_id") in superseded_operation_ids
+                and isinstance(item.get("thread_id"), str)):
+            local_candidates[item["thread_id"]] = item["operation_id"]
     if local_candidates.get(canonical) != attempts[-1]["operation_id"]:
         raise HandoffError("post-dedup local evidence does not identify the canonical attempt 2 successor")
+    verified_archived_project_proof = _verified_archived_attempt1_project_proof(
+        archived_project_proof, receipt=receipt, native_list=native_list,
+        local_scans=proof_scans, migration=cwd_migration,
+    )
+    if prior is not None and verified_archived_project_proof is None:
+        raise HandoffError("post-dedup requires the saved reconciliation archive project proof again")
+    if verified_archived_project_proof is not None:
+        if (not _stored_archived_project_proof_valid(prior, receipt)
+                or prior.get("thread_id") != verified_archived_project_proof["thread_id"]
+                or prior.get("superseded_operation_id") != verified_archived_project_proof["superseded_operation_id"]
+                or verified_archived_project_proof["read_thread"]["observed_at_epoch_ms"]
+                < prior["read_thread"]["observed_at_epoch_ms"]
+                or verified_archived_project_proof["list_projects"]["observed_at_epoch_ms"]
+                < prior["list_projects"]["observed_at_epoch_ms"]
+                or verified_archived_project_proof["read_thread"]["tool_ref"]
+                == prior["read_thread"]["tool_ref"]
+                or verified_archived_project_proof["list_projects"]["tool_ref"]
+                == prior["list_projects"]["tool_ref"]):
+            raise HandoffError("post-dedup requires fresh repeated evidence for the archived attempt 1 project binding")
     existing_by_id = {}
     for item in existing_orphans:
         if not isinstance(item, dict) or item.get("thread_id") in existing_by_id:
@@ -1653,9 +2295,15 @@ def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[
             if row["host_id"] != identity["host_id"] or row["project_id"] != identity["project_id"]:
                 raise HandoffError("post-dedup foreign-source local identity conflicts with the native thread list")
             continue
-        in_scope = row["host_id"] == identity["host_id"] and row["project_id"] == identity["project_id"]
+        in_scope = (
+            row["host_id"] == identity["host_id"]
+            and (row["project_id"] == identity["project_id"]
+                 or (row["project_id"] is None
+                     and row["thread_id"] == (verified_archived_project_proof or {}).get("thread_id")))
+        )
         if not in_scope:
-            if row["thread_id"] in local_candidates:
+            if (row["thread_id"] in local_candidates
+                    or (row["archived"] and row["title"] == receipt["successor_title"])):
                 raise HandoffError("post-dedup native identity conflicts with local operation evidence")
             continue
         if row["title"] == receipt["successor_title"] or row["thread_id"] in local_candidates:
@@ -1705,7 +2353,7 @@ def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[
             archive_ref = None
             archive_evidence = None
             archive_required.append({"thread_id": thread_id, "operation_id": operation_id})
-        orphan_receipts.append({
+        orphan_receipt = {
             "thread_id": thread_id,
             "operation_id": operation_id,
             "status": status,
@@ -1715,7 +2363,11 @@ def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[
             "archive_tool_ref": archive_ref,
             "archive_evidence": archive_evidence,
             "archived_at_epoch_ms": time.time_ns() // 1_000_000 if status == "archived" else None,
-        })
+        }
+        if (verified_archived_project_proof is not None
+                and thread_id == verified_archived_project_proof["thread_id"]):
+            orphan_receipt["archived_project_proof"] = verified_archived_project_proof
+        orphan_receipts.append(orphan_receipt)
     receipt["orphan_duplicates"] = orphan_receipts
     if archive_required:
         receipt["post_dedup"] = None
@@ -1731,6 +2383,8 @@ def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[
         }
         if cwd_migration is not None:
             receipt["post_dedup_scan"]["cwd_migration"] = cwd_migration
+        if verified_archived_project_proof is not None:
+            receipt["post_dedup_scan"]["archived_project_proof"] = verified_archived_project_proof
         return {"status": "archive_required", "action": "archive_thread",
                 "archive_required": archive_required, "archive_ready": False, "receipt": receipt}
     receipt["post_dedup"] = {
@@ -1746,6 +2400,9 @@ def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[
         "local_source_refs": local["source_refs"],
         "ignored_foreign_source_thread_ids": sorted(foreign_source_ids),
         "orphan_thread_ids": orphan_ids,
+        "archived_project_proofs": (
+            [verified_archived_project_proof] if verified_archived_project_proof is not None else []
+        ),
     }
     if cwd_migration is not None:
         receipt["post_dedup"]["cwd_migration"] = cwd_migration
@@ -2277,6 +2934,10 @@ def _check_request(request: object) -> tuple[dict, str]:
             normalized_request["native_list"] = _normalized_native_list(request["native_list"])
         if action == "reconcile_creation" and "cwd_migration" in request:
             normalized_request["cwd_migration"] = _cwd_migration(request["cwd_migration"])
+        if action in {"reconcile_creation", "record_post_dedup"} and "archived_project_proof" in request:
+            normalized_request["archived_project_proof"] = _normalized_archived_project_proof(
+                request["archived_project_proof"],
+            )
         if action == "record_post_dedup":
             archived = request["archived_orphans"]
             if not isinstance(archived, list) or len(archived) > 100:
@@ -2806,6 +3467,7 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 raise HandoffError("cwd migration evidence may be supplied only by the actual source thread")
             result = _reconcile_creation(
                 receipt, data["native_list"], data.get("cwd_migration"),
+                data.get("archived_project_proof"),
             )
             _atomic_json(receipt_path, receipt)
             if result.get("status") == "created":
@@ -2886,7 +3548,10 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 raise HandoffError("post-dedup proof applies only after a created second attempt")
             if receipt.get("ownership_release") is not None:
                 raise HandoffError("post-dedup proof must be recorded before ownership release")
-            result = _record_post_dedup(receipt, data["native_list"], data["archived_orphans"])
+            result = _record_post_dedup(
+                receipt, data["native_list"], data["archived_orphans"],
+                data.get("archived_project_proof"),
+            )
             _atomic_json(receipt_path, receipt)
             return result
         if action == "mark_project_connected":

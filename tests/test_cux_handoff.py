@@ -146,6 +146,15 @@ def native_list(threads, *, observed_at_epoch_ms=None, complete=True, tool_ref="
     }
 
 
+def fresh_native_list(previous):
+    return native_list(
+        previous["threads"],
+        observed_at_epoch_ms=previous["observed_at_epoch_ms"] + 1,
+        complete=previous["complete"],
+        tool_ref=f"{previous['tool_ref']}:post-dedup",
+    )
+
+
 def local_evidence(candidates=(), *, complete=True, ambiguous=(), observed_at_epoch_ms=None, guardian_allowed=()):
     return {
         "complete": complete,
@@ -176,6 +185,31 @@ def cwd_migration(operation_id, successor_thread_id=SUCCESSOR, **overrides):
     }
     value.update(overrides)
     return value
+
+
+def archived_project_proof(thread_id=OTHER, *, cwd="C:\\work\\source", host_id="local",
+                           projects=None, ref="attempt-one"):
+    observed = time.time_ns() // 1_000_000
+    return {
+        "read_thread": {
+            "thread_id": thread_id,
+            "host_id": host_id,
+            "project_id": None,
+            "title": None,
+            "cwd": cwd,
+            "observed_at_epoch_ms": observed,
+            "tool_ref": f"native:read_thread:{ref}",
+        },
+        "list_projects": {
+            "host_id": host_id,
+            "complete": True,
+            "observed_at_epoch_ms": observed,
+            "tool_ref": f"native:list_projects:{ref}",
+            "projects": projects if projects is not None else [
+                {"project_id": PROJECT, "cwd": cwd},
+            ],
+        },
+    }
 
 
 def successor_access_preflight(direction="main -> project", **overrides):
@@ -265,6 +299,74 @@ class HandoffTests(unittest.TestCase):
             ))
             retry = self.call(drained_transition("mark_pending_creation"))
         return begun["operation_id"], retry
+
+    def start_retry_with_identity(self, identity):
+        self.call(prepare_request(exact_checkout="C:\\work\\repo @ abc123"))
+        pending = self.call(drained_transition(
+            "mark_pending_creation", native_identity=dict(identity),
+        ))
+        first_operation_id = pending["receipt"]["operation_id"]
+        self.call(transition("mark_creation_unknown", operation_id=first_operation_id))
+        self.expire_unknown()
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=local_evidence()):
+            proof = self.call(transition("reconcile_creation", native_list=native_list([])))
+            self.call(transition(
+                "record_no_creation", no_successor_confirmed=True,
+                reconciliation_ref=proof["reconciliation_ref"],
+            ))
+            retry = self.call(drained_transition(
+                "mark_pending_creation", native_identity=dict(identity),
+            ))
+        return first_operation_id, retry
+
+    def archived_attempt1_fixture(self, *, migrated=False):
+        source_cwd = "D:\\work\\source" if migrated else "C:\\work\\source"
+        proof_cwd = "F:\\work\\source" if migrated else source_cwd
+        identity = {"host_id": "local", "project_id": PROJECT, "cwd": source_cwd}
+        first_operation_id, retry = self.start_retry_with_identity(identity)
+        second_operation_id = retry["receipt"]["operation_id"]
+        self.call(transition("mark_creation_unknown", operation_id=second_operation_id))
+        receipt = self.expire_unknown()
+        first_started = receipt["first_create_started_at_epoch_ms"]
+        second_started = receipt["creation_attempts"][-1]["started_at_epoch_ms"]
+
+        migration = None
+        if migrated:
+            migration = {
+                "source_cwd": source_cwd,
+                "successor_cwd": proof_cwd,
+                "host_id": "local",
+                "project_id": PROJECT,
+                "operation_id": second_operation_id,
+                "successor_thread_id": SUCCESSOR,
+                "project_list_tool_ref": "native:list_projects:registered-root-readback",
+            }
+
+        def scan(**kwargs):
+            if kwargs["identity"]["cwd"] != proof_cwd:
+                return local_evidence()
+            result = local_evidence([(SUCCESSOR, second_operation_id)])
+            result["superseded_candidates"] = [{
+                "thread_id": OTHER,
+                "operation_id": first_operation_id,
+            }] if first_operation_id in kwargs.get("superseded_operation_ids", []) else []
+            result["exact_identity_cwd_thread_ids"] = [OTHER, SUCCESSOR]
+            return result
+
+        native = native_list([
+            native_thread(OTHER, first_started, title=None, archived=True, project_id=None),
+            native_thread(SUCCESSOR, second_started),
+        ], tool_ref="native:list_threads:archived-readback")
+        readback = archived_project_proof(OTHER, cwd=proof_cwd, ref="reconcile")
+        return {
+            "first_operation_id": first_operation_id,
+            "second_operation_id": second_operation_id,
+            "native": native,
+            "archive_proof": readback,
+            "local_scan": scan,
+            "migration": migration,
+            "identity": identity,
+        }
 
     def start_migrated_retry(self):
         self.call(prepare_request())
@@ -1571,8 +1673,9 @@ class HandoffTests(unittest.TestCase):
         started = receipt["creation_attempts"][-1]["started_at_epoch_ms"]
         candidate = native_thread(SUCCESSOR, started + 1_000)
         evidence = local_evidence([(SUCCESSOR, operation_id)])
+        reconciled_native = native_list([candidate])
         with patch.object(handoff, "_scan_local_creation_evidence", return_value=evidence):
-            reconciled = self.call(transition("reconcile_creation", native_list=native_list([candidate])))
+            reconciled = self.call(transition("reconcile_creation", native_list=reconciled_native))
         self.assertEqual(reconciled["status"], "record_created_ready")
         self.assertEqual(reconciled["receipt"]["state"], "creation_unknown")
         with self.assertRaisesRegex(handoff.HandoffError, "latest two-source reconciliation_ref"):
@@ -1588,8 +1691,9 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(created["status"], "created")
         self.assertIsNone(handoff._read_create_lock(self.base / "locks" / "create-thread.lock"))
         with patch.object(handoff, "_scan_local_creation_evidence", return_value=evidence):
+            post_native = fresh_native_list(reconciled_native)
             post = self.call(transition(
-                "record_post_dedup", native_list=native_list([candidate]), archived_orphans=[],
+                "record_post_dedup", native_list=post_native, archived_orphans=[],
             ))
         self.assertEqual(post["status"], "post_dedup_recorded")
         release = self.release()
@@ -1654,9 +1758,10 @@ class HandoffTests(unittest.TestCase):
             reconciliation_ref=reconciled["reconciliation_ref"],
         ))
         self.assertEqual(created["status"], "created")
+        post_native = fresh_native_list(native)
         with patch.object(handoff, "_scan_local_creation_evidence", side_effect=local_scan):
             post = self.call(transition(
-                "record_post_dedup", native_list=native, archived_orphans=[],
+                "record_post_dedup", native_list=post_native, archived_orphans=[],
             ))
         self.assertEqual(post["status"], "post_dedup_recorded")
         self.assertEqual(post["receipt"]["post_dedup"]["orphan_thread_ids"], [OTHER])
@@ -1760,11 +1865,15 @@ class HandoffTests(unittest.TestCase):
             reconciliation_ref=reconciled["reconciliation_ref"],
         ))
 
-        dedup_local = local_evidence([(SUCCESSOR, operation_id), (THIRD, old_operation_id)])
+        dedup_local = local_evidence([(SUCCESSOR, operation_id)])
+        dedup_local["superseded_candidates"] = [{
+            "thread_id": THIRD, "operation_id": old_operation_id,
+        }]
         dedup_local["foreign_source_thread_ids"] = [OTHER]
+        post_native = fresh_native_list(native)
         with patch.object(handoff, "_scan_local_creation_evidence", return_value=dedup_local):
             post = self.call(transition(
-                "record_post_dedup", native_list=native, archived_orphans=[],
+                "record_post_dedup", native_list=post_native, archived_orphans=[],
             ))
         self.assertEqual(post["status"], "post_dedup_recorded")
         self.assertEqual(post["receipt"]["post_dedup"]["ignored_foreign_source_thread_ids"], [OTHER])
@@ -1773,6 +1882,243 @@ class HandoffTests(unittest.TestCase):
         accepted = self.accept(operation_id=operation_id)
         self.assertTrue(release["ownership_released"])
         self.assertTrue(accepted["ownership_accepted"])
+
+    def test_archived_null_project_attempt1_reconciles_then_post_dedup_rechecks_binding(self):
+        fixture = self.archived_attempt1_fixture()
+        with patch.object(handoff, "_scan_local_creation_evidence", side_effect=fixture["local_scan"]):
+            reconciled = self.call(transition(
+                "reconcile_creation", native_list=fixture["native"],
+                archived_project_proof=fixture["archive_proof"],
+            ))
+        self.assertEqual(reconciled["status"], "record_created_ready")
+        reconcile_proof = reconciled["receipt"]["creation_reconciliations"][-1]["archived_project_proof"]
+        self.assertIsNone(reconcile_proof["native_archive_readback"]["project_id"])
+        self.assertEqual(reconcile_proof["bound_project_id"], PROJECT)
+        self.assertEqual(reconcile_proof["superseded_operation_id"], fixture["first_operation_id"])
+        self.assertEqual(reconcile_proof["read_thread"]["title"], None)
+
+        receipt_path = self.base / SOURCE / "CREATION-RECEIPT.json"
+        receipt_before = receipt_path.read_bytes()
+        missing_archived = fresh_native_list(fixture["native"])
+        missing_archived["threads"] = [
+            row for row in missing_archived["threads"] if row["thread_id"] != OTHER
+        ]
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=local_evidence([
+            (SUCCESSOR, fixture["second_operation_id"]),
+        ])):
+            with self.assertRaisesRegex(handoff.HandoffError, "saved archive project proof again"):
+                self.call(transition("reconcile_creation", native_list=missing_archived))
+        self.assertEqual(receipt_path.read_bytes(), receipt_before)
+
+        created = self.call(transition(
+            "record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id",
+            project_id=PROJECT, tool_ref=fixture["native"]["tool_ref"],
+            operation_id=fixture["second_operation_id"],
+            reconciliation_ref=reconciled["reconciliation_ref"],
+        ))
+        self.assertEqual(created["status"], "created")
+        repeated_proof = archived_project_proof(OTHER, cwd="C:\\work\\source", ref="post-dedup")
+        with patch.object(handoff, "_scan_local_creation_evidence", side_effect=fixture["local_scan"]):
+            with self.assertRaisesRegex(handoff.HandoffError, "fresh native observation"):
+                self.call(transition(
+                    "record_post_dedup", native_list=fixture["native"], archived_orphans=[],
+                    archived_project_proof=repeated_proof,
+                ))
+
+        fresh_native = fresh_native_list(fixture["native"])
+        with patch.object(handoff, "_scan_local_creation_evidence", side_effect=fixture["local_scan"]):
+            with self.assertRaisesRegex(handoff.HandoffError, "fresh repeated evidence"):
+                self.call(transition(
+                    "record_post_dedup", native_list=fresh_native, archived_orphans=[],
+                    archived_project_proof=fixture["archive_proof"],
+                ))
+
+        missing_archived = fresh_native_list(fixture["native"])
+        missing_archived["threads"] = [
+            row for row in missing_archived["threads"] if row["thread_id"] != OTHER
+        ]
+        with patch.object(handoff, "_scan_local_creation_evidence", side_effect=fixture["local_scan"]):
+            with self.assertRaisesRegex(handoff.HandoffError, "saved archived attempt 1 thread"):
+                self.call(transition(
+                    "record_post_dedup", native_list=missing_archived, archived_orphans=[],
+                ))
+
+        repeated_proof = archived_project_proof(OTHER, cwd="C:\\work\\source", ref="post-dedup-fresh")
+        post_native = fresh_native_list(fixture["native"])
+        with patch.object(handoff, "_scan_local_creation_evidence", side_effect=fixture["local_scan"]):
+            post = self.call(transition(
+                "record_post_dedup", native_list=post_native, archived_orphans=[],
+                archived_project_proof=repeated_proof,
+            ))
+        self.assertEqual(post["status"], "post_dedup_recorded")
+        stored = post["receipt"]["post_dedup"]["archived_project_proofs"][0]
+        self.assertEqual(stored["thread_id"], OTHER)
+        self.assertEqual(stored["source_thread_id"], SOURCE)
+        self.assertEqual(stored["superseded_operation_id"], fixture["first_operation_id"])
+        self.assertEqual(post["receipt"]["orphan_duplicates"][0]["archived_project_proof"], stored)
+        self.assertEqual(post["receipt"]["post_dedup"]["orphan_thread_ids"], [OTHER])
+
+    def test_archived_null_project_attempt1_uses_registered_f_root_after_migration(self):
+        fixture = self.archived_attempt1_fixture(migrated=True)
+        with patch.object(handoff, "_scan_local_creation_evidence", side_effect=fixture["local_scan"]):
+            reconciled = self.call(transition(
+                "reconcile_creation", native_list=fixture["native"],
+                cwd_migration=fixture["migration"], archived_project_proof=fixture["archive_proof"],
+            ))
+        self.assertEqual(reconciled["status"], "record_created_ready")
+        self.assertEqual(
+            reconciled["receipt"]["creation_reconciliations"][-1]["archived_project_proof"]["read_thread"]["cwd"],
+            "F:\\work\\source",
+        )
+        created = self.call(transition(
+            "record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id",
+            project_id=PROJECT, tool_ref=fixture["native"]["tool_ref"],
+            operation_id=fixture["second_operation_id"],
+            reconciliation_ref=reconciled["reconciliation_ref"],
+        ))
+        self.assertEqual(created["status"], "created")
+        repeated_proof = archived_project_proof(OTHER, cwd="F:\\work\\source", ref="post-dedup")
+        post_native = fresh_native_list(fixture["native"])
+        with patch.object(handoff, "_scan_local_creation_evidence", side_effect=fixture["local_scan"]):
+            post = self.call(transition(
+                "record_post_dedup", native_list=post_native, archived_orphans=[],
+                archived_project_proof=repeated_proof,
+            ))
+        self.assertEqual(post["status"], "post_dedup_recorded")
+        self.assertEqual(post["receipt"]["post_dedup"]["cwd_migration"], fixture["migration"])
+
+    def test_archived_null_project_proof_rejects_bad_cwd_and_project_catalog(self):
+        fixture = self.archived_attempt1_fixture()
+        invalid_proofs = [
+            ({**fixture["archive_proof"], "read_thread": {
+                **fixture["archive_proof"]["read_thread"], "cwd": "C:\\work\\other",
+            }}, "exact cwd"),
+            ({**fixture["archive_proof"], "read_thread": {
+                **fixture["archive_proof"]["read_thread"], "cwd": "C:\\work\\source\\..\\source",
+            }}, "exact cwd"),
+            ({**fixture["archive_proof"], "list_projects": {
+                **fixture["archive_proof"]["list_projects"],
+                "projects": [{"project_id": "project-beta", "cwd": "C:\\work\\source"}],
+            }}, "exactly one matching project"),
+            ({**fixture["archive_proof"], "list_projects": {
+                **fixture["archive_proof"]["list_projects"],
+                "projects": [
+                    {"project_id": PROJECT, "cwd": "C:\\work\\source"},
+                    {"project_id": "project-beta", "cwd": "C:\\work\\source"},
+                ],
+            }}, "exactly one matching project"),
+            ({**fixture["archive_proof"], "list_projects": {
+                **fixture["archive_proof"]["list_projects"], "complete": False,
+            }}, "complete native list_projects"),
+            ({**fixture["archive_proof"], "list_projects": {
+                **fixture["archive_proof"]["list_projects"], "host_id": "remote",
+            }}, "host or exact cwd"),
+        ]
+        for proof, message in invalid_proofs:
+            with self.subTest(message=message, proof=proof):
+                with patch.object(handoff, "_scan_local_creation_evidence", side_effect=fixture["local_scan"]):
+                    with self.assertRaisesRegex(handoff.HandoffError, message):
+                        self.call(transition(
+                            "reconcile_creation", native_list=fixture["native"],
+                            archived_project_proof=proof,
+                        ))
+
+    def test_archived_null_project_proof_rejects_wrong_local_source_or_operation(self):
+        fixture = self.archived_attempt1_fixture()
+
+        def wrong_operation(**kwargs):
+            result = fixture["local_scan"](**kwargs)
+            result["superseded_candidates"] = [{
+                "thread_id": OTHER,
+                "operation_id": "55555555-5555-4555-8555-555555555555",
+            }]
+            return result
+
+        def foreign_source(**kwargs):
+            result = fixture["local_scan"](**kwargs)
+            result["superseded_candidates"] = []
+            result["foreign_source_thread_ids"] = [OTHER]
+            return result
+
+        for scanner in (wrong_operation, foreign_source):
+            with self.subTest(scanner=scanner.__name__):
+                with patch.object(handoff, "_scan_local_creation_evidence", side_effect=scanner):
+                    with self.assertRaisesRegex(handoff.HandoffError, "complete local cwd and superseded source/operation"):
+                        self.call(transition(
+                            "reconcile_creation", native_list=fixture["native"],
+                            archived_project_proof=fixture["archive_proof"],
+                        ))
+
+    def test_archived_null_project_proof_rejects_active_or_canonical_thread(self):
+        fixture = self.archived_attempt1_fixture()
+        with patch.object(handoff, "_scan_local_creation_evidence", side_effect=fixture["local_scan"]):
+            with self.assertRaisesRegex(handoff.HandoffError, "requires archived_project_proof"):
+                self.call(transition("reconcile_creation", native_list=fixture["native"]))
+
+        active_duplicate = native_list([
+            native_thread(OTHER, fixture["native"]["threads"][0]["created_at_epoch_ms"],
+                          title=None, archived=False, project_id=None),
+            fixture["native"]["threads"][1],
+        ], tool_ref=fixture["native"]["tool_ref"])
+        with patch.object(handoff, "_scan_local_creation_evidence", side_effect=fixture["local_scan"]):
+            with self.assertRaisesRegex(handoff.HandoffError, "exact archived attempt 1"):
+                self.call(transition(
+                    "reconcile_creation", native_list=active_duplicate,
+                    archived_project_proof=fixture["archive_proof"],
+                ))
+
+        canonical_null = native_list([
+            native_thread(SUCCESSOR, fixture["native"]["threads"][1]["created_at_epoch_ms"],
+                          title=None, archived=False, project_id=None),
+            native_thread(OTHER, fixture["native"]["threads"][0]["created_at_epoch_ms"],
+                          archived=True, project_id=PROJECT),
+        ], tool_ref=fixture["native"]["tool_ref"])
+        canonical_proof = archived_project_proof(SUCCESSOR, cwd="C:\\work\\source", ref="canonical")
+        with patch.object(handoff, "_scan_local_creation_evidence", side_effect=fixture["local_scan"]):
+            with self.assertRaisesRegex(handoff.HandoffError, "exact archived attempt 1"):
+                self.call(transition(
+                    "reconcile_creation", native_list=canonical_null,
+                    archived_project_proof=canonical_proof,
+                ))
+
+    def test_native_archived_same_title_project_conflict_stays_human_blocked(self):
+        fixture = self.archived_attempt1_fixture()
+        conflicted = native_list([
+            fixture["native"]["threads"][1],
+            native_thread(OTHER, fixture["native"]["threads"][0]["created_at_epoch_ms"],
+                          archived=True, project_id="project-beta"),
+        ], tool_ref=fixture["native"]["tool_ref"])
+
+        def no_old_marker(**kwargs):
+            result = fixture["local_scan"](**kwargs)
+            result["superseded_candidates"] = []
+            return result
+
+        with patch.object(handoff, "_scan_local_creation_evidence", side_effect=no_old_marker):
+            blocked = self.call(transition("reconcile_creation", native_list=conflicted))
+        self.assertEqual(blocked["status"], "creation_unknown")
+        self.assertTrue(blocked["stop_to_human"])
+        self.assertIsNone(blocked.get("successor_thread_id"))
+
+    def test_archived_attempt1_proof_on_migration_must_use_registered_target_scan(self):
+        fixture = self.archived_attempt1_fixture(migrated=True)
+
+        def old_root_only(**kwargs):
+            result = local_evidence([(SUCCESSOR, fixture["second_operation_id"])])
+            result["superseded_candidates"] = [{
+                "thread_id": OTHER,
+                "operation_id": fixture["first_operation_id"],
+            }]
+            result["exact_identity_cwd_thread_ids"] = [OTHER, SUCCESSOR]
+            return result
+
+        with patch.object(handoff, "_scan_local_creation_evidence", side_effect=old_root_only):
+            blocked = self.call(transition(
+                "reconcile_creation", native_list=fixture["native"],
+                cwd_migration=fixture["migration"], archived_project_proof=fixture["archive_proof"],
+            ))
+        self.assertEqual(blocked["status"], "reconciliation_incomplete")
+        self.assertEqual(blocked["reason"], "cwd migration requires the exact active candidate in complete target-root local evidence")
 
     def test_reconciliation_keeps_unknown_archived_candidate_ambiguous(self):
         _another_old_operation, retry = self.start_retry()
@@ -2197,6 +2543,261 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(result["complete"])
         self.assertEqual(result["candidates"], [{"thread_id": OTHER, "operation_id": operation_id}])
         self.assertEqual(result["ambiguous_thread_ids"], [])
+
+    def _write_scanner_rollout(self, path, *, meta, created_iso, create_output=None):
+        records = [{"timestamp": created_iso, "type": "session_meta", "payload": meta}]
+        if create_output is not None:
+            records.append({
+                "timestamp": created_iso,
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output", "name": "create_thread",
+                    "namespace": "codex_app", "output": create_output,
+                },
+            })
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+
+    def test_local_scan_confirms_archived_subagent_from_exact_sqlite_path(self):
+        from datetime import date, datetime, timezone
+
+        now_ms = time.time_ns() // 1_000_000
+        started_at = now_ms - 2_000
+        created_at = now_ms - 500
+        created_iso = datetime.fromtimestamp(created_at / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        timestamp = datetime.fromtimestamp(created_at / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
+        codex_root = self.base / "codex-archived-workers"
+        day = date.fromtimestamp(started_at / 1000)
+        (codex_root / "sessions" / day.strftime("%Y") / day.strftime("%m") / day.strftime("%d")).mkdir(parents=True)
+        worker_id = "70000000-0000-4000-8000-000000000001"
+        parent_id = "60000000-0000-4000-8000-000000000001"
+        rollout_path = codex_root / "archived_sessions" / f"rollout-{timestamp}-{worker_id}.jsonl"
+        meta = {
+            "id": worker_id, "cwd": NATIVE_IDENTITY["cwd"], "project_id": None,
+            "created_at": created_iso, "title": "Archived worker", "thread_source": "subagent",
+            "parent_thread_id": parent_id,
+            "source": {"subagent": {"thread_spawn": {
+                "parent_thread_id": parent_id, "depth": 1, "agent_path": "/root/q05-scan-worker",
+            }}},
+        }
+        self._write_scanner_rollout(rollout_path, meta=meta, created_iso=created_iso)
+        db_path = codex_root / "state_5.sqlite"
+        connection = sqlite3.connect(db_path)
+        try:
+            connection.execute(
+                "CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, created_at_ms INTEGER, "
+                "cwd TEXT, title TEXT, first_user_message TEXT, preview TEXT, archived INTEGER, "
+                "project_id TEXT, thread_source TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (worker_id, str(rollout_path), created_at // 1000, created_at, NATIVE_IDENTITY["cwd"],
+                 "Archived worker", "Worker task", "", 1, None, "subagent"),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        with patch.object(handoff, "_codex_data_root", return_value=codex_root):
+            result = handoff._scan_local_creation_evidence(
+                source_id=SOURCE, operation_ids=["55555555-5555-4555-8555-555555555555"],
+                identity=NATIVE_IDENTITY, successor_title=SUCCESSOR_TITLE,
+                started_at_epoch_ms=started_at,
+            )
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["ambiguous_thread_ids"], [])
+        self.assertEqual(result["confirmed_worker_ids"], [worker_id])
+        self.assertIn("archived_sessions/rollout-<timestamp>-<thread_id>.jsonl", result["source_refs"])
+
+        active_path = codex_root / "sessions" / day.strftime("%Y") / day.strftime("%m") / day.strftime("%d") / f"rollout-{timestamp}-{worker_id}.jsonl"
+        operation_id = "55555555-5555-4555-8555-555555555555"
+        active_marker = (
+            f"<codex_delegation>\n<input>\nCUX_ROTATION_SOURCE_THREAD_ID={SOURCE}\n"
+            f"CUX_ROTATION_OPERATION_ID={operation_id}\n</input>\n</codex_delegation>"
+        )
+        self._write_scanner_rollout(
+            active_path, meta={**meta, "title": "Active rollout"},
+            created_iso=created_iso, create_output=active_marker,
+        )
+        with patch.object(handoff, "_codex_data_root", return_value=codex_root):
+            conflicted = handoff._scan_local_creation_evidence(
+                source_id=SOURCE, operation_ids=[operation_id], identity=NATIVE_IDENTITY,
+                successor_title=SUCCESSOR_TITLE, started_at_epoch_ms=started_at,
+            )
+        self.assertFalse(conflicted["complete"])
+        self.assertEqual(conflicted["candidates"], [])
+        self.assertIn(worker_id, conflicted["ambiguous_thread_ids"])
+        self.assertNotIn(worker_id, conflicted["confirmed_worker_ids"])
+        active_path.unlink()
+
+        for archived_flag, recorded_path in ((1, active_path), (0, rollout_path)):
+            connection = sqlite3.connect(db_path)
+            try:
+                connection.execute(
+                    "UPDATE threads SET archived = ?, rollout_path = ? WHERE id = ?",
+                    (archived_flag, str(recorded_path), worker_id),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            with patch.object(handoff, "_codex_data_root", return_value=codex_root):
+                rejected = handoff._scan_local_creation_evidence(
+                    source_id=SOURCE, operation_ids=["55555555-5555-4555-8555-555555555555"],
+                    identity=NATIVE_IDENTITY, successor_title=SUCCESSOR_TITLE,
+                    started_at_epoch_ms=started_at,
+                )
+            self.assertFalse(rejected["complete"])
+            self.assertIn(worker_id, rejected["ambiguous_thread_ids"])
+            self.assertNotIn(worker_id, rejected["confirmed_worker_ids"])
+
+    def test_local_scan_confirms_inherited_create_thread_output_for_active_workers(self):
+        from datetime import date, datetime, timezone
+
+        now_ms = time.time_ns() // 1_000_000
+        started_at = now_ms - 2_000
+        parent_created_at = started_at - 500
+        worker_created_at = now_ms - 500
+        parent_iso = datetime.fromtimestamp(parent_created_at / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        worker_iso = datetime.fromtimestamp(worker_created_at / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        codex_root = self.base / "codex-inherited-workers"
+        old_operation_id = "66666666-6666-4666-8666-666666666666"
+        active_operation_id = "77777777-7777-4777-8777-777777777777"
+        parent_id = "60000000-0000-4000-8000-000000000001"
+        parent_date = date.fromtimestamp(parent_created_at / 1000)
+        worker_date = date.fromtimestamp(worker_created_at / 1000)
+        parent_timestamp = datetime.fromtimestamp(parent_created_at / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
+        parent_path = codex_root / "sessions" / parent_date.strftime("%Y") / parent_date.strftime("%m") / parent_date.strftime("%d") / f"rollout-{parent_timestamp}-{parent_id}.jsonl"
+        inherited_output = (
+            f"<codex_delegation>\n<input>\nCUX_ROTATION_SOURCE_THREAD_ID={SOURCE}\n"
+            f"CUX_ROTATION_OPERATION_ID={old_operation_id}\n</input>\n</codex_delegation>"
+        )
+        self._write_scanner_rollout(parent_path, meta={
+            "id": parent_id, "cwd": NATIVE_IDENTITY["cwd"], "project_id": None,
+            "created_at": parent_iso, "title": "Parent", "thread_source": "main",
+        }, created_iso=parent_iso, create_output=inherited_output)
+        db_path = codex_root / "state_5.sqlite"
+        connection = sqlite3.connect(db_path)
+        worker_ids = [f"70000000-0000-4000-8000-{value:012x}" for value in range(1, 13)]
+        try:
+            connection.execute(
+                "CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, created_at_ms INTEGER, "
+                "cwd TEXT, title TEXT, first_user_message TEXT, preview TEXT, archived INTEGER, "
+                "project_id TEXT, thread_source TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (parent_id, str(parent_path), parent_created_at // 1000, parent_created_at,
+                 NATIVE_IDENTITY["cwd"], "Parent", "Parent task", "", 0, None, "main"),
+            )
+            for worker_id in worker_ids:
+                timestamp = datetime.fromtimestamp(worker_created_at / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
+                worker_path = codex_root / "sessions" / worker_date.strftime("%Y") / worker_date.strftime("%m") / worker_date.strftime("%d") / f"rollout-{timestamp}-{worker_id}.jsonl"
+                worker_meta = {
+                    "id": worker_id, "cwd": NATIVE_IDENTITY["cwd"], "project_id": None,
+                    "created_at": worker_iso, "title": "Worker", "thread_source": "subagent",
+                    "parent_thread_id": parent_id,
+                    "source": {"subagent": {"thread_spawn": {
+                        "parent_thread_id": parent_id, "depth": 1, "agent_path": "/root/q05-scan-worker",
+                    }}},
+                }
+                self._write_scanner_rollout(
+                    worker_path, meta=worker_meta, created_iso=worker_iso, create_output=inherited_output,
+                )
+                connection.execute(
+                    "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (worker_id, str(worker_path), worker_created_at // 1000, worker_created_at,
+                     NATIVE_IDENTITY["cwd"], "Worker", "Worker task", "", 0, None, "subagent"),
+                )
+            connection.commit()
+        finally:
+            connection.close()
+
+        with patch.object(handoff, "_codex_data_root", return_value=codex_root):
+            result = handoff._scan_local_creation_evidence(
+                source_id=SOURCE, operation_ids=[active_operation_id],
+                identity=NATIVE_IDENTITY, successor_title=SUCCESSOR_TITLE,
+                started_at_epoch_ms=started_at,
+            )
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["ambiguous_thread_ids"], [])
+        self.assertEqual(result["confirmed_worker_ids"], worker_ids)
+
+    def test_local_scan_keeps_worker_ambiguous_when_parent_output_mismatches_or_file_is_missing(self):
+        from datetime import date, datetime, timezone
+
+        now_ms = time.time_ns() // 1_000_000
+        started_at = now_ms - 2_000
+        created_at = now_ms - 500
+        parent_created_at = started_at - 500
+        worker_iso = datetime.fromtimestamp(created_at / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        parent_iso = datetime.fromtimestamp(parent_created_at / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        timestamp = datetime.fromtimestamp(created_at / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
+        parent_timestamp = datetime.fromtimestamp(parent_created_at / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
+        operation_id = "77777777-7777-4777-8777-777777777777"
+        active_output = (
+            f"<codex_delegation>\n<input>\nCUX_ROTATION_SOURCE_THREAD_ID={SOURCE}\n"
+            f"CUX_ROTATION_OPERATION_ID={operation_id}\n</input>\n</codex_delegation>"
+        )
+        mismatched_output = (
+            f"<codex_delegation>\n<input>\nCUX_ROTATION_SOURCE_THREAD_ID={SOURCE}\n"
+            "CUX_ROTATION_OPERATION_ID=66666666-6666-4666-8666-666666666666\n</input>\n</codex_delegation>"
+        )
+        for case in ("mismatch", "missing"):
+            with self.subTest(case=case):
+                codex_root = self.base / f"codex-inherited-worker-{case}"
+                worker_id = "80000000-0000-4000-8000-000000000001"
+                parent_id = "60000000-0000-4000-8000-000000000001"
+                parent_date = date.fromtimestamp(parent_created_at / 1000)
+                worker_date = date.fromtimestamp(created_at / 1000)
+                parent_path = codex_root / "sessions" / parent_date.strftime("%Y") / parent_date.strftime("%m") / parent_date.strftime("%d") / f"rollout-{parent_timestamp}-{parent_id}.jsonl"
+                worker_path = codex_root / "sessions" / worker_date.strftime("%Y") / worker_date.strftime("%m") / worker_date.strftime("%d") / f"rollout-{timestamp}-{worker_id}.jsonl"
+                if case == "mismatch":
+                    self._write_scanner_rollout(parent_path, meta={
+                        "id": parent_id, "cwd": NATIVE_IDENTITY["cwd"], "project_id": None,
+                        "created_at": parent_iso, "title": "Parent", "thread_source": "main",
+                    }, created_iso=parent_iso, create_output=mismatched_output)
+                self._write_scanner_rollout(worker_path, meta={
+                    "id": worker_id, "cwd": NATIVE_IDENTITY["cwd"], "project_id": None,
+                    "created_at": worker_iso, "title": "Worker", "thread_source": "subagent",
+                    "parent_thread_id": parent_id,
+                    "source": {"subagent": {"thread_spawn": {
+                        "parent_thread_id": parent_id, "depth": 1, "agent_path": "/root/q05-scan-worker",
+                    }}},
+                }, created_iso=worker_iso, create_output=active_output)
+                db_path = codex_root / "state_5.sqlite"
+                connection = sqlite3.connect(db_path)
+                try:
+                    connection.execute(
+                        "CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, created_at_ms INTEGER, "
+                        "cwd TEXT, title TEXT, first_user_message TEXT, preview TEXT, archived INTEGER, "
+                        "project_id TEXT, thread_source TEXT)"
+                    )
+                    connection.execute(
+                        "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (parent_id, str(parent_path), parent_created_at // 1000, parent_created_at,
+                         NATIVE_IDENTITY["cwd"], "Parent", "Parent task", "", 0, None, "main"),
+                    )
+                    connection.execute(
+                        "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (worker_id, str(worker_path), created_at // 1000, created_at,
+                         NATIVE_IDENTITY["cwd"], "Worker", "Worker task", "", 0, None, "subagent"),
+                    )
+                    connection.commit()
+                finally:
+                    connection.close()
+
+                with patch.object(handoff, "_codex_data_root", return_value=codex_root):
+                    result = handoff._scan_local_creation_evidence(
+                        source_id=SOURCE, operation_ids=[operation_id],
+                        identity=NATIVE_IDENTITY, successor_title=SUCCESSOR_TITLE,
+                        started_at_epoch_ms=started_at,
+                    )
+                self.assertFalse(result["complete"])
+                self.assertNotIn(worker_id, {item["thread_id"] for item in result["candidates"]})
+                self.assertIn(worker_id, result["ambiguous_thread_ids"])
+                self.assertNotIn(worker_id, result["confirmed_worker_ids"])
 
     def test_migration_index_title_uses_exact_target_cwd_and_native_candidate(self):
         from datetime import date, datetime, timezone
