@@ -1148,7 +1148,6 @@ def _scan_local_creation_evidence(
                         if classification[0] == "no_marker":
                             unclassified_db_ids.add(thread_id)
                             if (cwd and _same_windows_path(cwd, identity["cwd"])
-                                    and isinstance(title, str) and title
                                     and title != successor_title and row[5] == 0):
                                 unmarked_db_ids.add(thread_id)
                         else:

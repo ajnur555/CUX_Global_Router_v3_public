@@ -2887,6 +2887,40 @@ class HandoffTests(unittest.TestCase):
             )
             self.assertIn(SUCCESSOR, source_conflict["ambiguous_thread_ids"])
 
+    def test_blank_sqlite_title_requires_distinct_native_title_for_unmarked_noise(self):
+        codex_root = self.base / "codex-blank-title"
+        (codex_root / "sessions").mkdir(parents=True)
+        started_at = time.time_ns() // 1_000_000 - 2_000
+        created_at = started_at + 500
+        connection = sqlite3.connect(codex_root / "state_5.sqlite")
+        try:
+            connection.execute(
+                "CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, created_at_ms INTEGER, "
+                "cwd TEXT, title TEXT, archived INTEGER, project_id TEXT, first_user_message TEXT, preview TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (THIRD, "", created_at // 1000, created_at, NATIVE_IDENTITY["cwd"], "", 0, "", "", ""),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        with patch.object(handoff, "_codex_data_root", return_value=codex_root):
+            scan = handoff._scan_local_creation_evidence(
+                source_id=SOURCE, operation_ids=["66666666-6666-4666-8666-666666666666"],
+                identity=NATIVE_IDENTITY, successor_title=SUCCESSOR_TITLE, started_at_epoch_ms=started_at,
+            )
+        self.assertTrue(scan["complete"])
+        self.assertIn(THIRD, scan["ambiguous_thread_ids"])
+        self.assertIn(THIRD, scan["unmarked_database_thread_ids"])
+        for title, expected in (("Other active project chat", {THIRD}), (SUCCESSOR_TITLE, set()), ("", set())):
+            with self.subTest(native_title=title):
+                native = native_list([native_thread(THIRD, created_at, title=title)])
+                self.assertEqual(handoff._confirmed_unmarked_database_noise_ids(
+                    [(scan, NATIVE_IDENTITY["cwd"])], native, identity=NATIVE_IDENTITY,
+                    successor_title=SUCCESSOR_TITLE, created_not_before=started_at,
+                ), expected)
+
     def test_local_scan_keeps_foreign_source_and_superseded_markers_distinct_from_ambiguity(self):
         codex_root = self.base / "codex"
         (codex_root / "sessions").mkdir(parents=True)
