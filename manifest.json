@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-06T16:32:29+03:00",
+  "generated_at": "2026-12-06T17:57:33+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -221,8 +221,8 @@
     },
     {
       "path": "cux-v3/policies/PROCESS_LIFECYCLE.md",
-      "sha256": "830e678b3b6c39862a8682e0d45d7d0e6bba9a911d0ecf42c3a3ab195700670d",
-      "size": 56221
+      "sha256": "4b79768fb25ff06b3f3cacc1bba0c47c9e0b43b37b583a9bd75a92cb017911cf",
+      "size": 58235
     },
     {
       "path": "cux-v3/policies/QUALITY_LOG.md",
@@ -321,8 +321,8 @@
     },
     {
       "path": "cux-v3/tools/cux_handoff.py",
-      "sha256": "d8950307ffa8909d02dcd59570516b65624e25f34c3f840cf989d5ac5b68432d",
-      "size": 144009
+      "sha256": "356effa5446e30a4b9613a56e7abde0e4b2b455787d56dba6ebedc33162dcee1",
+      "size": 162737
     },
     {
       "path": "cux-v3/tools/cux_launch.py",
@@ -606,8 +606,8 @@
     },
     {
       "path": "tests/test_cux_handoff.py",
-      "sha256": "208cd59f42ea7c7b8cddddf26ba737c91a201273895024de0dbf74ff544fb3fe",
-      "size": 107349
+      "sha256": "02ec0a4f6d0585202e77a2bcc798f263c1a85db92ddbba377706a14a63c83640",
+      "size": 123803
     },
     {
       "path": "tests/test_cux_launch.py",
