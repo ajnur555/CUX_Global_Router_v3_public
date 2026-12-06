@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-06T22:37:33+03:00",
+  "generated_at": "2026-12-07T00:24:25+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -321,8 +321,8 @@
     },
     {
       "path": "cux-v3/tools/cux_handoff.py",
-      "sha256": "29b797f14a2a490a7cae0e2992fb966df34d9c4e116014c5ce29b42f5c0b3341",
-      "size": 204237
+      "sha256": "f3091ecbc1a468a5b9464c9784a3482ca82b6d55503d9ee3d06c6d95eab88acf",
+      "size": 201320
     },
     {
       "path": "cux-v3/tools/cux_launch.py",
@@ -606,8 +606,8 @@
     },
     {
       "path": "tests/test_cux_handoff.py",
-      "sha256": "81a6f894c643743327da3d4ca90ddbb66441c737e730cdd1fb8970eab79b3071",
-      "size": 165994
+      "sha256": "893888ae46299f2c5d8b83f9cf6938b8f0163dc4282143f478bd10591638f4bb",
+      "size": 161563
     },
     {
       "path": "tests/test_cux_launch.py",

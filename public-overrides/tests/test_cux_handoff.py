@@ -168,6 +168,7 @@ def local_evidence(candidates=(), *, complete=True, ambiguous=(), observed_at_ep
         "migration_target_cwd_thread_ids": [],
         "exact_identity_cwd_thread_ids": [thread_id for thread_id, _ in candidates],
         "migration_conflicting_thread_ids": [],
+        "guardian_decision_complete": True,
         "guardian_allowed_attempts": list(guardian_allowed),
         "source_refs": ["state_5.sqlite", "session_index.jsonl", "sessions/YYYY/MM/DD/rollout-*.jsonl"],
     }
@@ -1674,7 +1675,13 @@ class HandoffTests(unittest.TestCase):
         candidate = native_thread(SUCCESSOR, started + 1_000)
         evidence = local_evidence([(SUCCESSOR, operation_id)])
         reconciled_native = native_list([candidate])
-        with patch.object(handoff, "_scan_local_creation_evidence", return_value=evidence):
+        local_scan_calls = []
+
+        def local_scan(**kwargs):
+            local_scan_calls.append(kwargs)
+            return evidence
+
+        with patch.object(handoff, "_scan_local_creation_evidence", side_effect=local_scan):
             reconciled = self.call(transition("reconcile_creation", native_list=reconciled_native))
         self.assertEqual(reconciled["status"], "record_created_ready")
         self.assertEqual(reconciled["receipt"]["state"], "creation_unknown")
@@ -1690,12 +1697,14 @@ class HandoffTests(unittest.TestCase):
         ))
         self.assertEqual(created["status"], "created")
         self.assertIsNone(handoff._read_create_lock(self.base / "locks" / "create-thread.lock"))
-        with patch.object(handoff, "_scan_local_creation_evidence", return_value=evidence):
+        with patch.object(handoff, "_scan_local_creation_evidence", side_effect=local_scan):
             post_native = fresh_native_list(reconciled_native)
             post = self.call(transition(
                 "record_post_dedup", native_list=post_native, archived_orphans=[],
             ))
         self.assertEqual(post["status"], "post_dedup_recorded")
+        self.assertTrue(local_scan_calls)
+        self.assertTrue(all(call.get("read_guardian_decisions") is False for call in local_scan_calls))
         release = self.release()
         self.assertTrue(release["ownership_released"])
         accepted = self.accept(operation_id=operation_id)
@@ -1712,6 +1721,7 @@ class HandoffTests(unittest.TestCase):
         tool_ref = "native:list_threads:migrated-readback"
 
         def local_scan(**kwargs):
+            scan_calls.append(kwargs)
             path = kwargs["identity"]["cwd"]
             operations = set(kwargs["operation_ids"])
             superseded = set(kwargs.get("superseded_operation_ids", []))
@@ -1729,6 +1739,7 @@ class HandoffTests(unittest.TestCase):
                 return local_evidence([(SUCCESSOR, operation_id)] if operation_id in operations else [])
             return local_evidence(complete=False)
 
+        scan_calls = []
         native = native_list([
             native_thread(OTHER, first_started + 1_000, archived=True),
             native_thread(SUCCESSOR, second_started + 1_000),
@@ -1747,6 +1758,8 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(reconciled["status"], "record_created_ready")
         self.assertEqual(reconciled["successor_thread_id"], SUCCESSOR)
         self.assertEqual(reconciled["receipt"]["native_identity"], MIGRATION_SOURCE_IDENTITY)
+        self.assertTrue(scan_calls)
+        self.assertTrue(all(call.get("read_guardian_decisions") is False for call in scan_calls))
         proof = reconciled["receipt"]["creation_reconciliations"][-1]
         self.assertEqual(proof["cwd_migration"], migration)
         self.assertEqual(proof["local"]["candidate_thread_ids"], [SUCCESSOR])
@@ -1766,6 +1779,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(post["status"], "post_dedup_recorded")
         self.assertEqual(post["receipt"]["post_dedup"]["orphan_thread_ids"], [OTHER])
         self.assertEqual(post["receipt"]["post_dedup"]["cwd_migration"], migration)
+        self.assertTrue(all(call.get("read_guardian_decisions") is False for call in scan_calls))
         release = self.release()
         self.assertTrue(release["ownership_released"])
         accepted = self.accept(operation_id=operation_id)
@@ -2558,41 +2572,148 @@ class HandoffTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
 
-    def test_local_scan_confirms_archived_subagent_from_exact_sqlite_path(self):
+    def test_local_scan_excludes_explicit_sqlite_services_and_keeps_candidates_fail_closed(self):
         from datetime import date, datetime, timezone
 
         now_ms = time.time_ns() // 1_000_000
         started_at = now_ms - 2_000
         created_at = now_ms - 500
         created_iso = datetime.fromtimestamp(created_at / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-        timestamp = datetime.fromtimestamp(created_at / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
-        codex_root = self.base / "codex-archived-workers"
+        codex_root = self.base / "codex-sqlite-service-sources"
         day = date.fromtimestamp(started_at / 1000)
-        (codex_root / "sessions" / day.strftime("%Y") / day.strftime("%m") / day.strftime("%d")).mkdir(parents=True)
-        worker_id = "70000000-0000-4000-8000-000000000001"
-        parent_id = "60000000-0000-4000-8000-000000000001"
-        rollout_path = codex_root / "archived_sessions" / f"rollout-{timestamp}-{worker_id}.jsonl"
-        meta = {
-            "id": worker_id, "cwd": NATIVE_IDENTITY["cwd"], "project_id": None,
-            "created_at": created_iso, "title": "Archived worker", "thread_source": "subagent",
-            "parent_thread_id": parent_id,
-            "source": {"subagent": {"thread_spawn": {
-                "parent_thread_id": parent_id, "depth": 1, "agent_path": "/root/q05-scan-worker",
-            }}},
-        }
-        self._write_scanner_rollout(rollout_path, meta=meta, created_iso=created_iso)
+        day_dir = codex_root / "sessions" / day.strftime("%Y") / day.strftime("%m") / day.strftime("%d")
+        day_dir.mkdir(parents=True)
+        operation_id = "55555555-5555-4555-8555-555555555555"
+        marker = f"CUX_ROTATION_SOURCE_THREAD_ID={SOURCE}\nCUX_ROTATION_OPERATION_ID={operation_id}"
+        subagent_id = "70000000-0000-4000-8000-000000000001"
+        guardian_missing_id = "70000000-0000-4000-8000-000000000002"
+        guardian_rollout_id = "70000000-0000-4000-8000-000000000003"
+        structured_subagent_id = "70000000-0000-4000-8000-000000000004"
+        unknown_source_id = "70000000-0000-4000-8000-000000000005"
+        unknown_dedicated_id = "70000000-0000-4000-8000-000000000006"
+        candidate_id = OTHER
+        subagent_source = json.dumps({"subagent": {"thread_spawn": {
+            "parent_thread_id": SOURCE, "depth": 1, "agent_path": "/root/scanner-worker",
+        }}})
+        guardian_source = json.dumps({"subagent": {"other": "guardian"}})
+        unknown_source = json.dumps({"subagent": {"other": "unrecognized"}})
+        missing_guardian_path = day_dir / f"rollout-{guardian_missing_id}.jsonl"
+        guardian_path = day_dir / f"rollout-{guardian_rollout_id}.jsonl"
+        subagent_path = day_dir / f"rollout-{subagent_id}.jsonl"
+        structured_path = day_dir / f"rollout-{structured_subagent_id}.jsonl"
+        subagent_path.write_text("{malformed service rollout\n", encoding="utf-8")
+        guardian_path.write_text("{malformed guardian rollout\n", encoding="utf-8")
+        structured_path.write_text("{malformed structured subagent rollout\n", encoding="utf-8")
+
+        def row(thread_id, rollout_path, *, source, thread_source, message="", created=True, archived=0):
+            return (
+                thread_id, str(rollout_path), created_at // 1000 if created else None,
+                created_at if created else None, NATIVE_IDENTITY["cwd"], "Scanner source",
+                message, "", archived, PROJECT, source, thread_source,
+            )
+
         db_path = codex_root / "state_5.sqlite"
         connection = sqlite3.connect(db_path)
         try:
             connection.execute(
                 "CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, created_at_ms INTEGER, "
                 "cwd TEXT, title TEXT, first_user_message TEXT, preview TEXT, archived INTEGER, "
-                "project_id TEXT, thread_source TEXT)"
+                "project_id TEXT, source TEXT, thread_source TEXT)"
+            )
+            connection.executemany(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    row(subagent_id, subagent_path, source=json.dumps({"vscode": {}}),
+                        thread_source="subagent", message=marker, created=False, archived=1),
+                    row(guardian_missing_id, missing_guardian_path, source=guardian_source,
+                        thread_source="guardian_review", message=marker),
+                    row(guardian_rollout_id, guardian_path, source=guardian_source,
+                        thread_source="subagent", message=marker),
+                    row(structured_subagent_id, structured_path, source=subagent_source,
+                        thread_source=None, message=marker),
+                    row(unknown_source_id, day_dir / "missing-unknown-source.jsonl",
+                        source=unknown_source, thread_source=None),
+                    row(unknown_dedicated_id, day_dir / "missing-unknown-dedicated.jsonl",
+                        source=subagent_source, thread_source="unknown_source"),
+                    row(candidate_id, day_dir / "candidate.jsonl",
+                        source=guardian_source, thread_source="agent_created_thread", message=marker),
+                ],
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        (codex_root / "session_index.jsonl").write_text("".join(
+            json.dumps({"id": thread_id, "thread_name": SUCCESSOR_TITLE, "updated_at": created_iso}) + "\n"
+            for thread_id in (subagent_id, guardian_missing_id, guardian_rollout_id, structured_subagent_id)
+        ), encoding="utf-8")
+
+        def scan(*, read_guardian_decisions):
+            return handoff._scan_local_creation_evidence(
+                source_id=SOURCE, operation_ids=[operation_id], identity=NATIVE_IDENTITY,
+                successor_title=SUCCESSOR_TITLE, started_at_epoch_ms=started_at,
+                read_guardian_decisions=read_guardian_decisions,
+            )
+
+        with patch.object(handoff, "_codex_data_root", return_value=codex_root):
+            with patch.object(handoff, "_scan_guardian_rollout", side_effect=AssertionError("Guardian rollout must not be read")):
+                skipped = scan(read_guardian_decisions=False)
+            self.assertTrue(skipped["complete"])
+            self.assertEqual(skipped["candidates"], [{"thread_id": candidate_id, "operation_id": operation_id}])
+            self.assertIn(unknown_source_id, skipped["ambiguous_thread_ids"])
+            self.assertIn(unknown_dedicated_id, skipped["ambiguous_thread_ids"])
+            service_ids = {
+                subagent_id, guardian_missing_id, guardian_rollout_id, structured_subagent_id,
+            }
+            evidence_ids = set(skipped["ambiguous_thread_ids"])
+            evidence_ids.update(skipped["index_only_ambiguous_thread_ids"])
+            evidence_ids.update(skipped["migration_target_cwd_thread_ids"])
+            evidence_ids.update(skipped["exact_identity_cwd_thread_ids"])
+            evidence_ids.update(skipped["migration_conflicting_thread_ids"])
+            evidence_ids.update(skipped["foreign_source_thread_ids"])
+            evidence_ids.update(item["thread_id"] for item in skipped["candidates"])
+            evidence_ids.update(item["thread_id"] for item in skipped["superseded_candidates"])
+            self.assertTrue(service_ids.isdisjoint(evidence_ids))
+            self.assertEqual(skipped["confirmed_worker_ids"], [])
+
+            guardian_path.unlink()
+            missing_rollout = scan(read_guardian_decisions=True)
+        self.assertTrue(missing_rollout["complete"])
+        self.assertTrue(missing_rollout["guardian_decision_complete"])
+        self.assertNotIn(guardian_missing_id, missing_rollout["ambiguous_thread_ids"])
+        self.assertNotIn(guardian_missing_id, {item["thread_id"] for item in missing_rollout["candidates"]})
+
+    def test_local_scan_keeps_malformed_guardian_decision_separate_from_candidate_completeness(self):
+        from datetime import date, datetime, timezone
+
+        now_ms = time.time_ns() // 1_000_000
+        started_at = now_ms - 2_000
+        created_at = now_ms - 500
+        created_iso = datetime.fromtimestamp(created_at / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        guardian_id = "80000000-0000-4000-8000-000000000001"
+        codex_root = self.base / "codex-malformed-guardian"
+        day = date.fromtimestamp(started_at / 1000)
+        day_dir = codex_root / "sessions" / day.strftime("%Y") / day.strftime("%m") / day.strftime("%d")
+        guardian_path = day_dir / f"rollout-{guardian_id}.jsonl"
+        self._write_scanner_rollout(guardian_path, meta={
+            "id": guardian_id, "cwd": NATIVE_IDENTITY["cwd"], "project_id": PROJECT,
+            "created_at": created_iso, "title": "Guardian", "thread_source": "guardian_review",
+            "parent_thread_id": SOURCE, "source": {"subagent": {"other": "guardian"}},
+        }, created_iso=created_iso)
+        with guardian_path.open("a", encoding="utf-8") as stream:
+            stream.write("{malformed trailing record\n")
+        db_path = codex_root / "state_5.sqlite"
+        connection = sqlite3.connect(db_path)
+        try:
+            connection.execute(
+                "CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, created_at_ms INTEGER, "
+                "cwd TEXT, title TEXT, first_user_message TEXT, preview TEXT, archived INTEGER, "
+                "project_id TEXT, source TEXT, thread_source TEXT)"
             )
             connection.execute(
-                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (worker_id, str(rollout_path), created_at // 1000, created_at, NATIVE_IDENTITY["cwd"],
-                 "Archived worker", "Worker task", "", 1, None, "subagent"),
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (guardian_id, str(guardian_path), created_at // 1000, created_at, NATIVE_IDENTITY["cwd"],
+                 "Guardian", "", "", 0, PROJECT, json.dumps({"subagent": {"other": "guardian"}}),
+                 "guardian_review"),
             )
             connection.commit()
         finally:
@@ -2605,199 +2726,10 @@ class HandoffTests(unittest.TestCase):
                 started_at_epoch_ms=started_at,
             )
         self.assertTrue(result["complete"])
+        self.assertFalse(result["guardian_decision_complete"])
         self.assertEqual(result["candidates"], [])
         self.assertEqual(result["ambiguous_thread_ids"], [])
-        self.assertEqual(result["confirmed_worker_ids"], [worker_id])
-        self.assertIn("archived_sessions/rollout-<timestamp>-<thread_id>.jsonl", result["source_refs"])
-
-        active_path = codex_root / "sessions" / day.strftime("%Y") / day.strftime("%m") / day.strftime("%d") / f"rollout-{timestamp}-{worker_id}.jsonl"
-        operation_id = "55555555-5555-4555-8555-555555555555"
-        active_marker = (
-            f"<codex_delegation>\n<input>\nCUX_ROTATION_SOURCE_THREAD_ID={SOURCE}\n"
-            f"CUX_ROTATION_OPERATION_ID={operation_id}\n</input>\n</codex_delegation>"
-        )
-        self._write_scanner_rollout(
-            active_path, meta={**meta, "title": "Active rollout"},
-            created_iso=created_iso, create_output=active_marker,
-        )
-        with patch.object(handoff, "_codex_data_root", return_value=codex_root):
-            conflicted = handoff._scan_local_creation_evidence(
-                source_id=SOURCE, operation_ids=[operation_id], identity=NATIVE_IDENTITY,
-                successor_title=SUCCESSOR_TITLE, started_at_epoch_ms=started_at,
-            )
-        self.assertFalse(conflicted["complete"])
-        self.assertEqual(conflicted["candidates"], [])
-        self.assertIn(worker_id, conflicted["ambiguous_thread_ids"])
-        self.assertNotIn(worker_id, conflicted["confirmed_worker_ids"])
-        active_path.unlink()
-
-        for archived_flag, recorded_path in ((1, active_path), (0, rollout_path)):
-            connection = sqlite3.connect(db_path)
-            try:
-                connection.execute(
-                    "UPDATE threads SET archived = ?, rollout_path = ? WHERE id = ?",
-                    (archived_flag, str(recorded_path), worker_id),
-                )
-                connection.commit()
-            finally:
-                connection.close()
-            with patch.object(handoff, "_codex_data_root", return_value=codex_root):
-                rejected = handoff._scan_local_creation_evidence(
-                    source_id=SOURCE, operation_ids=["55555555-5555-4555-8555-555555555555"],
-                    identity=NATIVE_IDENTITY, successor_title=SUCCESSOR_TITLE,
-                    started_at_epoch_ms=started_at,
-                )
-            self.assertFalse(rejected["complete"])
-            self.assertIn(worker_id, rejected["ambiguous_thread_ids"])
-            self.assertNotIn(worker_id, rejected["confirmed_worker_ids"])
-
-    def test_local_scan_confirms_inherited_create_thread_output_for_active_workers(self):
-        from datetime import date, datetime, timezone
-
-        now_ms = time.time_ns() // 1_000_000
-        started_at = now_ms - 2_000
-        parent_created_at = started_at - 500
-        worker_created_at = now_ms - 500
-        parent_iso = datetime.fromtimestamp(parent_created_at / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-        worker_iso = datetime.fromtimestamp(worker_created_at / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-        codex_root = self.base / "codex-inherited-workers"
-        old_operation_id = "66666666-6666-4666-8666-666666666666"
-        active_operation_id = "77777777-7777-4777-8777-777777777777"
-        parent_id = "60000000-0000-4000-8000-000000000001"
-        parent_date = date.fromtimestamp(parent_created_at / 1000)
-        worker_date = date.fromtimestamp(worker_created_at / 1000)
-        parent_timestamp = datetime.fromtimestamp(parent_created_at / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
-        parent_path = codex_root / "sessions" / parent_date.strftime("%Y") / parent_date.strftime("%m") / parent_date.strftime("%d") / f"rollout-{parent_timestamp}-{parent_id}.jsonl"
-        inherited_output = (
-            f"<codex_delegation>\n<input>\nCUX_ROTATION_SOURCE_THREAD_ID={SOURCE}\n"
-            f"CUX_ROTATION_OPERATION_ID={old_operation_id}\n</input>\n</codex_delegation>"
-        )
-        self._write_scanner_rollout(parent_path, meta={
-            "id": parent_id, "cwd": NATIVE_IDENTITY["cwd"], "project_id": None,
-            "created_at": parent_iso, "title": "Parent", "thread_source": "main",
-        }, created_iso=parent_iso, create_output=inherited_output)
-        db_path = codex_root / "state_5.sqlite"
-        connection = sqlite3.connect(db_path)
-        worker_ids = [f"70000000-0000-4000-8000-{value:012x}" for value in range(1, 13)]
-        try:
-            connection.execute(
-                "CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, created_at_ms INTEGER, "
-                "cwd TEXT, title TEXT, first_user_message TEXT, preview TEXT, archived INTEGER, "
-                "project_id TEXT, thread_source TEXT)"
-            )
-            connection.execute(
-                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (parent_id, str(parent_path), parent_created_at // 1000, parent_created_at,
-                 NATIVE_IDENTITY["cwd"], "Parent", "Parent task", "", 0, None, "main"),
-            )
-            for worker_id in worker_ids:
-                timestamp = datetime.fromtimestamp(worker_created_at / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
-                worker_path = codex_root / "sessions" / worker_date.strftime("%Y") / worker_date.strftime("%m") / worker_date.strftime("%d") / f"rollout-{timestamp}-{worker_id}.jsonl"
-                worker_meta = {
-                    "id": worker_id, "cwd": NATIVE_IDENTITY["cwd"], "project_id": None,
-                    "created_at": worker_iso, "title": "Worker", "thread_source": "subagent",
-                    "parent_thread_id": parent_id,
-                    "source": {"subagent": {"thread_spawn": {
-                        "parent_thread_id": parent_id, "depth": 1, "agent_path": "/root/q05-scan-worker",
-                    }}},
-                }
-                self._write_scanner_rollout(
-                    worker_path, meta=worker_meta, created_iso=worker_iso, create_output=inherited_output,
-                )
-                connection.execute(
-                    "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (worker_id, str(worker_path), worker_created_at // 1000, worker_created_at,
-                     NATIVE_IDENTITY["cwd"], "Worker", "Worker task", "", 0, None, "subagent"),
-                )
-            connection.commit()
-        finally:
-            connection.close()
-
-        with patch.object(handoff, "_codex_data_root", return_value=codex_root):
-            result = handoff._scan_local_creation_evidence(
-                source_id=SOURCE, operation_ids=[active_operation_id],
-                identity=NATIVE_IDENTITY, successor_title=SUCCESSOR_TITLE,
-                started_at_epoch_ms=started_at,
-            )
-        self.assertTrue(result["complete"])
-        self.assertEqual(result["candidates"], [])
-        self.assertEqual(result["ambiguous_thread_ids"], [])
-        self.assertEqual(result["confirmed_worker_ids"], worker_ids)
-
-    def test_local_scan_keeps_worker_ambiguous_when_parent_output_mismatches_or_file_is_missing(self):
-        from datetime import date, datetime, timezone
-
-        now_ms = time.time_ns() // 1_000_000
-        started_at = now_ms - 2_000
-        created_at = now_ms - 500
-        parent_created_at = started_at - 500
-        worker_iso = datetime.fromtimestamp(created_at / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-        parent_iso = datetime.fromtimestamp(parent_created_at / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-        timestamp = datetime.fromtimestamp(created_at / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
-        parent_timestamp = datetime.fromtimestamp(parent_created_at / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
-        operation_id = "77777777-7777-4777-8777-777777777777"
-        active_output = (
-            f"<codex_delegation>\n<input>\nCUX_ROTATION_SOURCE_THREAD_ID={SOURCE}\n"
-            f"CUX_ROTATION_OPERATION_ID={operation_id}\n</input>\n</codex_delegation>"
-        )
-        mismatched_output = (
-            f"<codex_delegation>\n<input>\nCUX_ROTATION_SOURCE_THREAD_ID={SOURCE}\n"
-            "CUX_ROTATION_OPERATION_ID=66666666-6666-4666-8666-666666666666\n</input>\n</codex_delegation>"
-        )
-        for case in ("mismatch", "missing"):
-            with self.subTest(case=case):
-                codex_root = self.base / f"codex-inherited-worker-{case}"
-                worker_id = "80000000-0000-4000-8000-000000000001"
-                parent_id = "60000000-0000-4000-8000-000000000001"
-                parent_date = date.fromtimestamp(parent_created_at / 1000)
-                worker_date = date.fromtimestamp(created_at / 1000)
-                parent_path = codex_root / "sessions" / parent_date.strftime("%Y") / parent_date.strftime("%m") / parent_date.strftime("%d") / f"rollout-{parent_timestamp}-{parent_id}.jsonl"
-                worker_path = codex_root / "sessions" / worker_date.strftime("%Y") / worker_date.strftime("%m") / worker_date.strftime("%d") / f"rollout-{timestamp}-{worker_id}.jsonl"
-                if case == "mismatch":
-                    self._write_scanner_rollout(parent_path, meta={
-                        "id": parent_id, "cwd": NATIVE_IDENTITY["cwd"], "project_id": None,
-                        "created_at": parent_iso, "title": "Parent", "thread_source": "main",
-                    }, created_iso=parent_iso, create_output=mismatched_output)
-                self._write_scanner_rollout(worker_path, meta={
-                    "id": worker_id, "cwd": NATIVE_IDENTITY["cwd"], "project_id": None,
-                    "created_at": worker_iso, "title": "Worker", "thread_source": "subagent",
-                    "parent_thread_id": parent_id,
-                    "source": {"subagent": {"thread_spawn": {
-                        "parent_thread_id": parent_id, "depth": 1, "agent_path": "/root/q05-scan-worker",
-                    }}},
-                }, created_iso=worker_iso, create_output=active_output)
-                db_path = codex_root / "state_5.sqlite"
-                connection = sqlite3.connect(db_path)
-                try:
-                    connection.execute(
-                        "CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, created_at_ms INTEGER, "
-                        "cwd TEXT, title TEXT, first_user_message TEXT, preview TEXT, archived INTEGER, "
-                        "project_id TEXT, thread_source TEXT)"
-                    )
-                    connection.execute(
-                        "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (parent_id, str(parent_path), parent_created_at // 1000, parent_created_at,
-                         NATIVE_IDENTITY["cwd"], "Parent", "Parent task", "", 0, None, "main"),
-                    )
-                    connection.execute(
-                        "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (worker_id, str(worker_path), created_at // 1000, created_at,
-                         NATIVE_IDENTITY["cwd"], "Worker", "Worker task", "", 0, None, "subagent"),
-                    )
-                    connection.commit()
-                finally:
-                    connection.close()
-
-                with patch.object(handoff, "_codex_data_root", return_value=codex_root):
-                    result = handoff._scan_local_creation_evidence(
-                        source_id=SOURCE, operation_ids=[operation_id],
-                        identity=NATIVE_IDENTITY, successor_title=SUCCESSOR_TITLE,
-                        started_at_epoch_ms=started_at,
-                    )
-                self.assertFalse(result["complete"])
-                self.assertNotIn(worker_id, {item["thread_id"] for item in result["candidates"]})
-                self.assertIn(worker_id, result["ambiguous_thread_ids"])
-                self.assertNotIn(worker_id, result["confirmed_worker_ids"])
+        self.assertEqual(result["confirmed_worker_ids"], [])
 
     def test_migration_index_title_uses_exact_target_cwd_and_native_candidate(self):
         from datetime import date, datetime, timezone

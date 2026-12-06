@@ -507,6 +507,7 @@ def _merge_local_creation_evidence(scans: list[dict], *, guardian_scan: dict) ->
     confirmed_worker_ids: set[str] = set()
     ambiguous_ids: set[str] = set()
     source_refs = []
+    guardian_decision_complete = True
     for scan in scans:
         for item in scan["candidates"]:
             thread_id = item["thread_id"]
@@ -528,6 +529,9 @@ def _merge_local_creation_evidence(scans: list[dict], *, guardian_scan: dict) ->
         confirmed_worker_ids.update(scan.get("confirmed_worker_ids", []))
         ambiguous_ids.update(scan["ambiguous_thread_ids"])
         source_refs.extend(scan["source_refs"])
+        guardian_decision_complete = (
+            guardian_decision_complete and scan.get("guardian_decision_complete", True) is True
+        )
     ambiguous_ids.update(set(candidates) & set(superseded_candidates))
     ambiguous_ids.update(set(candidates) & foreign_source_ids)
     ambiguous_ids.update(set(superseded_candidates) & foreign_source_ids)
@@ -545,6 +549,7 @@ def _merge_local_creation_evidence(scans: list[dict], *, guardian_scan: dict) ->
         "ambiguous_thread_ids": sorted(ambiguous_ids),
         "foreign_source_thread_ids": sorted(foreign_source_ids),
         "confirmed_worker_ids": sorted(confirmed_worker_ids),
+        "guardian_decision_complete": guardian_decision_complete,
         "superseded_candidates": [
             {"thread_id": thread_id, "operation_id": operation_id}
             for thread_id, operation_id in sorted(superseded_candidates.items())
@@ -930,6 +935,50 @@ def _scan_guardian_rollout(path: Path, *, source_id: str, operation_ids: list[st
     return result
 
 
+def _sqlite_internal_service_kind(source: object, thread_source: object) -> str | None:
+    """Classify only the exact internal SQLite source variants."""
+    if isinstance(thread_source, str) and thread_source == "guardian_review":
+        return "guardian_review"
+    if isinstance(thread_source, str) and thread_source == "subagent":
+        if isinstance(source, str):
+            try:
+                source = json.loads(source)
+            except json.JSONDecodeError:
+                source = None
+        if (isinstance(source, dict) and set(source) == {"subagent"}
+                and isinstance(source["subagent"], dict)
+                and set(source["subagent"]) == {"other"}
+                and source["subagent"].get("other") == "guardian"):
+            return "guardian_review"
+        return "subagent"
+    if thread_source is not None:
+        return None
+    if isinstance(source, str):
+        try:
+            source = json.loads(source)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(source, dict) or set(source) != {"subagent"}:
+        return None
+    subagent = source["subagent"]
+    if not isinstance(subagent, dict):
+        return None
+    if set(subagent) == {"other"} and subagent.get("other") == "guardian":
+        return "guardian_review"
+    if set(subagent) != {"thread_spawn"}:
+        return None
+    spawn = subagent.get("thread_spawn")
+    if (not isinstance(spawn, dict)
+            or not isinstance(spawn.get("parent_thread_id"), str)
+            or not _UUID.fullmatch(spawn["parent_thread_id"])
+            or type(spawn.get("depth")) is not int or spawn["depth"] <= 0
+            or not isinstance(spawn.get("agent_path"), str)
+            or not spawn["agent_path"].startswith("/root/")
+            or len(spawn["agent_path"]) == len("/root/")):
+        return None
+    return "subagent"
+
+
 def _timestamp_ms(value: object) -> int | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         number = int(value)
@@ -975,7 +1024,7 @@ def _codex_data_root() -> Path:
 def _scan_local_creation_evidence(
     *, source_id: str, operation_ids: list[str], identity: dict, successor_title: str,
     started_at_epoch_ms: int, superseded_operation_ids: list[str] | None = None,
-    migration_target_cwd: str | None = None,
+    migration_target_cwd: str | None = None, read_guardian_decisions: bool = True,
 ) -> dict:
     """Read only the local metadata needed to correlate fresh successor sessions."""
     root = _codex_data_root()
@@ -993,10 +1042,10 @@ def _scan_local_creation_evidence(
     exact_identity_cwd_ids: set[str] = set()
     database_identity: dict[str, set[tuple[str | None, str | None]]] = {}
     rollout_identity: dict[str, set[tuple[str | None, str | None]]] = {}
-    sqlite_subagent_records: dict[str, dict[str, object]] = {}
-    confirmed_subagent_ids: set[str] = set()
+    internal_service_kinds: dict[str, str] = {}
     superseded_operation_ids = superseded_operation_ids or []
     guardian_allowed_attempts = []
+    guardian_decision_complete = True
     source_refs = []
     complete = True
 
@@ -1005,59 +1054,6 @@ def _scan_local_creation_evidence(
         cwd_value = cwd if isinstance(cwd, str) and cwd else None
         project_value = project_id if isinstance(project_id, str) and project_id else None
         records.setdefault(thread_id, set()).add((cwd_value, project_value))
-
-    def registered_parent_create_output(parent_thread_id: str, worker_cwd: str,
-                                        worker_project_id: str) -> str | None:
-        if not _UUID.fullmatch(parent_thread_id) or not db_path.is_file():
-            return None
-        try:
-            db_uri = "file:" + quote(db_path.resolve().as_posix(), safe="/:") + "?mode=ro"
-            parent_connection = sqlite3.connect(db_uri, uri=True)
-            try:
-                columns = {row[1] for row in parent_connection.execute("PRAGMA table_info(threads)")}
-                required = {"id", "cwd", "project_id", "rollout_path", "archived"}
-                if not required.issubset(columns):
-                    return None
-                has_thread_source = "thread_source" in columns
-                select_columns = "SELECT id, cwd, project_id, rollout_path, archived"
-                if has_thread_source:
-                    select_columns += ", thread_source"
-                parent_rows = list(parent_connection.execute(
-                    select_columns + " FROM threads WHERE id = ?", (parent_thread_id,),
-                ))
-            finally:
-                parent_connection.close()
-            if len(parent_rows) != 1:
-                return None
-            row = parent_rows[0]
-            if type(row[4]) is not int or row[4] not in {0, 1}:
-                return None
-            parent_cwd = row[1] if isinstance(row[1], str) else ""
-            parent_project_id = row[2] if isinstance(row[2], str) else ""
-            if (not parent_cwd or not _same_windows_path(parent_cwd, worker_cwd)
-                    or not _same_windows_path(parent_cwd, identity["cwd"])
-                    or parent_project_id != worker_project_id
-                    or (parent_project_id and parent_project_id != identity["project_id"])):
-                return None
-            parent_path = _confirmed_rollout_path(
-                root, row[3], parent_thread_id, archived=(row[4] == 1),
-            )
-            if parent_path is None:
-                return None
-            parent_meta, parent_output = _read_rollout_identity(parent_path, parent_thread_id)
-            if not isinstance(parent_meta, dict):
-                return None
-            meta_cwd = parent_meta.get("cwd")
-            meta_project_id = parent_meta.get("project_id")
-            meta_project_id = meta_project_id if isinstance(meta_project_id, str) else ""
-            if (not isinstance(meta_cwd, str) or not _same_windows_path(meta_cwd, parent_cwd)
-                    or meta_project_id != parent_project_id):
-                return None
-            if has_thread_source and parent_meta.get("thread_source") != row[5]:
-                return None
-            return parent_output
-        except (OSError, sqlite3.Error, UnicodeError, json.JSONDecodeError, ValueError):
-            return None
 
     if not db_path.is_file():
         complete = False
@@ -1074,12 +1070,40 @@ def _scan_local_creation_evidence(
                 if not required.issubset(columns):
                     complete = False
                 else:
+                    has_source = "source" in columns
                     has_thread_source = "thread_source" in columns
+                    if has_source or has_thread_source:
+                        source_columns = ["id"]
+                        if has_source:
+                            source_columns.append("source")
+                        if has_thread_source:
+                            source_columns.append("thread_source")
+                        for source_row in connection.execute(
+                                "SELECT " + ", ".join(source_columns) + " FROM threads"):
+                            source_index = 1 if has_source else None
+                            thread_source_index = 2 if has_source else 1
+                            thread_id = source_row[0] if isinstance(source_row[0], str) else ""
+                            kind = _sqlite_internal_service_kind(
+                                source_row[source_index] if source_index is not None else None,
+                                source_row[thread_source_index] if has_thread_source else None,
+                            )
+                            if kind is None:
+                                continue
+                            if not thread_id or thread_id.casefold() == source_id.casefold():
+                                continue
+                            internal_service_kinds[thread_id.casefold()] = kind
+
                     select_columns = (
                         "SELECT id, created_at, created_at_ms, cwd, title, archived, project_id, "
                         "first_user_message, preview, rollout_path"
                     )
+                    source_index = None
+                    if has_source:
+                        source_index = 10
+                        select_columns += ", source"
+                    thread_source_index = None
                     if has_thread_source:
+                        thread_source_index = len(select_columns.split(", ")) - 1
                         select_columns += ", thread_source"
                     rows = connection.execute(
                         select_columns + " FROM threads "
@@ -1088,6 +1112,16 @@ def _scan_local_creation_evidence(
                     )
                     for row in rows:
                         thread_id = row[0] if isinstance(row[0], str) else ""
+                        kind = _sqlite_internal_service_kind(
+                            row[source_index] if source_index is not None else None,
+                            row[thread_source_index] if thread_source_index is not None else None,
+                        )
+                        if kind is not None:
+                            if thread_id and thread_id.casefold() != source_id.casefold():
+                                internal_service_kinds[thread_id.casefold()] = kind
+                            continue
+                        if thread_id and thread_id.casefold() in internal_service_kinds:
+                            continue
                         created_at = _timestamp_ms(row[2] if row[2] is not None else row[1])
                         if not thread_id or created_at is None or created_at < started_at_epoch_ms:
                             complete = False
@@ -1103,18 +1137,6 @@ def _scan_local_creation_evidence(
                         if (migration_target_cwd and cwd
                                 and _same_windows_path(cwd, migration_target_cwd)):
                             explicit_target_cwd_ids.add(thread_id)
-                        if has_thread_source and row[10] == "subagent" and (
-                                not cwd or _same_windows_path(cwd, identity["cwd"])):
-                            archived = bool(row[5]) if type(row[5]) is int and row[5] in {0, 1} else None
-                            sqlite_subagent_records[thread_id] = {
-                                "rollout_path": row[9] if isinstance(row[9], str) else "",
-                                "cwd": cwd,
-                                "project_id": project_id,
-                                "archived": archived,
-                                "unmarked_messages": all(
-                                    _correlation_identity(message) is None for message in (row[7], row[8])
-                                ),
-                            }
                         if cwd and not _same_windows_path(cwd, identity["cwd"]):
                             continue
                         if cwd:
@@ -1145,6 +1167,8 @@ def _scan_local_creation_evidence(
                     thread_id = entry.get("id")
                     title = entry.get("thread_name")
                     if updated is not None and updated >= started_at_epoch_ms and isinstance(thread_id, str):
+                        if thread_id.casefold() in internal_service_kinds:
+                            continue
                         recent_index_ids[thread_id] = title if isinstance(title, str) else ""
                         if thread_id != source_id and title == successor_title:
                             index_ambiguous_ids.add(thread_id)
@@ -1153,7 +1177,6 @@ def _scan_local_creation_evidence(
             complete = False
 
     rollout_paths: set[Path] = set()
-    archived_rollout_ids: dict[Path, str] = {}
     if not sessions_root.is_dir():
         complete = False
     else:
@@ -1174,32 +1197,27 @@ def _scan_local_creation_evidence(
         except OSError:
             complete = False
 
-    for thread_id, sqlite_subagent in sqlite_subagent_records.items():
-        archived = sqlite_subagent.get("archived")
-        if archived is None:
-            complete = False
-            ambiguous_ids.add(thread_id)
-            continue
-        if archived:
-            archived_path = _confirmed_rollout_path(
-                root, sqlite_subagent.get("rollout_path"), thread_id, archived=True,
-            )
-            if archived_path is None:
-                complete = False
-                ambiguous_ids.add(thread_id)
-                continue
-            rollout_paths.add(archived_path)
-            archived_rollout_ids[archived_path] = thread_id
-    if archived_rollout_ids:
-        source_refs.append("archived_sessions/rollout-<timestamp>-<thread_id>.jsonl")
-
     for rollout_path in sorted(rollout_paths, key=str):
-        archive_thread_id = archived_rollout_ids.get(rollout_path)
         try:
-            if (archive_thread_id is None
-                    and int(rollout_path.stat().st_mtime * 1000) < started_at_epoch_ms - 60_000):
+            if int(rollout_path.stat().st_mtime * 1000) < started_at_epoch_ms - 60_000:
                 continue
-            if archive_thread_id is None:
+            filename_thread_id = rollout_path.stem[-36:]
+            internal_kind = (
+                internal_service_kinds.get(filename_thread_id.casefold())
+                if _UUID.fullmatch(filename_thread_id) else None
+            )
+            if internal_kind is not None:
+                if internal_kind == "guardian_review" and read_guardian_decisions:
+                    guardian = _scan_guardian_rollout(
+                        rollout_path, source_id=source_id, operation_ids=operation_ids,
+                        identity=identity, started_at_epoch_ms=started_at_epoch_ms,
+                    )
+                    if guardian["relevant"]:
+                        guardian_allowed_attempts.extend(guardian["allowed_attempts"])
+                        if not guardian["complete"]:
+                            guardian_decision_complete = False
+                continue
+            else:
                 guardian = _scan_guardian_rollout(
                     rollout_path, source_id=source_id, operation_ids=operation_ids,
                     identity=identity, started_at_epoch_ms=started_at_epoch_ms,
@@ -1243,15 +1261,9 @@ def _scan_local_creation_evidence(
                         break
             if meta is None:
                 complete = False
-                if archive_thread_id is not None:
-                    ambiguous_ids.add(archive_thread_id)
                 continue
             thread_id = meta.get("id")
             if not isinstance(thread_id, str) or thread_id == source_id:
-                continue
-            if archive_thread_id is not None and archive_thread_id != thread_id:
-                complete = False
-                ambiguous_ids.add(archive_thread_id)
                 continue
             project_id = meta.get("project_id") if isinstance(meta.get("project_id"), str) else ""
             cwd = meta.get("cwd") if isinstance(meta.get("cwd"), str) else ""
@@ -1274,64 +1286,6 @@ def _scan_local_creation_evidence(
                 continue
             if cwd:
                 exact_identity_cwd_ids.add(thread_id)
-            sqlite_subagent = sqlite_subagent_records.get(thread_id)
-            parent_thread_id = meta.get("parent_thread_id")
-            source = meta.get("source")
-            subagent = source.get("subagent") if isinstance(source, dict) else None
-            thread_spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
-            spawn_parent_id = thread_spawn.get("parent_thread_id") if isinstance(thread_spawn, dict) else None
-            spawn_depth = thread_spawn.get("depth") if isinstance(thread_spawn, dict) else None
-            agent_path = thread_spawn.get("agent_path") if isinstance(thread_spawn, dict) else None
-            db_subagent_path = sqlite_subagent.get("rollout_path", "") if sqlite_subagent else ""
-            same_subagent_rollout = bool(db_subagent_path) and _same_windows_path(
-                db_subagent_path, str(rollout_path),
-            )
-            db_subagent_project = sqlite_subagent.get("project_id") if sqlite_subagent else None
-            db_subagent_project = db_subagent_project if isinstance(db_subagent_project, str) else ""
-            db_subagent_cwd = sqlite_subagent.get("cwd", "") if sqlite_subagent else ""
-            same_subagent_cwd = bool(db_subagent_cwd and cwd) and _same_windows_path(
-                db_subagent_cwd, cwd,
-            )
-            subagent_path_matches = (
-                sqlite_subagent is not None
-                and sqlite_subagent.get("archived") is (archive_thread_id is not None)
-                and _confirmed_rollout_path(
-                    root, db_subagent_path, thread_id, archived=(archive_thread_id is not None),
-                ) == rollout_path.resolve()
-            )
-            subagent_metadata_matches = (
-                sqlite_subagent is not None
-                and subagent_path_matches
-                and same_subagent_rollout
-                and db_subagent_project == project_id
-                and (not db_subagent_project or db_subagent_project == identity["project_id"])
-                and same_subagent_cwd
-                and meta.get("id") == thread_id
-                and meta.get("thread_source") == "subagent"
-                and isinstance(parent_thread_id, str)
-                and _UUID.fullmatch(parent_thread_id)
-                and isinstance(spawn_parent_id, str)
-                and _UUID.fullmatch(spawn_parent_id)
-                and parent_thread_id.casefold() == spawn_parent_id.casefold()
-                and parent_thread_id.casefold() != thread_id.casefold()
-                and type(spawn_depth) is int
-                and spawn_depth > 0
-                and isinstance(agent_path, str)
-                and agent_path.startswith("/root/")
-                and len(agent_path) > len("/root/")
-            )
-            if (subagent_metadata_matches and sqlite_subagent.get("unmarked_messages") is True
-                    and thread_id not in candidates):
-                inherited_identity = _correlation_identity(create_prompt)
-                if inherited_identity is None:
-                    confirmed_subagent_ids.add(thread_id)
-                    continue
-                if (inherited_identity[0] is not None and inherited_identity[1] is not None
-                        and registered_parent_create_output(
-                            parent_thread_id, cwd, db_subagent_project,
-                        ) == create_prompt):
-                    confirmed_subagent_ids.add(thread_id)
-                    continue
             if create_prompt is None:
                 # An incomplete same-project rollout may hide the initial
                 # create_thread output; do not treat it as proven absence.
@@ -1345,15 +1299,6 @@ def _scan_local_creation_evidence(
                 marker_evidence.setdefault(thread_id, set()).add(classification)
         except (OSError, UnicodeError, json.JSONDecodeError):
             complete = False
-            if archive_thread_id is not None:
-                ambiguous_ids.add(archive_thread_id)
-
-    conflicting_archived_worker_ids = {
-        thread_id for thread_id in confirmed_subagent_ids
-        if thread_id in marker_evidence
-        and sqlite_subagent_records.get(thread_id, {}).get("archived") is True
-    }
-    confirmed_subagent_ids.difference_update(conflicting_archived_worker_ids)
 
     for thread_id, evidence in marker_evidence.items():
         if len(evidence) != 1:
@@ -1368,18 +1313,7 @@ def _scan_local_creation_evidence(
             superseded_candidates[thread_id] = value
         else:
             ambiguous_ids.add(thread_id)
-    for thread_id in confirmed_subagent_ids:
-        candidates.pop(thread_id, None)
-        superseded_candidates.pop(thread_id, None)
-        foreign_source_ids.discard(thread_id)
-        ambiguous_ids.discard(thread_id)
-    for thread_id in sqlite_subagent_records.keys() - confirmed_subagent_ids:
-        candidates.pop(thread_id, None)
-        superseded_candidates.pop(thread_id, None)
-        foreign_source_ids.discard(thread_id)
-        ambiguous_ids.add(thread_id)
-        complete = False
-    index_added_ambiguous_ids = index_ambiguous_ids - set(marker_evidence) - confirmed_subagent_ids
+    index_added_ambiguous_ids = index_ambiguous_ids - set(marker_evidence)
     non_index_ambiguous_ids = set(ambiguous_ids) | (unclassified_db_ids - set(marker_evidence))
     migration_conflict_ids = set(database_identity) | set(rollout_identity)
     migration_conflict_ids = {
@@ -1393,7 +1327,7 @@ def _scan_local_creation_evidence(
                for rollout_cwd, _ in rollout_identity[thread_id]):
             migration_conflict_ids.add(thread_id)
     ambiguous_ids.update(index_added_ambiguous_ids)
-    ambiguous_ids.update(unclassified_db_ids - set(marker_evidence) - confirmed_subagent_ids)
+    ambiguous_ids.update(unclassified_db_ids - set(marker_evidence))
     return {
         "complete": complete,
         "observed_at_epoch_ms": time.time_ns() // 1_000_000,
@@ -1405,7 +1339,8 @@ def _scan_local_creation_evidence(
         "exact_identity_cwd_thread_ids": sorted(exact_identity_cwd_ids),
         "migration_conflicting_thread_ids": sorted(migration_conflict_ids),
         "foreign_source_thread_ids": sorted(foreign_source_ids),
-        "confirmed_worker_ids": sorted(confirmed_subagent_ids),
+        "confirmed_worker_ids": [],
+        "guardian_decision_complete": guardian_decision_complete,
         "superseded_candidates": [
             {"thread_id": thread_id, "operation_id": operation_id}
             for thread_id, operation_id in sorted(superseded_candidates.items())
@@ -1769,6 +1704,7 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
             started_at_epoch_ms=first_started,
             superseded_operation_ids=superseded_operation_ids,
             migration_target_cwd=migration["successor_cwd"],
+            read_guardian_decisions=(attempt_number == 1),
         )
         target_identity = {**identity, "cwd": migration["successor_cwd"]}
         target_local = _scan_local_creation_evidence(
@@ -1778,6 +1714,7 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
             successor_title=receipt["successor_title"],
             started_at_epoch_ms=first_started,
             superseded_operation_ids=superseded_operation_ids,
+            read_guardian_decisions=(attempt_number == 1),
         )
         target_candidates = {
             item["thread_id"]: item["operation_id"] for item in target_local["candidates"]
@@ -1812,6 +1749,7 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
             successor_title=receipt["successor_title"],
             started_at_epoch_ms=first_started,
             superseded_operation_ids=superseded_operation_ids,
+            read_guardian_decisions=(attempt_number == 1),
         )
         proof_scans = [(local, identity["cwd"])]
     archived_project_proof = _verified_archived_attempt1_project_proof(
@@ -1883,6 +1821,10 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
             result = "successor_found"
             canonical = native_ids[0]
         elif not native_ids and not local_ids:
+            if attempt_number == 1 and local.get("guardian_decision_complete") is False:
+                return {"status": "reconciliation_incomplete", "stop_to_human": False,
+                        "retry_action": "reconcile_creation",
+                        "reason": "relevant Guardian decision evidence is incomplete"}
             guardian_in_flight = _fresh_guardian_allow(
                 local, source_id=receipt["source_thread_id"], project_id=receipt["project_id"],
                 operation_id=attempt["operation_id"], started_at_epoch_ms=attempt["started_at_epoch_ms"],
@@ -2208,6 +2150,7 @@ def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[
             source_id=receipt["source_thread_id"], operation_ids=operation_ids, identity=identity,
             successor_title=receipt["successor_title"], started_at_epoch_ms=first_started,
             superseded_operation_ids=superseded_operation_ids,
+            read_guardian_decisions=False,
         )
         proof_scans = [(local, identity["cwd"])]
     else:
@@ -2216,12 +2159,14 @@ def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[
             successor_title=receipt["successor_title"], started_at_epoch_ms=first_started,
             superseded_operation_ids=superseded_operation_ids,
             migration_target_cwd=cwd_migration["successor_cwd"],
+            read_guardian_decisions=False,
         )
         target_identity = {**identity, "cwd": cwd_migration["successor_cwd"]}
         target_local = _scan_local_creation_evidence(
             source_id=receipt["source_thread_id"], operation_ids=operation_ids, identity=target_identity,
             successor_title=receipt["successor_title"], started_at_epoch_ms=first_started,
             superseded_operation_ids=superseded_operation_ids,
+            read_guardian_decisions=False,
         )
         target_candidates = {
             item["thread_id"]: item["operation_id"] for item in target_local["candidates"]
@@ -3263,6 +3208,8 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 )
                 if not fresh_local["complete"] or fresh_local["candidates"] or fresh_local["ambiguous_thread_ids"]:
                     raise HandoffError("fresh local creation evidence requires reconciliation before retry")
+                if fresh_local.get("guardian_decision_complete") is False:
+                    raise HandoffError("relevant Guardian decision evidence is incomplete; retry is blocked")
                 if _fresh_guardian_allow(
                     fresh_local, source_id=source_id, project_id=receipt["project_id"],
                     operation_id=previous_operation_id,
@@ -3522,6 +3469,8 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             )
             if not fresh_local["complete"] or fresh_local["candidates"] or fresh_local["ambiguous_thread_ids"]:
                 raise HandoffError("fresh local creation evidence requires reconciliation before retry")
+            if fresh_local.get("guardian_decision_complete") is False:
+                raise HandoffError("relevant Guardian decision evidence is incomplete; retry is blocked")
             if _fresh_guardian_allow(
                 fresh_local, source_id=source_id, project_id=receipt["project_id"],
                 operation_id=receipt["operation_id"], started_at_epoch_ms=attempts[0]["started_at_epoch_ms"],
