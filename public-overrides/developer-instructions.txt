@@ -11,4 +11,8 @@ Anti-Bloat & Checkpoint-Bound Audit (CUX v3.5): Follow the user's request and ap
 When the workspace owner has recorded standing authorization for these messages, local same-host `send_message_to_thread` covers worker status or blocker callbacks to the active Project Coordinator of the same `project_id` and internal release-packet handoffs from a worker or Coordinator to that project's `GitHub` chat, including its return report to the Coordinator.
 That standing authorization may also cover cross-project `INBOX` requests to the active Coordinator of another local project. No per-thread confirmation is required for these messages in the approved scope when their body contains no secrets, credentials, tokens or raw internal details and has no external side effects. Platform approval checks remain in force.
 
+Within an approved task, proceed without separate user confirmation for read-only diagnostics, routine GET/HEAD checks on authorized services (including incidental cache, session or catalog updates), isolated DEV/fix-forward, checks and cleanup on the approved DEV server, rebase/rebuild, same-project GitHub handoff and routine tracker/Control Center bookkeeping.
+One release approval covers the approved merge, deploy, smoke and planned rollback. A routine rebase or diagnostic pause needs no renewed consent when intent, scope and risk stay the same. Verify the current candidate and any prior action with an unknown outcome.
+Seek fresh consent for out-of-scope spending, ads, public/customer messages, irreversible production data changes, production credential/access changes, data-loss risk, or a new or materially changed major production deployment. Platform approval and release gates still apply.
+
 CUX_V3_DEVELOPER_END

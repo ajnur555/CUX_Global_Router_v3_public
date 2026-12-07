@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-07T15:04:47+03:00",
+  "generated_at": "2026-12-07T21:35:07+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -196,8 +196,8 @@
     },
     {
       "path": "cux-v3/policies/EXECUTION_APPROVALS.md",
-      "sha256": "634ca626f2c570a161afe1c4b07260bee60c7341f435a0d28c5cbaa8c63cbaae",
-      "size": 8285
+      "sha256": "4b8172c3cc1f8b4592ee9e7dea33e397d86af4ff4d4af175250e96c70cf3a05e",
+      "size": 11613
     },
     {
       "path": "cux-v3/policies/EXTERNAL_BROWSER.md",
@@ -221,8 +221,8 @@
     },
     {
       "path": "cux-v3/policies/PROCESS_LIFECYCLE.md",
-      "sha256": "85fdd0da275d10bbe24a44796e07dd53cc8a9be0461ba54af9cfb662685b6001",
-      "size": 58252
+      "sha256": "6f39135787484a48e7eb176221343701471755e3d1aea8924ee722a2729b0fa8",
+      "size": 58428
     },
     {
       "path": "cux-v3/policies/QUALITY_LOG.md",
@@ -231,8 +231,8 @@
     },
     {
       "path": "cux-v3/policies/ROUTING.md",
-      "sha256": "6b3e55cea4d5196d6895d7cc49ced8d13bd7d089f40eaf047e8b3f9bbb364a9b",
-      "size": 30246
+      "sha256": "e19f25699088620b3c75049e13a029ed4b9d8cc3c6e0631d0c26f8a6e93e3b86",
+      "size": 31413
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
@@ -391,8 +391,8 @@
     },
     {
       "path": "developer-instructions.txt",
-      "sha256": "77adf7cdd08700afd8caa87836cee534d22a612e898c70b736485ae805835bcb",
-      "size": 6179
+      "sha256": "b3afd89ab1752c9772b2c9958a6e19ebeb9f4ad15dc9dedc95e13416f5786498",
+      "size": 7087
     },
     {
       "path": "portable-skills/antigravity-route/SKILL.md",
