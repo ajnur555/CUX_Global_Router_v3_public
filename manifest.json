@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-07T03:32:37+03:00",
+  "generated_at": "2026-12-07T15:04:47+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -231,8 +231,8 @@
     },
     {
       "path": "cux-v3/policies/ROUTING.md",
-      "sha256": "2db83ff48f0f65adea708c2f0b9a0546fb63f89156beadd16252032b37bda7e5",
-      "size": 29176
+      "sha256": "6b3e55cea4d5196d6895d7cc49ced8d13bd7d089f40eaf047e8b3f9bbb364a9b",
+      "size": 30246
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
@@ -391,8 +391,8 @@
     },
     {
       "path": "developer-instructions.txt",
-      "sha256": "c8cb01ce0908d58d70281a3b65bf23d99fa34217d94de698fa5606ffa2338eb2",
-      "size": 5445
+      "sha256": "77adf7cdd08700afd8caa87836cee534d22a612e898c70b736485ae805835bcb",
+      "size": 6179
     },
     {
       "path": "portable-skills/antigravity-route/SKILL.md",
