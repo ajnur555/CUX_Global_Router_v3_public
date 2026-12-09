@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-09T09:42:33+03:00",
+  "generated_at": "2026-12-09T23:21:05+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -196,8 +196,8 @@
     },
     {
       "path": "cux-v3/policies/EXECUTION_APPROVALS.md",
-      "sha256": "f57b7cccc798cf445c1d7516c56c34588231432a694080fbbc51c3ce0332b623",
-      "size": 13013
+      "sha256": "14f2bb16f79809defd7e82068571714bd708a1ab66df4eea2528cb66e844fc05",
+      "size": 17293
     },
     {
       "path": "cux-v3/policies/EXTERNAL_BROWSER.md",
@@ -231,13 +231,13 @@
     },
     {
       "path": "cux-v3/policies/ROUTING.md",
-      "sha256": "668711d769361f803920290786528ebd87ed37bc88b2f55c568471aaa0b5664c",
-      "size": 33978
+      "sha256": "75d5fceb0c64e7bede3459e9df5ce8b8f1638eeff9fc9ead182bfdf4f7fd3b22",
+      "size": 37313
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
-      "sha256": "9bcdd6ee69adb30d22994251fffcd93c5335dfcfa46c97f64e341240cdf25f01",
-      "size": 5250
+      "sha256": "be6eaf56c0ae472c2b1263a3e060cad71d1c96757aec3e05df9f4ddaf848671e",
+      "size": 6522
     },
     {
       "path": "cux-v3/policies/VECTOR_PDF_QA.md",
