@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-10T10:48:44+03:00",
+  "generated_at": "2026-12-10T11:35:20+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -16,8 +16,8 @@
     },
     {
       "path": "AGENTS.md",
-      "sha256": "0a52b15f120a3f7c1e0077f9418b49333269acc8e498bee77990175e70c8910b",
-      "size": 8421
+      "sha256": "8a8521bd169ebd3d6ad02cc4f68b89564d6418e4121ea5cc6019905cbcf83902",
+      "size": 8910
     },
     {
       "path": "INSTALL.md",
@@ -171,8 +171,8 @@
     },
     {
       "path": "cux-v3/policies/AUDITS.md",
-      "sha256": "3d41092803b8537bbc551524fb06fee41bbf512f1feeb594341d0441f873e16f",
-      "size": 6324
+      "sha256": "26321925aa47508f63675ffdc21efbbaa1644e828ce78e8f8101fe483084bd81",
+      "size": 7392
     },
     {
       "path": "cux-v3/policies/BLOCKERS_AND_ESCALATION.md",
@@ -231,13 +231,13 @@
     },
     {
       "path": "cux-v3/policies/ROUTING.md",
-      "sha256": "527757725f4e166c112990f5b28bddb1febe40069291b09382efc9a976999898",
-      "size": 40140
+      "sha256": "efb3e21585dfdc180300cd645c9270a598ae6906eaecbc8ce9c6d220e5a37f06",
+      "size": 43090
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
-      "sha256": "be6eaf56c0ae472c2b1263a3e060cad71d1c96757aec3e05df9f4ddaf848671e",
-      "size": 6522
+      "sha256": "b80b61f34614c7579f9cd2de7055e465c01740b02e1660a353eae41c28b4eeec",
+      "size": 8073
     },
     {
       "path": "cux-v3/policies/VECTOR_PDF_QA.md",
