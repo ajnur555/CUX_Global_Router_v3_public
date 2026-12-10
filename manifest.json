@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-10T10:21:26+03:00",
+  "generated_at": "2026-12-10T10:48:44+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -231,8 +231,8 @@
     },
     {
       "path": "cux-v3/policies/ROUTING.md",
-      "sha256": "fa41f6ce4cf8414e01efa644b9b69b6f6ade6c7ad1cdc1ef00dbcb07c6cfa437",
-      "size": 38249
+      "sha256": "527757725f4e166c112990f5b28bddb1febe40069291b09382efc9a976999898",
+      "size": 40140
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
