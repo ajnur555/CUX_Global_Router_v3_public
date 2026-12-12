@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-11T10:18:55+03:00",
+  "generated_at": "2026-12-12T21:43:05+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -16,8 +16,8 @@
     },
     {
       "path": "AGENTS.md",
-      "sha256": "8a8521bd169ebd3d6ad02cc4f68b89564d6418e4121ea5cc6019905cbcf83902",
-      "size": 8910
+      "sha256": "cce55c370934c1cf9794fa597776bcbf9edbe9d51df79110558e00ef44458239",
+      "size": 9563
     },
     {
       "path": "INSTALL.md",
