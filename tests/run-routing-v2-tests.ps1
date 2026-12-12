@@ -61,6 +61,39 @@ foreach ($class in @('simple','standard','complex','critical')) {
 Assert-True ('cux_v3_sol_max_coordinator' -notin @(Get-CuxAllowedCoordinatorProfiles complex @('high_risk'))) 'Noncritical Max accepted'
 Assert-Rejected { Assert-CuxAstraApproval 'cux_v3_astra_high_coordinator' 'complex' @() } 'Astra approval bypass'
 Assert-Rejected { Assert-CuxAstraApproval 'cux_v3_astra_max_coordinator' 'complex' @('astra_escalation_approved=cux_v3_astra_max_coordinator; reason=test') } 'Noncritical Astra Max'
+$persistentCoordinator = 'cux_v3_astra_persistent_coordinator'
+$previousDefault = @('adequate_current_main','cux_v3_sol_medium_coordinator','cux_v3_sol_high_coordinator','cux_v3_sol_xhigh_coordinator')
+foreach ($common in @('scripts/Cux.Common.ps1','cux-v3/tools/Cux.Common.ps1')) {
+    $result = & {
+        param($commonPath, $profile)
+        . $commonPath
+        $approval = Assert-CuxAstraApproval $profile 'complex' @("astra_escalation_approved=$profile; reason=task-specific")
+        [pscustomobject]@{
+            defaultSimple = @(Get-CuxAllowedCoordinatorProfiles 'simple' @())
+            defaultStandard = @(Get-CuxAllowedCoordinatorProfiles 'standard' @())
+            simpleLong = @(Get-CuxAllowedCoordinatorProfiles 'simple' @('long'))
+            standardLong = @(Get-CuxAllowedCoordinatorProfiles 'standard' @('long'))
+            complexNoLong = @(Get-CuxAllowedCoordinatorProfiles 'complex' @())
+            criticalNoLong = @(Get-CuxAllowedCoordinatorProfiles 'critical' @())
+            complexLong = @(Get-CuxAllowedCoordinatorProfiles 'complex' @('long'))
+            criticalLong = @(Get-CuxAllowedCoordinatorProfiles 'critical' @('long'))
+            approval = $approval
+        }
+    } (Join-Path $root $common) $persistentCoordinator
+    Assert-True (($result.defaultSimple -join '|') -ceq ($previousDefault -join '|')) "Default coordinator profiles changed: $common"
+    Assert-True (($result.defaultStandard -join '|') -ceq ($previousDefault -join '|')) "Default standard coordinator profiles changed: $common"
+    Assert-True ($persistentCoordinator -notin $result.simpleLong) "Persistent coordinator admitted for simple + long: $common"
+    Assert-True ($persistentCoordinator -notin $result.standardLong) "Persistent coordinator admitted for standard + long: $common"
+    Assert-True ($persistentCoordinator -notin $result.complexNoLong) "Persistent coordinator admitted for complex without long: $common"
+    Assert-True ($persistentCoordinator -notin $result.criticalNoLong) "Persistent coordinator admitted for critical without long: $common"
+    Assert-True ($persistentCoordinator -in $result.complexLong) "Persistent coordinator rejected for complex + long: $common"
+    Assert-True ($persistentCoordinator -in $result.criticalLong) "Persistent coordinator rejected for critical + long: $common"
+    Assert-True ($result.approval.required -and $result.approval.approved -and $result.approval.profile -eq $persistentCoordinator) "Valid current-role approval rejected: $common"
+    . (Join-Path $root $common)
+    Assert-Rejected { Assert-CuxAstraApproval $persistentCoordinator 'complex' @() } "Missing persistent coordinator approval accepted: $common"
+    Assert-Rejected { Assert-CuxAstraApproval $persistentCoordinator 'complex' @("astra_escalation_approved=$persistentCoordinator; reason=first", "astra_escalation_approved=$persistentCoordinator; reason=duplicate") } "Duplicate persistent coordinator approval accepted: $common"
+    Assert-Rejected { Assert-CuxAstraApproval $persistentCoordinator 'complex' @('astra_escalation_approved=cux_v3_astra_high_coordinator; reason=unrelated') } "Unrelated coordinator approval accepted: $common"
+}
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('cux-routing-v2-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $temp
 try {

@@ -166,6 +166,19 @@ class LaunchTests(unittest.TestCase):
                 result = launch.validate_agent_profile(path.stem, 'gpt-6-luna', 'max')
                 self.assertEqual(result['effort'], 'max')
 
+    def test_astra_persistent_profiles_require_persistent_effort(self):
+        profile_root = Path(__file__).resolve().parents[1] / 'agents'
+        for name in ('cux_v3_astra_persistent_coordinator', 'cux_v3_astra_persistent_capability_worker'):
+            with self.subTest(profile=name):
+                profile = tomllib.loads((profile_root / (name + '.toml')).read_text(encoding='utf-8'))
+                self.assertEqual(profile['name'], name)
+                self.assertEqual(profile['model'], 'gpt-6.3-astra')
+                self.assertEqual(profile['model_reasoning_effort'], 'persistent')
+                validated = launch.validate_agent_profile(name, 'gpt-6.3-astra', 'persistent')
+                self.assertEqual(validated['effort'], 'persistent')
+                with self.assertRaisesRegex(launch.RequestError, 'requested model/effort does not match declared profile'):
+                    launch.validate_agent_profile(name, 'gpt-6.3-astra', 'high')
+
     def test_future_luna_profile_with_nonmax_effort_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

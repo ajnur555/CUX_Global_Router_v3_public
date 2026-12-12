@@ -195,8 +195,8 @@ def _tracked_source_files(source: Path) -> list[tuple[str, str]]:
         result.append((relative, mode))
 
     agent_profiles = [path for path, _ in result if path.startswith("agents/") and path.endswith(".toml")]
-    if len(agent_profiles) != 25:
-        raise BuildError("Expected exactly 25 tracked agent TOML profiles")
+    if len(agent_profiles) != 27:
+        raise BuildError("Expected exactly 27 tracked agent TOML profiles")
     if not result:
         raise BuildError("The source allowlist is empty")
     return sorted(result)

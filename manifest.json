@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-13T00:55:48+03:00",
+  "generated_at": "2026-12-13T01:58:11+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -78,6 +78,16 @@
       "path": "agents/cux_v3_astra_medium_coordinator.toml",
       "sha256": "7263126ae051b958323833504f8d0ab639579c8c2ba79cdf92566e1ea515e5fd",
       "size": 1597
+    },
+    {
+      "path": "agents/cux_v3_astra_persistent_capability_worker.toml",
+      "sha256": "257baf095c67e6e4df5bab974eed20f221c0cdea69d08ad046433bb038647093",
+      "size": 1308
+    },
+    {
+      "path": "agents/cux_v3_astra_persistent_coordinator.toml",
+      "sha256": "383f95941b1189b491cb2a1ff1f6d20a04fb827a8feea0807e18b6891430abe7",
+      "size": 1474
     },
     {
       "path": "agents/cux_v3_astra_xhigh_capability_worker.toml",
@@ -231,8 +241,8 @@
     },
     {
       "path": "cux-v3/policies/ROUTING.md",
-      "sha256": "a6aeeae0b6e5b0a1165fcdf6d172d836a318b55a56965d10ceee70e40cd3e39c",
-      "size": 46500
+      "sha256": "ff149167c3716e0298318f58572ba49bf4e5a27fb2d76185b7deda664cc37477",
+      "size": 46868
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
@@ -246,8 +256,8 @@
     },
     {
       "path": "cux-v3/registry.json",
-      "sha256": "65d9bdafaa39f00cc79618c0d663aef4183f5d8b270e09a3ca92df3308ad8bed",
-      "size": 24560
+      "sha256": "2d901e52d4a5966e1193a28533c4e96a20b5c4979ede113cde1a643b342d8ac9",
+      "size": 25027
     },
     {
       "path": "cux-v3/schemas/antigravity-route.schema.json",
@@ -306,8 +316,8 @@
     },
     {
       "path": "cux-v3/tools/Cux.Common.ps1",
-      "sha256": "73b580481e951bf33cdbde00a2261b603fcc9ec65134f55c618c5065d8f56be7",
-      "size": 22428
+      "sha256": "caef43e233ec29d53fd6d3008562e7d5138d2fa4162d928cdf69dc68c9827e37",
+      "size": 22804
     },
     {
       "path": "cux-v3/tools/Cux.ProviderScheduler.psm1",
@@ -421,8 +431,8 @@
     },
     {
       "path": "scripts/Cux.Common.ps1",
-      "sha256": "60f418948be8990ff27e464f581038c199c8c3f3c8c970a490581cb815c3d69a",
-      "size": 24363
+      "sha256": "72ec71db842a2536dc812c497ebedb12141b2cbe002b504359be5314e4cbfa26",
+      "size": 24739
     },
     {
       "path": "scripts/build-manifest.ps1",
@@ -431,7 +441,7 @@
     },
     {
       "path": "scripts/build-public-export.py",
-      "sha256": "17f5abc2a81d3203e49f308c95345d8acebe80eb80f4730e7b4150b622d6e47e",
+      "sha256": "191f62558b624c931e1c2863e5df6efea7bb7d4f86c9136a771dd98829d01ecc",
       "size": 21454
     },
     {
@@ -516,8 +526,8 @@
     },
     {
       "path": "tests/check-routing-v2.py",
-      "sha256": "d241c3a5507aedd2e3e26f377f89060cb1d32f5031c797b00c2605a2ef4f0cec",
-      "size": 22518
+      "sha256": "5085861ff0f0a640af9b0821d6566d0483c6e0559dac0ae5956f77fd280d0c6e",
+      "size": 22938
     },
     {
       "path": "tests/fixtures/AGENTS.md",
@@ -596,8 +606,8 @@
     },
     {
       "path": "tests/run-routing-v2-tests.ps1",
-      "sha256": "369b7d15502f31187c3c1b28c9d68f80713d3bcba98ee1d6f9e94a4c856392d2",
-      "size": 8620
+      "sha256": "934002dc2c0ad2fffc3c2836879f158dad34579d90361726dea2be961593eda5",
+      "size": 11808
     },
     {
       "path": "tests/test_cux_artifacts.py",
@@ -611,8 +621,8 @@
     },
     {
       "path": "tests/test_cux_launch.py",
-      "sha256": "8737b29f074399a3511821a51a8e7843eecf3c833f14387beb9d9d84eaf00984",
-      "size": 16775
+      "sha256": "edd40e3332af22ba83030b7facc67d21aca055106ddc518be7b37358322e83d8",
+      "size": 17746
     },
     {
       "path": "tests/test_cux_macos.py",

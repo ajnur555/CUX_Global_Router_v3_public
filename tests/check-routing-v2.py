@@ -24,7 +24,7 @@ assert execution['main_stops_own_agent_at_cap'] is True
 assert execution['new_work_after_cap_allowed'] is False
 assert execution['native_hard_interception_claimed'] is False
 profiles = list((root / 'agents').glob('*.toml'))
-assert len(profiles) == 25, 'Public snapshot must contain exactly 25 agent profiles'
+assert len(profiles) == 27, 'Public snapshot must contain exactly 27 agent profiles'
 for path in profiles:
     profile = tomllib.loads(path.read_text(encoding='utf-8-sig'))
     assert not profile['model'].startswith('gpt-5'), path.name
@@ -47,6 +47,12 @@ assert medium['model'] == registry['profiles']['cux_v3_sol_medium_coordinator'][
 assert medium['model_reasoning_effort'] == 'medium'
 luna = tomllib.loads((root / 'agents/cux_v3_luna_max_code_worker.toml').read_text(encoding='utf-8'))
 assert luna['model'] == 'gpt-6-luna' and luna['model_reasoning_effort'] == 'max'
+for name in ('cux_v3_astra_persistent_coordinator', 'cux_v3_astra_persistent_capability_worker'):
+    profile = tomllib.loads((root / f'agents/{name}.toml').read_text(encoding='utf-8'))
+    registered = registry['profiles'][name]
+    assert profile['name'] == name
+    assert profile['model'] == registered['model'] == 'gpt-6.3-astra'
+    assert profile['model_reasoning_effort'] == registered['effort'] == 'persistent'
 agents = (root / 'AGENTS.md').read_text(encoding='utf-8')
 assert agents.count('<!-- BEGIN CUX_GLOBAL_POLICY_V3 -->') == 1
 assert agents.count('<!-- END CUX_GLOBAL_POLICY_V3 -->') == 1

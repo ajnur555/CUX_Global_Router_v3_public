@@ -82,6 +82,14 @@
       ],
       "availability": "host_schema_confirmed"
     },
+    "cux_v3_astra_persistent_coordinator": {
+      "model": "gpt-6.3-astra",
+      "effort": "persistent",
+      "capabilities": [
+        "coordination"
+      ],
+      "availability": "host_schema_confirmed_pending_profile_smoke"
+    },
     "cux_v3_luna_medium_worker": {
       "model": "gpt-6-luna",
       "effort": "max",
@@ -162,6 +170,14 @@
     "cux_v3_astra_max_capability_worker": {
       "model": "gpt-6.3-astra",
       "effort": "max",
+      "capabilities": [
+        "capability_worker"
+      ],
+      "availability": "tool_capability_pending"
+    },
+    "cux_v3_astra_persistent_capability_worker": {
+      "model": "gpt-6.3-astra",
+      "effort": "persistent",
       "capabilities": [
         "capability_worker"
       ],
