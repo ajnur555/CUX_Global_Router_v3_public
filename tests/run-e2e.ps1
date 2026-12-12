@@ -252,7 +252,7 @@ $astraWithoutApproval = Get-CuxUtf8Text $usedExternalPath | ConvertFrom-Json
 $astraWithoutApproval.base_class = 'complex'
 $astraWithoutApproval.task_flags = @('ambiguous')
 $astraWithoutApproval.coordinator.profile = 'cux_v3_astra_high_coordinator'
-$astraWithoutApproval.coordinator.model = 'gpt-6.2-astra'
+$astraWithoutApproval.coordinator.model = 'gpt-6.3-astra'
 $astraWithoutApproval.coordinator.effort = 'high'
 $astraWithoutApprovalPath = Join-Path $testBase 'task-state.astra-without-approval.json'
 Write-CuxAtomicText $astraWithoutApprovalPath (($astraWithoutApproval | ConvertTo-Json -Depth 10) + "`n")
@@ -268,7 +268,7 @@ if (-not $astraWithApprovalResult.astra_approval_required -or -not $astraWithApp
 $astraMaxOutsideCritical = Get-CuxUtf8Text $astraWithApprovalPath | ConvertFrom-Json
 $astraMaxOutsideCritical.coordinator.profile = 'cux_v3_astra_max_coordinator'
 $astraMaxOutsideCritical.coordinator.effort = 'max'
-$astraMaxOutsideCritical.approvals_scope = @('astra_escalation_approved=cux_v3_astra_max_coordinator; reason=user explicitly approved but class is not critical')
+$astraMaxOutsideCritical.approvals_scope = @('astra_escalation_approved=cux_v3_astra_max_coordinator; reason=user explicitly approved but class is not critical','external_route_approved=antigravity_cli; reason=user requested current task provider')
 $astraMaxOutsideCriticalPath = Join-Path $testBase 'task-state.astra-max-outside-critical.json'
 Write-CuxAtomicText $astraMaxOutsideCriticalPath (($astraMaxOutsideCritical | ConvertTo-Json -Depth 10) + "`n")
 $astraMaxOutsideCriticalRefused = $false
@@ -382,7 +382,7 @@ try {
     if ($installedAgents -notmatch 'USER_SENTINEL_BEFORE' -or $installedAgents -notmatch 'USER_SENTINEL_AFTER') { throw 'Unmanaged AGENTS text was not preserved' }
     $installedConfig = Get-CuxUtf8Text (Join-Path $testHome 'config.toml')
     if ($installedConfig -match 'credential collection are forbidden|never request passwords' -or $installedConfig -notmatch 'deterministic local helper' -or $installedConfig -notmatch 'send it to external AI') { throw 'Installed config does not preserve the narrow local-only credential rule' }
-    if ($installedAgents -notmatch 'локально использовать секрет' -or $installedAgents -notmatch 'Не передавай секрет внешним AI') { throw 'Installed global policy lost local credential scope or external-AI exclusion' }
+    if ($installedAgents -notmatch 'Внешние AI используются только при прямом выборе пользователя для данной задачи' -or $installedAgents -notmatch 'секреты, cookies и session data им не передаются') { throw 'Installed public global policy lost external-AI approval or credential boundary' }
     if (Test-Path -LiteralPath (Join-Path $testHome 'agents\cux_v3_terra_medium_browser_operator.toml')) { throw 'Retired browser operator profile remains after install' }
     $installedAgySkillWrapper = Get-CuxUtf8Text (Join-Path $testHome 'skills\antigravity-route\scripts\invoke-antigravity.ps1')
     if ($installedAgySkillWrapper -match "'--effort', 'low'" -or $installedAgySkillWrapper -notmatch 'effectiveEffort') { throw 'Installed Antigravity skill wrapper remains stale' }
@@ -450,7 +450,7 @@ try {
 
     $firstRouting = $null
     for ($i = 0; $i -lt 10; $i++) {
-        $record = & $routingScript -TaskSignature 'e2e.compare' -BaseClass complex -CoordinatorProfile cux_v3_sol_xhigh_coordinator -Outcome success -Attempts 1 -TestsPassed:$true -ReworkCount 0 -RegressionCount 0 -QualityScore 3 | ConvertFrom-Json
+        $record = & $routingScript -TaskSignature 'e2e.compare' -BaseClass complex -CoordinatorProfile cux_v3_sol_medium_coordinator -Outcome success -Attempts 1 -TestsPassed:$true -ReworkCount 0 -RegressionCount 0 -QualityScore 3 | ConvertFrom-Json
         if (-not $firstRouting) { $firstRouting = $record }
     }
     for ($i = 0; $i -lt 9; $i++) {
@@ -734,7 +734,7 @@ if ($prompt -notmatch 'Final-output repair' -or $prompt -notmatch 'Read-only acc
 
     # Regression tests: path-escape, filesystem roots, user profile, and CODEX_HOME rejection
     $fsRootRefused = $false
-    try { & (Join-Path $runtimeProjectRoot 'cux-v3\tools\invoke-antigravity.ps1') -Model 'gemini-3.8-flash-medium' -Effort 'medium' -Prompt 'Test fs root' -ApprovedWorkspace 'C:\' -ProjectSourceAccessApproved | Out-Null } catch { $fsRootRefused = $_.Exception.Message -match 'filesystem root' }
+    try { & (Join-Path $runtimeProjectRoot 'cux-v3\tools\invoke-antigravity.ps1') -Model 'gemini-3.8-flash-medium' -Effort 'medium' -Prompt 'Test fs root' -ApprovedWorkspace ([IO.Path]::GetPathRoot($runtimeProjectRoot)) -ProjectSourceAccessApproved | Out-Null } catch { $fsRootRefused = $_.Exception.Message -match 'filesystem root' }
     if (-not $fsRootRefused) { throw 'Filesystem root as ApprovedWorkspace was not refused' }
 
     $userProfileRefused = $false
@@ -1116,7 +1116,7 @@ if ($prompt -notmatch 'Final-output repair' -or $prompt -notmatch 'Read-only acc
     if ($antigravityWrapper -notmatch "error_code\s*=\s*'unsuccessful_status'" -or $antigravityWrapper -notmatch 'errorTail' -or $antigravityWrapper -notmatch 'responseTail' -or $antigravityWrapper -notmatch 'deniedActionKinds') { throw 'Antigravity wrapper does not return compact diagnostic JSON for unsuccessful status' }
     if ($antigravitySkillWrapper -notmatch 'ExecuteChanges' -or $antigravitySkillWrapper -notmatch 'ApprovedWorkspace') { throw 'Portable Antigravity wrapper does not forward ExecuteChanges and ApprovedWorkspace' }
     if ($antigravityWrapper -notmatch '127\\\.0\\\.0\\\.1:9' -or $antigravityWrapper -notmatch 'savedProcessProxy' -or $antigravitySkill -notmatch 'dead process-only proxy') { throw 'Antigravity wrapper does not isolate and restore the dead Codex loopback proxy' }
-    if ($blockerPolicy -notmatch 'Этот Sol не выполняет исходную inference-подзадачу' -or $antigravitySkill -notmatch 'not for the original inference task') { throw 'Sol Medium route repair is allowed to replace original external inference' }
+    if ($blockerPolicy -notmatch 'Если пользователь явно требует внешний результат, сохраняй bounded repair и сообщай честный blocker; не подменяй результат' -or $antigravitySkill -notmatch 'not for the original inference task') { throw 'Route repair is allowed to replace a required external result' }
     $registryForCatalog = Get-CuxUtf8Text (Join-Path $runtimeProjectRoot 'cux-v3\registry.json') | ConvertFrom-Json
     $catalog = @($registryForCatalog.external_routes.antigravity_cli.available_models)
     foreach ($slug in @('gemini-3.8-flash-medium','gemini-3.1-pro-low','claude-sonnet-4-6','claude-opus-4-6-thinking','gpt-oss-120b-medium')) {

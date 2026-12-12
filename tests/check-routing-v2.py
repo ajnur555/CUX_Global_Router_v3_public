@@ -103,7 +103,7 @@ assert review['xhigh_condition_required_in_approved_checkpoint'] is True
 assert review['read_only'] is True and review['compact_delta_only'] is True
 for effort in ('high', 'xhigh'):
     reviewer = tomllib.loads((root / f'agents/cux_v3_astra_{effort}_release_review.toml').read_text(encoding='utf-8'))
-    assert reviewer['model'] == 'gpt-6.2-astra' and reviewer['model_reasoning_effort'] == effort
+    assert reviewer['model'] == 'gpt-6.3-astra' and reviewer['model_reasoning_effort'] == effort
     assert 'reviewer' in reviewer['developer_instructions']
     assert 'Не меняй файлы' in reviewer['developer_instructions']
     assert 'не запускай агентов' in reviewer['developer_instructions']
@@ -170,7 +170,7 @@ assert 'EFFICIENCY.md' in agents
 for rel in ('cux_runner.py', 'cux_packet.py', 'cux_launch.py'):
     assert (root / 'cux-v3/tools' / rel).is_file()
 verify_script = (root / 'scripts/verify.ps1').read_text(encoding='utf-8-sig')
-active_models = "'gpt-6.2-sol','gpt-6-luna','gpt-6.2-astra','gpt-6.1-terra'"
+active_models = "'gpt-6.2-sol','gpt-6-luna','gpt-6.3-astra','gpt-6.1-terra'"
 assert verify_script.count(active_models) == 2, 'Verifier profile and registry whitelists must match active model IDs'
 assert "notin @('gpt-6-sol'" not in verify_script, 'Verifier must not reject the current gpt-6.2-sol profile ID'
 for rel in ('scripts/Cux.Common.ps1', 'cux-v3/tools/Cux.Common.ps1'):

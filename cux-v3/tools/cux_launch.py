@@ -151,7 +151,7 @@ def validate_agent_profile(profile, model, effort):
         raise RequestError(f'agent profile unreadable: {type(exc).__name__}') from exc
     declared_model = data.get('model')
     declared_effort = data.get('model_reasoning_effort')
-    if declared_model not in ('gpt-6.2-sol', 'gpt-6-luna', 'gpt-6.2-astra', 'gpt-6.1-terra'):
+    if declared_model not in ('gpt-6.2-sol', 'gpt-6-luna', 'gpt-6.3-astra', 'gpt-6.1-terra'):
         raise RequestError('legacy or unknown model in agent profile')
     terra_worker = re.fullmatch(r'cux_v3_terra_(medium|high|xhigh)_worker', name)
     if declared_model == 'gpt-6.1-terra' and (not terra_worker or declared_effort != terra_worker.group(1)):

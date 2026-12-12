@@ -15,7 +15,8 @@ foreach ($invariant in @('PID + время старта', 'try/finally', 'thread
 }
 if (-not ([IO.File]::ReadAllText((Join-Path $kitRoot 'AGENTS.md'))).Contains('PROCESS_LIFECYCLE.md')) { throw 'CUX entry point does not reference lifecycle policy' }
 if ((Get-Item -LiteralPath (Join-Path $kitRoot 'AGENTS.md')).Length -ge 32768) { throw 'CUX AGENTS exceeds 32 KiB' }
-$tempParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+$separator = [IO.Path]::DirectorySeparatorChar
+$tempParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd($separator)
 $testRoot = Join-Path $tempParent ('cux-lifecycle-test-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $testRoot
 $utf8 = [Text.UTF8Encoding]::new($false)
@@ -29,6 +30,26 @@ try {
         $rejected = $true
     }
     if (-not $rejected -or [IO.File]::ReadAllText($target) -cne $custom) { throw 'Customized override was not preserved' }
+    if (-not $IsWindows) {
+        [IO.File]::WriteAllText($target, $legacy, $utf8)
+        $legacyBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($target))
+        $projectOverride = Join-Path $kitRoot 'AGENTS.override.md'
+        $projectExisted = Test-Path -LiteralPath $projectOverride
+        $projectHash = if ($projectExisted) { (Get-FileHash -LiteralPath $projectOverride -Algorithm SHA256).Hash } else { $null }
+        $rejected = $false
+        try { $null = & $scriptPath -TargetCodexHome $testRoot } catch {
+            if ($_.Exception.Message -cne 'Invalid skills root') { throw }
+            $rejected = $true
+        }
+        if (-not $rejected -or [Convert]::ToBase64String([IO.File]::ReadAllBytes($target)) -cne $legacyBytes) { throw 'POSIX refusal changed legacy override' }
+        foreach ($name in @('backups', 'skills', 'disabled-skills')) {
+            if (Test-Path -LiteralPath (Join-Path $testRoot $name)) { throw "POSIX refusal created $name" }
+        }
+        if ((Test-Path -LiteralPath $projectOverride) -ne $projectExisted -or
+            ($projectExisted -and (Get-FileHash -LiteralPath $projectOverride -Algorithm SHA256).Hash -cne $projectHash)) { throw 'POSIX refusal changed project override' }
+        [pscustomobject]@{status='PASS'; checks=@('lifecycle_invariants','custom_override_preserved','posix_refusal_no_mutation')}
+        return
+    }
     $cleanupV1 = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\manual-cleanup-v1.md')).Replace('{{CUX_KIT_ROOT}}', $kitRoot)
     [IO.File]::WriteAllText($target, $cleanupV1, $utf8)
     $upgraded = & $scriptPath -TargetCodexHome $testRoot
@@ -45,6 +66,6 @@ try {
     [pscustomobject]@{status='PASS'; checks=@('lifecycle_invariants','agents_size','custom_override_preserved','cleanup_v1_upgrade_backup','legacy_upgrade_backup','idempotent','fresh_install')}
 } finally {
     $resolved = [IO.Path]::GetFullPath($testRoot)
-    if (-not $resolved.StartsWith($tempParent + '\cux-lifecycle-test-', [StringComparison]::OrdinalIgnoreCase)) { throw 'Unsafe test cleanup path' }
+    if (-not $resolved.StartsWith($tempParent + $separator + 'cux-lifecycle-test-', [StringComparison]::OrdinalIgnoreCase)) { throw 'Unsafe test cleanup path' }
     Remove-Item -LiteralPath $resolved -Recurse -Force
 }

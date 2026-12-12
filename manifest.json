@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-12T21:43:05+03:00",
+  "generated_at": "2026-12-13T00:55:48+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -36,62 +36,62 @@
     },
     {
       "path": "agents/cux_v3_astra_high_capability_worker.toml",
-      "sha256": "db0fad1bdc5c64efcf6ad6a5af1ebf625058d5750b7d91f24587b6fba057c874",
+      "sha256": "db7e2cc70050fd45effe603b831855eddaf8055e8f8d6a5540a9bcc1419ae59b",
       "size": 2085
     },
     {
       "path": "agents/cux_v3_astra_high_coordinator.toml",
-      "sha256": "5442e5b44b593bf9810c8f5382f1326ea3371c9db6e15245b8314304882cebe4",
+      "sha256": "33eb212926ffca90791b41b6b2abcdabc5c89a6f12b25d40f47d8dc979fbbb37",
       "size": 2084
     },
     {
       "path": "agents/cux_v3_astra_high_release_review.toml",
-      "sha256": "62e3a0e743a22582405bbee9bd645f4d04fc2e8028f47bcada77b162165a680f",
+      "sha256": "3c17f32c87fe85d12cf35833a6bf23d5a2e9328d25c6f5172481b4cedabdb6f2",
       "size": 4255
     },
     {
       "path": "agents/cux_v3_astra_low_capability_worker.toml",
-      "sha256": "0a12e66de71ff032cee289414717c8c6537b508496275d67b785f35c54c0cd5c",
+      "sha256": "a51e87f841b63258f9cf489605cd8f392b0c6563d92320e4a565755713f80be9",
       "size": 1432
     },
     {
       "path": "agents/cux_v3_astra_max_capability_worker.toml",
-      "sha256": "0b13286bed75139f8be8a1389ba97a10fcc98d10d559642a101e12a901071d1c",
+      "sha256": "0bb21d8e02a8652c82eed9f8bf14a3a8ea560639a56398571b0730725ba57503",
       "size": 1726
     },
     {
       "path": "agents/cux_v3_astra_max_coordinator.toml",
-      "sha256": "de626cbc909e83a9f742a34b25ac7888ef1a990196ac3a365fc8887a94b5b6e5",
+      "sha256": "918ad3fb1cc4a5b7e51ff24abeaae67cc4189b37ca656655edb7a98b9b100ef9",
       "size": 2085
     },
     {
       "path": "agents/cux_v3_astra_max_review.toml",
-      "sha256": "46c36eb71db8280608c7085257a80181173af4c7a48dede524cf99a085b1da48",
+      "sha256": "f492dd3e5002844edb7d5a96cb6005e9288fdfba450c495153cc47fa13603db9",
       "size": 1212
     },
     {
       "path": "agents/cux_v3_astra_medium_capability_worker.toml",
-      "sha256": "48cd26ce1ebde5e5bf0a9e5f6159ee2f7195165b757ce188c26ab636785aa502",
+      "sha256": "ba5710a77052c32695c532fc65629012acf80a6b64a89faa787bd525c4e89f82",
       "size": 1437
     },
     {
       "path": "agents/cux_v3_astra_medium_coordinator.toml",
-      "sha256": "fcd49f0b7b0ca303e7242514897d64d175a0102a56b7bd31df168da1e0a4e7f8",
+      "sha256": "7263126ae051b958323833504f8d0ab639579c8c2ba79cdf92566e1ea515e5fd",
       "size": 1597
     },
     {
       "path": "agents/cux_v3_astra_xhigh_capability_worker.toml",
-      "sha256": "2d56b559bdc9753364ab9b7271f35f0237eab21a9c0c89709cd65047f9d8abbb",
+      "sha256": "8b433cae853579fc39d86542c5c346328830afbec707a654f3aa211275509970",
       "size": 2064
     },
     {
       "path": "agents/cux_v3_astra_xhigh_coordinator.toml",
-      "sha256": "60aa1a7a2a1782183eb4826766f34dc27138eb0f6cc1c273198cb91fc1c6726c",
+      "sha256": "243089a0a3705feff6601a5c2a71eeee220e52092dc97712db3c1c2762d2a315",
       "size": 2418
     },
     {
       "path": "agents/cux_v3_astra_xhigh_release_review.toml",
-      "sha256": "a6246a29d371c91a0ef4e8c976aa22ec9523ba37c21e0590f19abcabd76bb063",
+      "sha256": "886af858f04ef3b920ec652f6e0d7bdba3aaec51bec7189746f441bd7fb7a646",
       "size": 4258
     },
     {
@@ -206,7 +206,7 @@
     },
     {
       "path": "cux-v3/policies/GITHUB_RELEASE.md",
-      "sha256": "5a3cb0e6d0d0585b5776612d72d2bc69d460c515b90c4690467fa050ab36edf5",
+      "sha256": "36bb1e24cccf009102d2d07dd6c72cd7e108fb2daa04dd201b74e8bd585ab807",
       "size": 15154
     },
     {
@@ -246,7 +246,7 @@
     },
     {
       "path": "cux-v3/registry.json",
-      "sha256": "471d0d77182f3b56935277c338d6b58b957d02069695e8e3bad90193337d7172",
+      "sha256": "65d9bdafaa39f00cc79618c0d663aef4183f5d8b270e09a3ca92df3308ad8bed",
       "size": 24560
     },
     {
@@ -326,7 +326,7 @@
     },
     {
       "path": "cux-v3/tools/cux_launch.py",
-      "sha256": "c41de13be0f13f249d39e268e041f0d1b90060bd08a8e7dcb917bcab2d36fb46",
+      "sha256": "f4075509a2edc88a32d15f3b7c65868058ab2139f85eecb9dec31d565ea8bfb4",
       "size": 11581
     },
     {
@@ -486,7 +486,7 @@
     },
     {
       "path": "scripts/verify.ps1",
-      "sha256": "07888034a3403679285bb25e78088779a6dcb6e1a56b725647fd6fdd5b1ae352",
+      "sha256": "f86fc3fb08e463c893231d19df177a0f50c272a79725b0e341138b4e597752e5",
       "size": 26602
     },
     {
@@ -516,7 +516,7 @@
     },
     {
       "path": "tests/check-routing-v2.py",
-      "sha256": "7f2c3640268d8b5d123ac294452b16494dce77f35e40f42ba3dcdc78347b0423",
+      "sha256": "d241c3a5507aedd2e3e26f377f89060cb1d32f5031c797b00c2605a2ef4f0cec",
       "size": 22518
     },
     {
@@ -581,13 +581,13 @@
     },
     {
       "path": "tests/run-e2e.ps1",
-      "sha256": "7c85d6c683b00ea6a6bffe21706931ca8d2dc947299df5b07c5f4ba26a848337",
-      "size": 97907
+      "sha256": "f4c60e27c18ddbe134a4164e3d0d0d08a936c90940d368615560db1fd8c90668",
+      "size": 98259
     },
     {
       "path": "tests/run-process-lifecycle-tests.ps1",
-      "sha256": "74f63ffb30ca08bf4fcba9cc487452250d78d96b6673625ce430297ecf6ff1d3",
-      "size": 3845
+      "sha256": "4a84aaeb4f74b3e645463440b9b7a10b2d534017183779a0941c76b71252fbdf",
+      "size": 5309
     },
     {
       "path": "tests/run-provider-scheduler-tests.ps1",
@@ -596,8 +596,8 @@
     },
     {
       "path": "tests/run-routing-v2-tests.ps1",
-      "sha256": "ec2e7b8b4a7a1ef6dc912373044ef94c08bb6d4b04b70f599a27f240dad398b0",
-      "size": 8503
+      "sha256": "369b7d15502f31187c3c1b28c9d68f80713d3bcba98ee1d6f9e94a4c856392d2",
+      "size": 8620
     },
     {
       "path": "tests/test_cux_artifacts.py",
@@ -611,7 +611,7 @@
     },
     {
       "path": "tests/test_cux_launch.py",
-      "sha256": "e0bc3bd848a7ba4049d21528646706037636bb06036b38cb15719b527fd56dd6",
+      "sha256": "8737b29f074399a3511821a51a8e7843eecf3c833f14387beb9d9d84eaf00984",
       "size": 16775
     },
     {

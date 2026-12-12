@@ -38,7 +38,8 @@ foreach ($common in @('scripts/Cux.Common.ps1','cux-v3/tools/Cux.Common.ps1')) {
         } (Join-Path $root $common) $newline
         Assert-True ($result.Before -ceq $result.After) "Unmanaged bytes changed: $common"
         Assert-True ($result.Patched -ceq $result.Again) "Config patch is not idempotent: $common"
-        Assert-True ($result.Patched.Contains('model_reasoning_effort = "medium"' + $newline + '[features]' + $newline)) "Table separator lost: $common"
+        $expectedEffort = if ($common -eq 'scripts/Cux.Common.ps1') { 'xhigh' } else { 'medium' }
+        Assert-True ($result.Patched.Contains(('model_reasoning_effort = "' + $expectedEffort + '"') + $newline + '[features]' + $newline)) "Table separator lost: $common"
     }
 }
 $inference = [pscustomobject]@{decision='required'}

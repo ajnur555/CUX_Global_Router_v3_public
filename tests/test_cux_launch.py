@@ -212,7 +212,7 @@ class LaunchTests(unittest.TestCase):
         for name, model, effort in (
             ('cux_v3_sol_high_worker', 'gpt-6.2-sol', 'high'),
             ('cux_v3_luna_max_code_worker', 'gpt-6-luna', 'max'),
-            ('cux_v3_astra_high_capability_worker', 'gpt-6.2-astra', 'high'),
+            ('cux_v3_astra_high_capability_worker', 'gpt-6.3-astra', 'high'),
         ):
             with self.subTest(name=name):
                 self.assertNotIn('native_worker_compatibility', launch.validate_agent_profile(name, model, effort))

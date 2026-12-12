@@ -189,7 +189,7 @@ foreach ($profile in Get-ChildItem -LiteralPath (Join-Path $projectRoot 'agents'
     $effortMatch = [regex]::Match($text, '(?m)^model_reasoning_effort\s*=\s*"([^"]+)"\s*$')
     if (-not $effortMatch.Success -or $effortMatch.Groups[1].Value -eq 'ultra') { $errors.Add("Invalid or Ultra effort in profile: $($profile.Name)") }
     $modelMatch = [regex]::Match($text, '(?m)^model\s*=\s*"([^"]+)"\s*$')
-    if (-not $modelMatch.Success -or $modelMatch.Groups[1].Value -notin @('gpt-6.2-sol','gpt-6-luna','gpt-6.2-astra','gpt-6.1-terra')) { $errors.Add("Legacy or unknown model in profile: $($profile.Name)") }
+    if (-not $modelMatch.Success -or $modelMatch.Groups[1].Value -notin @('gpt-6.2-sol','gpt-6-luna','gpt-6.3-astra','gpt-6.1-terra')) { $errors.Add("Legacy or unknown model in profile: $($profile.Name)") }
     if ($modelMatch.Success -and $modelMatch.Groups[1].Value -eq 'gpt-6-luna' -and $effortMatch.Success -and $effortMatch.Groups[1].Value -ne 'max') { $errors.Add("GPT-6 Luna profile must use max effort: $($profile.Name)") }
     if ($modelMatch.Groups[1].Value -eq 'gpt-6.1-terra' -or $profile.BaseName -like 'cux_v3_terra_*') {
         if ($profile.BaseName -notmatch '^cux_v3_terra_(medium|high|xhigh)_worker$') { $errors.Add("Terra is restricted to worker profiles: $($profile.Name)") }
@@ -289,7 +289,7 @@ if (Test-Path -LiteralPath $registryPath) {
         if ($registry.routing_policy.independent_audit.read_only -ne $true -or $registry.routing_policy.independent_audit.ready_packet_only -ne $true -or [int]$registry.routing_policy.independent_audit.max_model_steps_per_run -ne 30 -or [int]$registry.routing_policy.independent_audit.cumulative_read_budget_per_stage -ne 12) { $errors.Add('Sol High/XHigh audit caps or packet gate are invalid') }
         if ($registry.routing_policy.astra_release_review.read_only -ne $true -or $registry.routing_policy.astra_release_review.ready_packet_only -ne $true -or [int]$registry.routing_policy.astra_release_review.max_model_steps_per_run -ne 40 -or [int]$registry.routing_policy.astra_release_review.cumulative_read_budget_per_stage -ne 20) { $errors.Add('Astra High/XHigh review caps or packet gate are invalid') }
         foreach ($profileEntry in $registry.profiles.PSObject.Properties) {
-            if ([string]$profileEntry.Value.model -notin @('gpt-6.2-sol','gpt-6-luna','gpt-6.2-astra','gpt-6.1-terra')) { $errors.Add("Legacy model in registry: $($profileEntry.Name)") }
+            if ([string]$profileEntry.Value.model -notin @('gpt-6.2-sol','gpt-6-luna','gpt-6.3-astra','gpt-6.1-terra')) { $errors.Add("Legacy model in registry: $($profileEntry.Name)") }
             if ([string]$profileEntry.Value.model -eq 'gpt-6.1-terra' -or $profileEntry.Name -like 'cux_v3_terra_*') {
                 if ($profileEntry.Name -notmatch '^cux_v3_terra_(medium|high|xhigh)_worker$') { $errors.Add("Terra registry profile must be a worker: $($profileEntry.Name)") }
                 elseif ([string]$profileEntry.Value.model -ne 'gpt-6.1-terra' -or [string]$profileEntry.Value.effort -ne $Matches[1]) { $errors.Add("Invalid Terra registry worker: $($profileEntry.Name)") }

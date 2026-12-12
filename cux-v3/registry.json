@@ -50,7 +50,7 @@
       "availability": "requested_and_completed_current_session_not_independently_attested"
     },
     "cux_v3_astra_medium_coordinator": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "medium",
       "capabilities": [
         "coordination"
@@ -58,7 +58,7 @@
       "availability": "host_schema_confirmed_pending_profile_smoke"
     },
     "cux_v3_astra_high_coordinator": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "high",
       "capabilities": [
         "coordination"
@@ -66,7 +66,7 @@
       "availability": "host_schema_confirmed_pending_profile_smoke"
     },
     "cux_v3_astra_xhigh_coordinator": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "xhigh",
       "capabilities": [
         "coordination"
@@ -74,7 +74,7 @@
       "availability": "host_schema_confirmed"
     },
     "cux_v3_astra_max_coordinator": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "max",
       "capabilities": [
         "coordination",
@@ -128,7 +128,7 @@
       "availability": "observed_current_session"
     },
     "cux_v3_astra_low_capability_worker": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "low",
       "capabilities": [
         "capability_worker"
@@ -136,7 +136,7 @@
       "availability": "tool_capability_pending"
     },
     "cux_v3_astra_medium_capability_worker": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "medium",
       "capabilities": [
         "capability_worker"
@@ -144,7 +144,7 @@
       "availability": "tool_capability_pending"
     },
     "cux_v3_astra_high_capability_worker": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "high",
       "capabilities": [
         "capability_worker"
@@ -152,7 +152,7 @@
       "availability": "tool_capability_pending"
     },
     "cux_v3_astra_xhigh_capability_worker": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "xhigh",
       "capabilities": [
         "capability_worker"
@@ -160,7 +160,7 @@
       "availability": "tool_capability_pending"
     },
     "cux_v3_astra_max_capability_worker": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "max",
       "capabilities": [
         "capability_worker"
@@ -168,7 +168,7 @@
       "availability": "tool_capability_pending"
     },
     "cux_v3_astra_max_review": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "max",
       "capabilities": [
         "review"
@@ -186,7 +186,7 @@
       "availability": "configured_pending_runtime_metadata"
     },
     "cux_v3_astra_high_release_review": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "high",
       "capabilities": [
         "independent_review",
@@ -196,7 +196,7 @@
       "availability": "configured_pending_runtime_metadata"
     },
     "cux_v3_astra_xhigh_release_review": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "xhigh",
       "capabilities": [
         "independent_review",
