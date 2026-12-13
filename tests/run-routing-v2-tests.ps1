@@ -59,10 +59,23 @@ foreach ($class in @('simple','standard','complex','critical')) {
     }
 }
 Assert-True ('cux_v3_sol_max_coordinator' -notin @(Get-CuxAllowedCoordinatorProfiles complex @('high_risk'))) 'Noncritical Max accepted'
-Assert-Rejected { Assert-CuxAstraApproval 'cux_v3_astra_high_coordinator' 'complex' @() } 'Astra approval bypass'
+foreach ($class in @('simple','standard','complex','critical')) {
+    Assert-True ('cux_v3_astra_xhigh_coordinator' -in @(Get-CuxAllowedCoordinatorProfiles $class @())) "Astra XHigh coordinator missing for $class"
+}
+foreach ($profile in @('cux_v3_astra_high_coordinator','cux_v3_astra_xhigh_coordinator')) {
+    $approval = Assert-CuxAstraApproval $profile 'complex' @()
+    Assert-True (-not $approval.required -and $approval.approved -and $approval.profile -eq $profile) "Ordinary Astra coordinator still requires task approval: $profile"
+}
+Assert-True ('cux_v3_astra_max_coordinator' -notin @(Get-CuxAllowedCoordinatorProfiles complex @('high_risk'))) 'Astra Max accepted outside critical'
+Assert-True ('cux_v3_astra_max_coordinator' -in @(Get-CuxAllowedCoordinatorProfiles critical @())) 'Astra Max missing for critical'
+Assert-Rejected { Assert-CuxAstraApproval 'cux_v3_astra_max_coordinator' 'critical' @() } 'Critical Astra Max accepted without consent'
+Assert-Rejected { Assert-CuxAstraApproval 'cux_v3_astra_max_coordinator' 'critical' @('astra_escalation_approved=cux_v3_astra_xhigh_coordinator; reason=wrong profile') } 'Critical Astra Max accepted unrelated consent'
+$maxApproval = Assert-CuxAstraApproval 'cux_v3_astra_max_coordinator' 'critical' @('astra_escalation_approved=cux_v3_astra_max_coordinator; reason=task-specific')
+Assert-True ($maxApproval.required -and $maxApproval.approved -and $maxApproval.profile -eq 'cux_v3_astra_max_coordinator') 'Valid critical Astra Max consent rejected'
+Assert-Rejected { Assert-CuxAstraApproval 'cux_v3_astra_max_coordinator' 'critical' @('astra_escalation_approved=cux_v3_astra_max_coordinator; reason=first','astra_escalation_approved=cux_v3_astra_max_coordinator; reason=duplicate') } 'Duplicate critical Astra Max consent accepted'
 Assert-Rejected { Assert-CuxAstraApproval 'cux_v3_astra_max_coordinator' 'complex' @('astra_escalation_approved=cux_v3_astra_max_coordinator; reason=test') } 'Noncritical Astra Max'
 $persistentCoordinator = 'cux_v3_astra_persistent_coordinator'
-$previousDefault = @('adequate_current_main','cux_v3_sol_medium_coordinator','cux_v3_sol_high_coordinator','cux_v3_sol_xhigh_coordinator')
+$expectedDefault = @('adequate_current_main','cux_v3_sol_medium_coordinator','cux_v3_sol_high_coordinator','cux_v3_sol_xhigh_coordinator','cux_v3_astra_xhigh_coordinator')
 foreach ($common in @('scripts/Cux.Common.ps1','cux-v3/tools/Cux.Common.ps1')) {
     $result = & {
         param($commonPath, $profile)
@@ -80,8 +93,8 @@ foreach ($common in @('scripts/Cux.Common.ps1','cux-v3/tools/Cux.Common.ps1')) {
             approval = $approval
         }
     } (Join-Path $root $common) $persistentCoordinator
-    Assert-True (($result.defaultSimple -join '|') -ceq ($previousDefault -join '|')) "Default coordinator profiles changed: $common"
-    Assert-True (($result.defaultStandard -join '|') -ceq ($previousDefault -join '|')) "Default standard coordinator profiles changed: $common"
+    Assert-True (($result.defaultSimple -join '|') -ceq ($expectedDefault -join '|')) "Simple coordinator candidates changed: $common"
+    Assert-True (($result.defaultStandard -join '|') -ceq ($expectedDefault -join '|')) "Standard coordinator candidates changed: $common"
     Assert-True ($persistentCoordinator -notin $result.simpleLong) "Persistent coordinator admitted for simple + long: $common"
     Assert-True ($persistentCoordinator -notin $result.standardLong) "Persistent coordinator admitted for standard + long: $common"
     Assert-True ($persistentCoordinator -notin $result.complexNoLong) "Persistent coordinator admitted for complex without long: $common"
@@ -90,6 +103,15 @@ foreach ($common in @('scripts/Cux.Common.ps1','cux-v3/tools/Cux.Common.ps1')) {
     Assert-True ($persistentCoordinator -in $result.criticalLong) "Persistent coordinator rejected for critical + long: $common"
     Assert-True ($result.approval.required -and $result.approval.approved -and $result.approval.profile -eq $persistentCoordinator) "Valid current-role approval rejected: $common"
     . (Join-Path $root $common)
+    Assert-True ('cux_v3_astra_max_review' -notin @(Get-CuxAllowedCoordinatorProfiles 'critical' @())) "Astra Max review was added as a coordinator: $common"
+    Assert-Rejected { Assert-CuxAstraApproval 'cux_v3_astra_max_review' 'critical' @() } "Critical Astra Max review bypassed consent: $common"
+    $reviewApproval = Assert-CuxAstraApproval 'cux_v3_astra_max_review' 'critical' @('astra_escalation_approved=cux_v3_astra_max_review; reason=critical independent review')
+    Assert-True ($reviewApproval.required -and $reviewApproval.approved -and $reviewApproval.profile -eq 'cux_v3_astra_max_review') "Critical Astra Max review consent rejected: $common"
+    Assert-Rejected { Assert-CuxAstraApproval 'cux_v3_astra_max_review' 'complex' @('astra_escalation_approved=cux_v3_astra_max_review; reason=noncritical review') } "Noncritical Astra Max review accepted: $common"
+    foreach ($profile in @('cux_v3_astra_max_release_worker','cux_v3_astra_high_capability_worker','cux_v3_astra_xhigh_capability_worker')) {
+        $approval = Assert-CuxAstraApproval $profile 'critical' @()
+        Assert-True (-not $approval.required -and $approval.approved) "Coordinator approval gate unexpectedly applies to publisher/worker: $profile ($common)"
+    }
     Assert-Rejected { Assert-CuxAstraApproval $persistentCoordinator 'complex' @() } "Missing persistent coordinator approval accepted: $common"
     Assert-Rejected { Assert-CuxAstraApproval $persistentCoordinator 'complex' @("astra_escalation_approved=$persistentCoordinator; reason=first", "astra_escalation_approved=$persistentCoordinator; reason=duplicate") } "Duplicate persistent coordinator approval accepted: $common"
     Assert-Rejected { Assert-CuxAstraApproval $persistentCoordinator 'complex' @('astra_escalation_approved=cux_v3_astra_high_coordinator; reason=unrelated') } "Unrelated coordinator approval accepted: $common"
@@ -114,6 +136,62 @@ try {
         $state | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $path -Encoding utf8
         Assert-Rejected { & (Join-Path $root $validator) -Path $path } 'Duplicate decision accepted'
         $state.decisions = $original
+
+        $validatorPath = Join-Path $root $validator
+        $astraCases = @(
+            @{ base_class='simple'; flags=@(); profile='cux_v3_astra_xhigh_coordinator'; effort='xhigh' },
+            @{ base_class='standard'; flags=@(); profile='cux_v3_astra_xhigh_coordinator'; effort='xhigh' },
+            @{ base_class='complex'; flags=@(); profile='cux_v3_astra_high_coordinator'; effort='high' }
+        )
+        foreach ($case in $astraCases) {
+            $astraState = Get-Content -Raw -LiteralPath (Join-Path $root 'tests/fixtures/task-state.valid.json') | ConvertFrom-Json
+            $astraState.base_class = $case.base_class
+            $astraState.task_flags = @($case.flags)
+            $astraState.coordinator.profile = $case.profile
+            $astraState.coordinator.model = 'gpt-6.3-astra'
+            $astraState.coordinator.effort = $case.effort
+            $astraState.approvals_scope = @()
+            $astraState.assigned_routes = @()
+            $astraState.decisions = @('research_decision=skipped; reason=verified local scope','inference_decision=none; reason=not needed','external_route_decision=skipped; route=none; reason=internal by default')
+            $astraState | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $path -Encoding utf8
+            $astraResult = & $validatorPath -Path $path | ConvertFrom-Json
+            Assert-True ($astraResult.status -eq 'VALID' -and -not $astraResult.astra_approval_required -and $astraResult.astra_approval_verified) "Ordinary Astra coordinator required consent: $validator / $($case.base_class) / $($case.profile)"
+        }
+
+        $maxState = Get-Content -Raw -LiteralPath (Join-Path $root 'tests/fixtures/task-state.valid.json') | ConvertFrom-Json
+        $maxState.base_class = 'critical'
+        $maxState.task_flags = @()
+        $maxState.coordinator.profile = 'cux_v3_astra_max_coordinator'
+        $maxState.coordinator.model = 'gpt-6.3-astra'
+        $maxState.coordinator.effort = 'max'
+        $maxState.approvals_scope = @()
+        $maxState.assigned_routes = @()
+        $maxState.decisions = @('research_decision=skipped; reason=verified local scope','inference_decision=none; reason=not needed','external_route_decision=skipped; route=none; reason=internal by default')
+        $maxState | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $path -Encoding utf8
+        Assert-Rejected { & $validatorPath -Path $path } "Critical Astra Max bypassed missing consent: $validator"
+        $maxState.approvals_scope = @('astra_escalation_approved=cux_v3_astra_max_coordinator; reason=task-specific')
+        $maxState | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $path -Encoding utf8
+        $maxResult = & $validatorPath -Path $path | ConvertFrom-Json
+        Assert-True ($maxResult.status -eq 'VALID' -and $maxResult.astra_approval_required -and $maxResult.astra_approval_verified) "Critical Astra Max consent was not validated: $validator"
+
+        $persistentState = Get-Content -Raw -LiteralPath (Join-Path $root 'tests/fixtures/task-state.valid.json') | ConvertFrom-Json
+        $persistentState.base_class = 'complex'
+        $persistentState.task_flags = @('long')
+        $persistentState.coordinator.profile = 'cux_v3_astra_persistent_coordinator'
+        $persistentState.coordinator.model = 'gpt-6.3-astra'
+        $persistentState.coordinator.effort = 'persistent'
+        $persistentState.approvals_scope = @()
+        $persistentState.assigned_routes = @()
+        $persistentState.decisions = @('research_decision=skipped; reason=verified local scope','inference_decision=none; reason=not needed','external_route_decision=skipped; route=none; reason=internal by default')
+        $persistentState | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $path -Encoding utf8
+        Assert-Rejected { & $validatorPath -Path $path } "Persistent Astra coordinator bypassed missing consent: $validator"
+        $persistentState.approvals_scope = @('astra_escalation_approved=cux_v3_astra_persistent_coordinator; reason=separate persistent coordinator')
+        $persistentState | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $path -Encoding utf8
+        $persistentResult = & $validatorPath -Path $path | ConvertFrom-Json
+        Assert-True ($persistentResult.status -eq 'VALID' -and $persistentResult.astra_approval_required -and $persistentResult.astra_approval_verified) "Persistent Astra coordinator consent was not validated: $validator"
+        $persistentState.task_flags = @()
+        $persistentState | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $path -Encoding utf8
+        Assert-Rejected { & $validatorPath -Path $path } "Persistent Astra coordinator admitted without the long flag: $validator"
     }
     $registry = Get-Content -Raw -LiteralPath (Join-Path $root 'cux-v3/registry.json') | ConvertFrom-Json
     Assert-True ($registry.routing_policy.max_concurrent_subagents -eq 2) 'Subagent cap is not two'

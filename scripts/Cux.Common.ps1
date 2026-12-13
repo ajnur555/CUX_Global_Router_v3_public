@@ -301,9 +301,9 @@ function Get-CuxAllowedCoordinatorProfiles([string]$BaseClass, [string[]]$TaskFl
     foreach ($flag in @($TaskFlags)) {
         if ($flag -notin @('bulk','long','ambiguous','high_risk')) { throw "Invalid task flag: $flag" }
     }
-    $profiles = @('adequate_current_main','cux_v3_sol_medium_coordinator','cux_v3_sol_high_coordinator','cux_v3_sol_xhigh_coordinator')
+    $profiles = @('adequate_current_main','cux_v3_sol_medium_coordinator','cux_v3_sol_high_coordinator','cux_v3_sol_xhigh_coordinator','cux_v3_astra_xhigh_coordinator')
     if ($BaseClass -in @('complex','critical') -or @($TaskFlags).Count -gt 0) {
-        $profiles += @('cux_v3_astra_medium_coordinator','cux_v3_astra_high_coordinator','cux_v3_astra_xhigh_coordinator')
+        $profiles += @('cux_v3_astra_medium_coordinator','cux_v3_astra_high_coordinator')
     }
     if ($BaseClass -eq 'critical') { $profiles += @('cux_v3_sol_max_coordinator','cux_v3_astra_max_coordinator') }
     if ($BaseClass -in @('complex','critical') -and @($TaskFlags) -contains 'long') { $profiles += 'cux_v3_astra_persistent_coordinator' }
@@ -311,11 +311,11 @@ function Get-CuxAllowedCoordinatorProfiles([string]$BaseClass, [string[]]$TaskFl
 }
 
 function Assert-CuxAstraApproval([string]$CoordinatorProfile, [string]$BaseClass, $ApprovalsScope) {
-    if ($CoordinatorProfile -notmatch '^cux_v3_astra_(high|xhigh|max|persistent)_coordinator$') {
+    if ($CoordinatorProfile -notin @('cux_v3_astra_max_coordinator','cux_v3_astra_max_review','cux_v3_astra_persistent_coordinator')) {
         return [pscustomobject]@{ required=$false; approved=$true; profile=$CoordinatorProfile }
     }
-    if ($CoordinatorProfile -eq 'cux_v3_astra_max_coordinator' -and $BaseClass -ne 'critical') {
-        throw 'Astra Max may only be proposed for base_class=critical'
+    if ($CoordinatorProfile -in @('cux_v3_astra_max_coordinator','cux_v3_astra_max_review') -and $BaseClass -ne 'critical') {
+        throw 'Astra Max coordinator/review may only be proposed for base_class=critical'
     }
     if ($CoordinatorProfile -eq 'cux_v3_astra_persistent_coordinator' -and $BaseClass -notin @('complex','critical')) {
         throw 'Astra Persistent may only be proposed for base_class=complex or critical'
@@ -328,7 +328,7 @@ function Assert-CuxAstraApproval([string]$CoordinatorProfile, [string]$BaseClass
     $escaped = [regex]::Escape($CoordinatorProfile)
     $matching = @($all | Where-Object { [string]$_ -match ('^astra_escalation_approved=' + $escaped + '; reason=\S(?:.*\S)?$') })
     if ($matching.Count -ne 1) {
-        throw "Astra High/XHigh/Max/Persistent requires exactly one explicit task approval: astra_escalation_approved=$CoordinatorProfile; reason=<non-empty>"
+        throw "Astra Max coordinator/review or Persistent coordinator requires exactly one explicit task approval: astra_escalation_approved=$CoordinatorProfile; reason=<non-empty>"
     }
     return [pscustomobject]@{ required=$true; approved=$true; profile=$CoordinatorProfile }
 }

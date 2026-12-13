@@ -249,31 +249,99 @@ $microWithoutReasonResult = & $taskValidator -Path $microWithoutReasonPath | Con
 if ($microWithoutReasonResult.status -ne 'VALID') { throw 'Internal inference must not require micro_nonseparable' }
 
 $astraWithoutApproval = Get-CuxUtf8Text $usedExternalPath | ConvertFrom-Json
-$astraWithoutApproval.base_class = 'complex'
-$astraWithoutApproval.task_flags = @('ambiguous')
-$astraWithoutApproval.coordinator.profile = 'cux_v3_astra_high_coordinator'
+$astraWithoutApproval.base_class = 'simple'
+$astraWithoutApproval.task_flags = @()
+$astraWithoutApproval.coordinator.profile = 'cux_v3_astra_xhigh_coordinator'
 $astraWithoutApproval.coordinator.model = 'gpt-6.3-astra'
-$astraWithoutApproval.coordinator.effort = 'high'
+$astraWithoutApproval.coordinator.effort = 'xhigh'
 $astraWithoutApprovalPath = Join-Path $testBase 'task-state.astra-without-approval.json'
 Write-CuxAtomicText $astraWithoutApprovalPath (($astraWithoutApproval | ConvertTo-Json -Depth 10) + "`n")
-$astraWithoutApprovalRefused = $false
-try { & $taskValidator -Path $astraWithoutApprovalPath | Out-Null } catch { $astraWithoutApprovalRefused = $_.Exception.Message -match 'explicit task approval' }
-if (-not $astraWithoutApprovalRefused) { throw 'Astra High coordinator was not refused without explicit task approval' }
-$astraWithApproval = Get-CuxUtf8Text $astraWithoutApprovalPath | ConvertFrom-Json
-$astraWithApproval.approvals_scope = @('astra_escalation_approved=cux_v3_astra_high_coordinator; reason=user explicitly approved this task escalation','external_route_approved=antigravity_cli; reason=user requested current task provider')
-$astraWithApprovalPath = Join-Path $testBase 'task-state.astra-with-approval.json'
-Write-CuxAtomicText $astraWithApprovalPath (($astraWithApproval | ConvertTo-Json -Depth 10) + "`n")
-$astraWithApprovalResult = & $taskValidator -Path $astraWithApprovalPath | ConvertFrom-Json
-if (-not $astraWithApprovalResult.astra_approval_required -or -not $astraWithApprovalResult.astra_approval_verified) { throw 'Explicit Astra High task approval did not pass validation' }
-$astraMaxOutsideCritical = Get-CuxUtf8Text $astraWithApprovalPath | ConvertFrom-Json
+$astraTaskValidators = @($taskValidator,(Join-Path $projectRoot 'cux-v3\tools\validate-task-state.ps1'))
+foreach ($validator in $astraTaskValidators) {
+    $result = & $validator -Path $astraWithoutApprovalPath | ConvertFrom-Json
+    if ($result.status -ne 'VALID' -or $result.astra_approval_required -or -not $result.astra_approval_verified) { throw "Ordinary Astra XHigh coordinator required task approval: $validator" }
+}
+$astraWithoutApproval.base_class = 'standard'
+$astraStandardPath = Join-Path $testBase 'task-state.astra-xhigh-standard.json'
+Write-CuxAtomicText $astraStandardPath (($astraWithoutApproval | ConvertTo-Json -Depth 10) + "`n")
+foreach ($validator in $astraTaskValidators) {
+    $result = & $validator -Path $astraStandardPath | ConvertFrom-Json
+    if ($result.status -ne 'VALID' -or $result.astra_approval_required -or -not $result.astra_approval_verified) { throw "Astra XHigh was not allowed for standard routing without flags: $validator" }
+}
+$astraHigh = Get-CuxUtf8Text $usedExternalPath | ConvertFrom-Json
+$astraHigh.base_class = 'complex'
+$astraHigh.task_flags = @()
+$astraHigh.coordinator.profile = 'cux_v3_astra_high_coordinator'
+$astraHigh.coordinator.model = 'gpt-6.3-astra'
+$astraHigh.coordinator.effort = 'high'
+$astraHighPath = Join-Path $testBase 'task-state.astra-high-without-approval.json'
+Write-CuxAtomicText $astraHighPath (($astraHigh | ConvertTo-Json -Depth 10) + "`n")
+foreach ($validator in $astraTaskValidators) {
+    $result = & $validator -Path $astraHighPath | ConvertFrom-Json
+    if ($result.status -ne 'VALID' -or $result.astra_approval_required -or -not $result.astra_approval_verified) { throw "Ordinary Astra High coordinator required task approval: $validator" }
+}
+
+$astraMaxCritical = Get-CuxUtf8Text $usedExternalPath | ConvertFrom-Json
+$astraMaxCritical.base_class = 'critical'
+$astraMaxCritical.task_flags = @()
+$astraMaxCritical.coordinator.profile = 'cux_v3_astra_max_coordinator'
+$astraMaxCritical.coordinator.model = 'gpt-6.3-astra'
+$astraMaxCritical.coordinator.effort = 'max'
+$astraMaxCriticalPath = Join-Path $testBase 'task-state.astra-max-critical.json'
+Write-CuxAtomicText $astraMaxCriticalPath (($astraMaxCritical | ConvertTo-Json -Depth 10) + "`n")
+foreach ($validator in $astraTaskValidators) {
+    $maxWithoutApprovalRefused = $false
+    try { & $validator -Path $astraMaxCriticalPath | Out-Null } catch { $maxWithoutApprovalRefused = $_.Exception.Message -match 'explicit task approval' }
+    if (-not $maxWithoutApprovalRefused) { throw "Critical Astra Max was not held for explicit task approval: $validator" }
+}
+$astraMaxCritical.approvals_scope += 'astra_escalation_approved=cux_v3_astra_max_coordinator; reason=critical coordinator approval'
+$astraMaxCriticalApprovedPath = Join-Path $testBase 'task-state.astra-max-critical-approved.json'
+Write-CuxAtomicText $astraMaxCriticalApprovedPath (($astraMaxCritical | ConvertTo-Json -Depth 10) + "`n")
+foreach ($validator in $astraTaskValidators) {
+    $result = & $validator -Path $astraMaxCriticalApprovedPath | ConvertFrom-Json
+    if ($result.status -ne 'VALID' -or -not $result.astra_approval_required -or -not $result.astra_approval_verified) { throw "Critical Astra Max approval was not validated: $validator" }
+}
+
+$astraPersistent = Get-CuxUtf8Text $usedExternalPath | ConvertFrom-Json
+$astraPersistent.base_class = 'complex'
+$astraPersistent.task_flags = @('long')
+$astraPersistent.coordinator.profile = 'cux_v3_astra_persistent_coordinator'
+$astraPersistent.coordinator.model = 'gpt-6.3-astra'
+$astraPersistent.coordinator.effort = 'persistent'
+$astraPersistentPath = Join-Path $testBase 'task-state.astra-persistent.json'
+Write-CuxAtomicText $astraPersistentPath (($astraPersistent | ConvertTo-Json -Depth 10) + "`n")
+foreach ($validator in $astraTaskValidators) {
+    $persistentWithoutApprovalRefused = $false
+    try { & $validator -Path $astraPersistentPath | Out-Null } catch { $persistentWithoutApprovalRefused = $_.Exception.Message -match 'explicit task approval' }
+    if (-not $persistentWithoutApprovalRefused) { throw "Persistent Astra coordinator was not held for explicit task approval: $validator" }
+}
+$astraPersistent.approvals_scope += 'astra_escalation_approved=cux_v3_astra_persistent_coordinator; reason=separate persistent coordinator approval'
+$astraPersistentApprovedPath = Join-Path $testBase 'task-state.astra-persistent-approved.json'
+Write-CuxAtomicText $astraPersistentApprovedPath (($astraPersistent | ConvertTo-Json -Depth 10) + "`n")
+foreach ($validator in $astraTaskValidators) {
+    $result = & $validator -Path $astraPersistentApprovedPath | ConvertFrom-Json
+    if ($result.status -ne 'VALID' -or -not $result.astra_approval_required -or -not $result.astra_approval_verified) { throw "Persistent Astra coordinator approval was not validated: $validator" }
+}
+$astraPersistent.task_flags = @()
+$astraPersistentNoLongPath = Join-Path $testBase 'task-state.astra-persistent-no-long.json'
+Write-CuxAtomicText $astraPersistentNoLongPath (($astraPersistent | ConvertTo-Json -Depth 10) + "`n")
+foreach ($validator in $astraTaskValidators) {
+    $persistentWithoutLongRefused = $false
+    try { & $validator -Path $astraPersistentNoLongPath | Out-Null } catch { $persistentWithoutLongRefused = $_.Exception.Message -match 'deterministic routing' }
+    if (-not $persistentWithoutLongRefused) { throw "Persistent Astra coordinator was admitted without the long flag: $validator" }
+}
+
+$astraMaxOutsideCritical = Get-CuxUtf8Text $astraHighPath | ConvertFrom-Json
 $astraMaxOutsideCritical.coordinator.profile = 'cux_v3_astra_max_coordinator'
 $astraMaxOutsideCritical.coordinator.effort = 'max'
 $astraMaxOutsideCritical.approvals_scope = @('astra_escalation_approved=cux_v3_astra_max_coordinator; reason=user explicitly approved but class is not critical','external_route_approved=antigravity_cli; reason=user requested current task provider')
 $astraMaxOutsideCriticalPath = Join-Path $testBase 'task-state.astra-max-outside-critical.json'
 Write-CuxAtomicText $astraMaxOutsideCriticalPath (($astraMaxOutsideCritical | ConvertTo-Json -Depth 10) + "`n")
-$astraMaxOutsideCriticalRefused = $false
-try { & $taskValidator -Path $astraMaxOutsideCriticalPath | Out-Null } catch { $astraMaxOutsideCriticalRefused = $_.Exception.Message -match 'base_class=critical|deterministic routing' }
-if (-not $astraMaxOutsideCriticalRefused) { throw 'Astra Max was not refused outside critical' }
+foreach ($validator in $astraTaskValidators) {
+    $astraMaxOutsideCriticalRefused = $false
+    try { & $validator -Path $astraMaxOutsideCriticalPath | Out-Null } catch { $astraMaxOutsideCriticalRefused = $_.Exception.Message -match 'base_class=critical|deterministic routing' }
+    if (-not $astraMaxOutsideCriticalRefused) { throw "Astra Max was not refused outside critical: $validator" }
+}
 
 $handoffSanitizer = Join-Path $projectRoot 'scripts\sanitize-handoff.ps1'
 $safeHandoffSource = Join-Path $PSScriptRoot 'fixtures\handoff.valid.json'
@@ -439,10 +507,22 @@ try {
     try { & $routingScript -TaskSignature 'e2e.invalid' -BaseClass simple -CoordinatorProfile cux_v3_astra_max_coordinator -Outcome success -TestsPassed:$true | Out-Null } catch { $invalidRouteRefused = $_.Exception.Message -match 'not allowed' }
     if (-not $invalidRouteRefused) { throw 'Registry-invalid coordinator evidence was not refused' }
     if ('adequate_current_main' -notin @(Get-CuxAllowedCoordinatorProfiles simple @())) { throw 'Simple routing precedence failed' }
+    if ('cux_v3_astra_xhigh_coordinator' -notin @(Get-CuxAllowedCoordinatorProfiles simple @())) { throw 'Astra XHigh must be an eligible simple coordinator without flags' }
+    if ('cux_v3_astra_xhigh_coordinator' -notin @(Get-CuxAllowedCoordinatorProfiles standard @())) { throw 'Astra XHigh must be an eligible standard coordinator without flags' }
+    if ('cux_v3_sol_xhigh_coordinator' -notin @(Get-CuxAllowedCoordinatorProfiles simple @())) { throw 'Sol coordinator fallback must remain eligible for simple tasks' }
     if ('adequate_current_main' -notin @(Get-CuxAllowedCoordinatorProfiles standard @('bulk'))) { throw 'Bulk-only standard must remain with main' }
     if ('cux_v3_sol_medium_coordinator' -notin @(Get-CuxAllowedCoordinatorProfiles standard @('long'))) { throw 'Long standard routing precedence failed' }
-    if ('cux_v3_sol_medium_coordinator' -notin @(Get-CuxAllowedCoordinatorProfiles complex @('long'))) { throw 'Complex routing must start with Sol High' }
+    if ('cux_v3_sol_medium_coordinator' -notin @(Get-CuxAllowedCoordinatorProfiles complex @('long'))) { throw 'Complex routing must retain Sol Medium fallback' }
     if ('cux_v3_sol_medium_coordinator' -notin @(Get-CuxAllowedCoordinatorProfiles standard @('ambiguous'))) { throw 'Ambiguity must not force Astra' }
+    if ('cux_v3_astra_max_review' -in @(Get-CuxAllowedCoordinatorProfiles critical @())) { throw 'Astra Max review must not be a coordinator candidate' }
+    $maxReviewWithoutApprovalRefused = $false
+    try { Assert-CuxAstraApproval 'cux_v3_astra_max_review' 'critical' @() | Out-Null } catch { $maxReviewWithoutApprovalRefused = $true }
+    if (-not $maxReviewWithoutApprovalRefused) { throw 'Critical Astra Max review was accepted without explicit consent' }
+    $maxReviewApproval = Assert-CuxAstraApproval 'cux_v3_astra_max_review' 'critical' @('astra_escalation_approved=cux_v3_astra_max_review; reason=critical independent review')
+    if (-not $maxReviewApproval.required -or -not $maxReviewApproval.approved) { throw 'Critical Astra Max review consent was not validated' }
+    $maxReviewOutsideCriticalRefused = $false
+    try { Assert-CuxAstraApproval 'cux_v3_astra_max_review' 'complex' @('astra_escalation_approved=cux_v3_astra_max_review; reason=noncritical review') | Out-Null } catch { $maxReviewOutsideCriticalRefused = $true }
+    if (-not $maxReviewOutsideCriticalRefused) { throw 'Astra Max review was accepted outside critical' }
     $criticalProfiles = @(Get-CuxAllowedCoordinatorProfiles critical @('ambiguous'))
     if ('cux_v3_sol_medium_coordinator' -notin $criticalProfiles) { throw 'Critical routing must start below Max' }
     if ('cux_v3_sol_max_coordinator' -notin $criticalProfiles -or 'cux_v3_astra_max_coordinator' -notin $criticalProfiles) { throw 'Critical routing must retain justified Max candidates' }

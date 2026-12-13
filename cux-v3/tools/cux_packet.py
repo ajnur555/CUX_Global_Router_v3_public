@@ -133,6 +133,15 @@ def validate_packet(path):
             raise PacketError('evidence hash/scope mismatch')
     if role == 'reviewer':
         reviewer_budget(packet)
+        if packet.get('reviewer_profile') == 'cux_v3_astra_max_review':
+            if packet.get('base_class') != 'critical':
+                raise PacketError('Astra Max reviewer requires critical base class')
+            approval = packet.get('human_approval')
+            if not isinstance(approval, dict) or approval.get('role') != 'reviewer':
+                raise PacketError('Astra Max reviewer requires explicit human reviewer approval')
+            for key in ('message_ref', 'scope'):
+                if not isinstance(approval.get(key), str) or not approval[key].strip():
+                    raise PacketError('Astra Max reviewer approval missing human ' + key)
     elif 'read_budget_extension' in packet:
         raise PacketError('read budget extensions are only for Astra reviewers')
     if role == 'publisher':

@@ -181,7 +181,9 @@ foreach ($script in Get-ChildItem -LiteralPath (Join-Path $projectRoot 'scripts'
     $null = [Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$parseErrors)
     if ($parseErrors.Count) { $errors.Add("PowerShell parse error: $($script.Name)") }
 }
-foreach ($profile in Get-ChildItem -LiteralPath (Join-Path $projectRoot 'agents') -Filter 'cux_v3_*.toml' -File) {
+$agentProfiles = @(Get-ChildItem -LiteralPath (Join-Path $projectRoot 'agents') -Filter 'cux_v3_*.toml' -File)
+if ($agentProfiles.Count -ne 28) { $errors.Add('Expected exactly 28 CUX agent profiles') }
+foreach ($profile in $agentProfiles) {
     $text = Get-CuxUtf8Text $profile.FullName
     foreach ($required in @('name =','description =','model =','model_reasoning_effort =','developer_instructions =')) {
         if ($text -notmatch [regex]::Escape($required)) { $errors.Add("Profile missing $required : $($profile.Name)") }
@@ -204,7 +206,7 @@ foreach ($profile in Get-ChildItem -LiteralPath (Join-Path $projectRoot 'agents'
         }
     }
     if ($profile.BaseName -eq 'cux_v3_sol_xhigh_coordinator') {
-        foreach ($clause in @('The profile name grants no coordinator ownership','Ordinary main defaults to GPT-6.2 Sol XHigh','CODE_REPAIR: act only as a narrow worker','failed Luna Max then two failed Terra High/XHigh attempts (initial exact-scope implementation plus one focused repair), or after two failed direct Terra attempts (initial attempt plus one same-profile repair)','cap 100 model steps/run','Never start the whole project, take coordinator ownership','AUDIT: inspect only a ready goal/changed diff/invariants/tests-readbacks packet; read-only, no code edits or agent launches, delta-only','cap 30 model steps/run and cumulative read_budget<=12','COORDINATOR_REPLACEMENT: persistent coordination is allowed only by explicit human replacement permission, complete state handoff, explicit prior-owner release and sole ownership with no overlap')) {
+        foreach ($clause in @('The profile name grants no coordinator ownership','Ordinary main and Coordinator default to GPT-6.3 Astra XHigh','CODE_REPAIR: act only as a narrow worker','failed Luna Max then two failed Terra High/XHigh attempts (initial exact-scope implementation plus one focused repair), or after two failed direct Terra attempts (initial attempt plus one same-profile repair)','cap 100 model steps/run','Never start the whole project, take coordinator ownership','AUDIT: inspect only a ready goal/changed diff/invariants/tests-readbacks packet; read-only, no code edits or agent launches, delta-only','cap 30 model steps/run and cumulative read_budget<=12','COORDINATOR_REPLACEMENT: persistent coordination is allowed only by explicit human replacement permission, complete state handoff, explicit prior-owner release and sole ownership with no overlap')) {
             if (-not $text.Contains($clause)) { $errors.Add("Sol XHigh profile missing conditional role clause '$clause'") }
         }
         if ($text.Contains('Ты единственный persistent coordinator')) { $errors.Add('Sol XHigh must not unconditionally own coordination') }
@@ -260,7 +262,23 @@ $registryPath = Join-Path $codexHome 'cux-v3\registry.json'
 if (Test-Path -LiteralPath $registryPath) {
     try { $registry = Get-CuxUtf8Text $registryPath | ConvertFrom-Json } catch { $registry = $null; $errors.Add('Installed registry is invalid JSON') }
     if ($registry) {
+        $execution = $registry.routing_policy
         foreach ($routeError in @(Test-CuxExternalRouteRegistry -Registry $registry -CodexHome $codexHome)) { $errors.Add($routeError) }
+        $sourceProfileNames = @($agentProfiles | ForEach-Object { $_.BaseName } | Sort-Object -Unique)
+        $registeredProfileNames = @($registry.profiles.PSObject.Properties | ForEach-Object { $_.Name } | Sort-Object -Unique)
+        if ($sourceProfileNames.Count -ne 28 -or $registeredProfileNames.Count -ne 28) { $errors.Add('Expected exactly 28 source and registered agent profiles') }
+        foreach ($profileName in $sourceProfileNames) {
+            $registeredProfile = $registry.profiles.PSObject.Properties[$profileName]
+            if (-not $registeredProfile) { $errors.Add("Agent profile is missing from registry: $profileName"); continue }
+            $profile = $agentProfiles | Where-Object { $_.BaseName -eq $profileName } | Select-Object -First 1
+            $profileText = Get-CuxUtf8Text $profile.FullName
+            $profileModel = [regex]::Match($profileText, '(?m)^model\s*=\s*"([^"]+)"\s*$')
+            $profileEffort = [regex]::Match($profileText, '(?m)^model_reasoning_effort\s*=\s*"([^"]+)"\s*$')
+            if (-not $profileModel.Success -or [string]$registeredProfile.Value.model -ne $profileModel.Groups[1].Value -or -not $profileEffort.Success -or [string]$registeredProfile.Value.effort -ne $profileEffort.Groups[1].Value) {
+                $errors.Add("Agent profile model/effort differs from registry: $profileName")
+            }
+        }
+        foreach ($profileName in $registeredProfileNames) { if ($profileName -notin $sourceProfileNames) { $errors.Add("Registry profile has no agent TOML: $profileName") } }
         if ([string]$registry.browser_execution.availability_scope -ne 'per_runtime_session') { $errors.Add('Browser availability must be scoped per runtime session') }
         if ($registry.browser_execution.child_iab_failure_disables_global_browser -ne $false) { $errors.Add('Child IAB failure must not disable global browser access') }
         if ([string]$registry.browser_execution.execution_owner -ne 'current_task_main') { $errors.Add('Browser execution owner must be current_task_main') }
@@ -269,9 +287,15 @@ if (Test-Path -LiteralPath $registryPath) {
         if ($registry.PSObject.Properties['browser_operator']) { $errors.Add('Deprecated browser_operator registry block remains') }
         if ($registry.profiles.PSObject.Properties['cux_v3_terra_medium_browser_operator']) { $errors.Add('Deprecated browser operator profile remains') }
         if ([int]$registry.adaptive_routing.minimum_comparable_examples_per_route -lt 10 -or [int]$registry.adaptive_routing.minimum_total_events -lt 30) { $errors.Add('Adaptive-routing evidence thresholds are too low') }
-        if ([string]$registry.adaptive_routing.internal_default -ne 'cux_v3_sol_medium_coordinator' -or [string]$registry.adaptive_routing.coding_fallback -ne 'cux_v3_luna_max_code_worker') { $errors.Add('GPT-6 internal route defaults are invalid') }
+        if ([string]$registry.adaptive_routing.internal_default -ne 'cux_v3_astra_xhigh_coordinator' -or [string]$registry.adaptive_routing.coding_fallback -ne 'cux_v3_luna_max_code_worker') { $errors.Add('GPT-6 internal route defaults are invalid') }
+        if ([string]$execution.coordination_default -ne 'gpt-6.3-astra' -or [string]$execution.coordination_default_effort -ne 'xhigh' -or [string]$execution.coordination_default_profile -ne 'cux_v3_astra_xhigh_coordinator' -or [string]$execution.coordinator_model_fallback -ne 'gpt-6.2-sol' -or [string]$execution.coordinator_fallback_profile -ne 'cux_v3_sol_xhigh_coordinator') { $errors.Add('Main/coordinator defaults or Sol fallback are invalid') }
+        $release = $execution.github_release
+        if ([string]$release.profile -ne 'cux_v3_astra_max_release_worker' -or [string]$release.model -ne 'gpt-6.3-astra' -or [string]$release.effort -ne 'max' -or [string]$release.fallback_profile -ne 'cux_v3_sol_max_release_worker' -or [string]$release.fallback_model -ne 'gpt-6.2-sol' -or [string]$release.fallback_effort -ne 'max' -or $release.automatic_fallback_allowed -ne $false -or [int]$execution.efficiency.publisher_stage_extra_read_budget -ne 25 -or $execution.efficiency.publisher_read_budget_cumulative_across_resume -ne $true) { $errors.Add('Publisher default, Sol reserve, or 25-read stage cap is invalid') }
+        $efficiency = $execution.efficiency
+        $expectedAstraExemptions = @('main_xhigh','coordinator_xhigh','github_publisher_max','sensitive_scope_audit_high_xhigh','third_tier_code_repair_high_xhigh')
+        $actualAstraExemptions = @($efficiency.standard_astra_role_approval_exemptions)
+        if ($efficiency.capability_requires_explicit_human_approval -ne $true -or ($actualAstraExemptions -join '|') -ne ($expectedAstraExemptions -join '|') -or $efficiency.critical_max_coordinator_or_audit_requires_separate_human_approval -ne $true -or $efficiency.persistent_coordinator_subagent_requires_separate_human_approval -ne $true) { $errors.Add('Astra role-approval exemptions or critical Max/Persistent consent predicates are invalid') }
         if ([string]$registry.routing_policy.luna_coding.model -ne 'gpt-6-luna' -or [string]$registry.routing_policy.luna_coding.effort -ne 'max' -or [string]$registry.routing_policy.luna_coding.default_profile -ne 'cux_v3_luna_max_code_worker') { $errors.Add('GPT-6 Luna route must use the canonical max profile') }
-        $execution = $registry.routing_policy
         $caps = $execution.model_step_caps_per_run
         if ([string]$execution.spawn_fork_turns -ne 'none' -or $execution.fork_turns_all_allowed -ne $false -or [int]$caps.luna -ne 60 -or [int]$caps.terra -ne 60 -or [int]$caps.sol_high_code -ne 100 -or [int]$caps.sol_xhigh_code -ne 100 -or [int]$caps.sol_high_xhigh_audit -ne 30 -or [int]$caps.astra_high_xhigh_audit -ne 40) { $errors.Add('Invalid CUX fork/model-step caps') }
         if ([int]$execution.audit_read_budget_cumulative_per_stage -ne 20 -or [string]$execution.model_step_counter -ne 'actual_runtime_metadata_excludes_user_turns_and_tool_calls' -or $execution.cap_carries_across_compaction_resume -ne $true -or $execution.main_stops_own_agent_at_cap -ne $true -or $execution.new_work_after_cap_allowed -ne $false -or $execution.native_hard_interception_claimed -ne $false) { $errors.Add('Invalid CUX cap accounting or enforcement contract') }
@@ -285,8 +309,10 @@ if (Test-Path -LiteralPath $registryPath) {
         if ([int]$terra.luna_code_failure_repair_attempts -ne 1 -or [string]$terra.sol_high_after_luna_repair_failure -ne 'after_two_terra_attempts_exact_narrow_nontrivial_defect_no_retry' -or [int]$terra.direct_terra_repair_attempts_after_initial_failure -ne 1 -or [string]$terra.sol_high_after_terra_failure -ne 'direct_path_second_failed_iteration_or_luna_path_second_terra_attempt_narrow_nontrivial_defect' -or [int]$terra.max_model_steps_per_run -ne 60) { $errors.Add('Terra/Luna repair ladder is invalid') }
         foreach ($trigger in @('heavy_crossmodule_migration_gt_5_related_files','complex_external_api_integration','deep_contract_changing_refactor')) { if ($trigger -notin $terra.direct_entry_triggers) { $errors.Add("Missing direct Terra entry trigger: $trigger") } }
         if (@($terra.implementation_triggers).Count -ne 1 -or $terra.implementation_triggers[0] -ne 'first_failed_luna_code_scope' -or $terra.retry_other_terra_effort_after_failure -ne $false) { $errors.Add('Terra implementation must be Luna-first and avoid effort retry') }
-        if ([string]$registry.routing_policy.independent_audit.default_model -ne 'gpt-6.2-sol' -or [string]$registry.routing_policy.independent_audit.default_effort -ne 'high') { $errors.Add('Independent audit default must be Sol High') }
-        if ($registry.routing_policy.independent_audit.read_only -ne $true -or $registry.routing_policy.independent_audit.ready_packet_only -ne $true -or [int]$registry.routing_policy.independent_audit.max_model_steps_per_run -ne 30 -or [int]$registry.routing_policy.independent_audit.cumulative_read_budget_per_stage -ne 12) { $errors.Add('Sol High/XHigh audit caps or packet gate are invalid') }
+        $audit = $registry.routing_policy.independent_audit
+        if ([string]$audit.default_model -ne 'gpt-6.3-astra' -or [string]$audit.default_effort -ne 'high' -or [string]$audit.default_profile -ne 'cux_v3_astra_high_release_review' -or [string]$audit.fallback_model -ne 'gpt-6.2-sol' -or [string]$audit.fallback_profiles[0] -ne 'cux_v3_sol_high_worker' -or [string]$audit.fallback_profiles[1] -ne 'cux_v3_sol_xhigh_coordinator' -or [string]$audit.critical_max_profile -ne 'cux_v3_astra_max_review' -or [string]$audit.critical_max_requires_base_class -ne 'critical' -or $audit.critical_max_requires_separate_human_approval -ne $true) { $errors.Add('Independent audit defaults, Sol reserve, or critical Max consent are invalid') }
+        if ($audit.read_only -ne $true -or $audit.ready_packet_only -ne $true -or [int]$audit.max_model_steps_per_run -ne 40 -or [int]$audit.cumulative_read_budget_per_stage -ne 20) { $errors.Add('Astra High/XHigh audit caps or packet gate are invalid') }
+        if ([int]$audit.fallback_max_model_steps_per_run -ne 30 -or [int]$audit.fallback_cumulative_read_budget_per_stage -ne 12) { $errors.Add('Sol High/XHigh audit fallback caps are invalid') }
         if ($registry.routing_policy.astra_release_review.read_only -ne $true -or $registry.routing_policy.astra_release_review.ready_packet_only -ne $true -or [int]$registry.routing_policy.astra_release_review.max_model_steps_per_run -ne 40 -or [int]$registry.routing_policy.astra_release_review.cumulative_read_budget_per_stage -ne 20) { $errors.Add('Astra High/XHigh review caps or packet gate are invalid') }
         foreach ($profileEntry in $registry.profiles.PSObject.Properties) {
             if ([string]$profileEntry.Value.model -notin @('gpt-6.2-sol','gpt-6-luna','gpt-6.3-astra','gpt-6.1-terra')) { $errors.Add("Legacy model in registry: $($profileEntry.Name)") }

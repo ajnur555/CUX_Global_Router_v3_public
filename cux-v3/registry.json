@@ -78,7 +78,8 @@
       "effort": "max",
       "capabilities": [
         "coordination",
-        "critical_only"
+        "critical_only",
+        "separate_human_approval_required"
       ],
       "availability": "host_schema_confirmed"
     },
@@ -86,7 +87,8 @@
       "model": "gpt-6.3-astra",
       "effort": "persistent",
       "capabilities": [
-        "coordination"
+        "coordination",
+        "separate_human_approval_required"
       ],
       "availability": "host_schema_confirmed_pending_profile_smoke"
     },
@@ -155,7 +157,8 @@
       "model": "gpt-6.3-astra",
       "effort": "high",
       "capabilities": [
-        "capability_worker"
+        "capability_worker",
+        "narrow_code_repair"
       ],
       "availability": "tool_capability_pending"
     },
@@ -163,7 +166,8 @@
       "model": "gpt-6.3-astra",
       "effort": "xhigh",
       "capabilities": [
-        "capability_worker"
+        "capability_worker",
+        "narrow_code_repair"
       ],
       "availability": "tool_capability_pending"
     },
@@ -187,9 +191,21 @@
       "model": "gpt-6.3-astra",
       "effort": "max",
       "capabilities": [
-        "review"
+        "review",
+        "critical_only",
+        "separate_human_approval_required"
       ],
       "availability": "host_schema_confirmed"
+    },
+    "cux_v3_astra_max_release_worker": {
+      "model": "gpt-6.3-astra",
+      "effort": "max",
+      "capabilities": [
+        "github_release",
+        "publisher",
+        "release_only"
+      ],
+      "availability": "configured_pending_runtime_metadata"
     },
     "cux_v3_sol_max_release_worker": {
       "model": "gpt-6.2-sol",
@@ -197,7 +213,8 @@
       "capabilities": [
         "github_release",
         "publisher",
-        "release_only"
+        "release_only",
+        "compatible_fallback"
       ],
       "availability": "configured_pending_runtime_metadata"
     },
@@ -207,7 +224,8 @@
       "capabilities": [
         "independent_review",
         "read_only",
-        "architecture_security_release_only"
+        "sensitive_scope_final_audit",
+        "architecture_release_review"
       ],
       "availability": "configured_pending_runtime_metadata"
     },
@@ -217,7 +235,8 @@
       "capabilities": [
         "independent_review",
         "read_only",
-        "architecture_security_release_only"
+        "sensitive_scope_final_audit",
+        "architecture_release_review"
       ],
       "availability": "configured_pending_runtime_metadata"
     },
@@ -533,7 +552,7 @@
       "attempts"
     ],
     "subjective_quality_is_sufficient": false,
-    "internal_default": "cux_v3_sol_medium_coordinator",
+    "internal_default": "cux_v3_astra_xhigh_coordinator",
     "coding_fallback": "cux_v3_luna_max_code_worker",
     "age_decay_days": 90,
     "per_machine_append_only": true,
@@ -571,9 +590,12 @@
     "main_stops_own_agent_at_cap": true,
     "new_work_after_cap_allowed": false,
     "native_hard_interception_claimed": false,
-    "coordination_default": "gpt-6.2-sol",
+    "coordination_default": "gpt-6.3-astra",
     "coordination_default_effort": "xhigh",
-    "coordinator_model_fallback": "none_report_unavailable",
+    "coordination_default_profile": "cux_v3_astra_xhigh_coordinator",
+    "coordinator_model_fallback": "gpt-6.2-sol",
+    "coordinator_fallback_profile": "cux_v3_sol_xhigh_coordinator",
+    "coordinator_fallback_requires_explicit_selection": true,
     "coding_default": "gpt-6-luna",
     "luna_coding": {
       "model": "gpt-6-luna",
@@ -595,14 +617,19 @@
       "rework_and_regressions"
     ],
     "github_release": {
-      "profile": "cux_v3_sol_max_release_worker",
-      "model": "gpt-6.2-sol",
+      "profile": "cux_v3_astra_max_release_worker",
+      "model": "gpt-6.3-astra",
       "effort": "max",
+      "fallback_profile": "cux_v3_sol_max_release_worker",
+      "fallback_model": "gpt-6.2-sol",
+      "fallback_effort": "max",
       "executor": "subagent",
       "main_effort_unchanged": true,
       "automatic_fallback_allowed": false
     },
     "astra_release_review": {
+      "standard_high_xhigh_roles_require_separate_model_approval": false,
+      "critical_max_requires_separate_human_approval": true,
       "triggers": [
         "architecture_release",
         "explicit_human_request"
@@ -630,16 +657,33 @@
     },
     "independent_audit": {
       "minimum_reasoning_effort": "high",
-      "default_model": "gpt-6.2-sol",
+      "default_profile": "cux_v3_astra_high_release_review",
+      "default_model": "gpt-6.3-astra",
       "default_effort": "high",
+      "escalation_profile": "cux_v3_astra_xhigh_release_review",
+      "xhigh_requires_high_insufficiency_evidence": true,
+      "critical_max_profile": "cux_v3_astra_max_review",
+      "critical_max_requires_base_class": "critical",
+      "critical_max_requires_separate_human_approval": true,
+      "fallback_profiles": [
+        "cux_v3_sol_high_worker",
+        "cux_v3_sol_xhigh_coordinator"
+      ],
+      "fallback_model": "gpt-6.2-sol",
+      "fallback_efforts": [
+        "high",
+        "xhigh"
+      ],
       "reject_author_model_effort_pair": true,
       "verify_actual_runtime": true,
       "automatic_medium_fallback_allowed": false,
       "reuse_revision_bound_review": true,
       "read_only": true,
       "ready_packet_only": true,
-      "max_model_steps_per_run": 30,
-      "cumulative_read_budget_per_stage": 12,
+      "max_model_steps_per_run": 40,
+      "cumulative_read_budget_per_stage": 20,
+      "fallback_max_model_steps_per_run": 30,
+      "fallback_cumulative_read_budget_per_stage": 12,
       "required_packet_sections": [
         "approved_checkpoint",
         "criteria",
@@ -657,6 +701,15 @@
       "model_visible_wait_max_seconds": 60,
       "review_stage_extra_read_budget": 20,
       "capability_requires_explicit_human_approval": true,
+      "standard_astra_role_approval_exemptions": [
+        "main_xhigh",
+        "coordinator_xhigh",
+        "github_publisher_max",
+        "sensitive_scope_audit_high_xhigh",
+        "third_tier_code_repair_high_xhigh"
+      ],
+      "critical_max_coordinator_or_audit_requires_separate_human_approval": true,
+      "persistent_coordinator_subagent_requires_separate_human_approval": true,
       "native_tool_interception": false,
       "reuse_requires_source_environment_conditions": true,
       "success_output_only_compact": true,
@@ -686,6 +739,22 @@
         "first_failed_luna_code_scope"
       ],
       "luna_code_failure_repair_attempts": 1,
+      "third_tier_code_route": {
+        "trigger": "after_two_terra_attempts_exact_narrow_nontrivial_defect_no_retry",
+        "default_profiles": [
+          "cux_v3_astra_high_capability_worker",
+          "cux_v3_astra_xhigh_capability_worker"
+        ],
+        "default_model": "gpt-6.3-astra",
+        "operation_scope_requires_approved_checkpoint": true,
+        "extra_astra_model_approval_required": false,
+        "fallback_profiles": [
+          "cux_v3_sol_high_worker",
+          "cux_v3_sol_xhigh_coordinator"
+        ],
+        "fallback_model": "gpt-6.2-sol",
+        "automatic_fallback_allowed": false
+      },
       "sol_high_after_luna_repair_failure": "after_two_terra_attempts_exact_narrow_nontrivial_defect_no_retry",
       "direct_entry_triggers": [
         "heavy_crossmodule_migration_gt_5_related_files",
@@ -702,7 +771,8 @@
         "cux_v3_terra_high_worker"
       ],
       "real_ui_account_auth_owner": "current_task_main",
-      "sensitive_audit_minimum": "sol_high",
+      "sensitive_audit_minimum": "astra_high",
+      "sensitive_audit_fallback": "sol_high_xhigh",
       "sensitive_audit_scopes": [
         "money",
         "ads",

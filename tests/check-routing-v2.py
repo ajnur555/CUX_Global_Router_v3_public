@@ -24,11 +24,16 @@ assert execution['main_stops_own_agent_at_cap'] is True
 assert execution['new_work_after_cap_allowed'] is False
 assert execution['native_hard_interception_claimed'] is False
 profiles = list((root / 'agents').glob('*.toml'))
-assert len(profiles) == 27, 'Public snapshot must contain exactly 27 agent profiles'
+assert len(profiles) == 28, 'Public snapshot must contain exactly 28 agent profiles'
+profile_names = {path.stem for path in profiles}
+assert set(registry['profiles']) == profile_names, 'Public agent profiles must match registry names exactly'
 for path in profiles:
     profile = tomllib.loads(path.read_text(encoding='utf-8-sig'))
     assert not profile['model'].startswith('gpt-5'), path.name
     assert profile['name'] == path.stem, path.name
+    registered = registry['profiles'][profile['name']]
+    assert profile['model'] == registered['model'], path.name
+    assert profile['model_reasoning_effort'] == registered['effort'], path.name
     required_keys = {'name', 'description', 'model', 'model_reasoning_effort', 'developer_instructions'}
     assert required_keys <= set(profile) <= required_keys | {'sandbox_mode'}, path.name
     if 'sandbox_mode' in profile:
@@ -88,17 +93,29 @@ for rel in ('scripts/Cux.Common.ps1', 'cux-v3/tools/Cux.Common.ps1'):
     text = (root / rel).read_text(encoding='utf-8-sig')
     assert 'inference work must route to antigravity_cli first' not in text
     assert 'External route requires exactly one explicit current-task approval' in text
+    approval = text.split('function Assert-CuxAstraApproval', 1)[1].split('function ConvertFrom-CuxLegacyTaskClass', 1)[0]
+    assert "if ($CoordinatorProfile -notin @('cux_v3_astra_max_coordinator','cux_v3_astra_max_review','cux_v3_astra_persistent_coordinator'))" in approval
+    assert 'return [pscustomobject]@{ required=$false; approved=$true; profile=$CoordinatorProfile }' in approval
+    assert 'astra_escalation_approved=' in approval
 release_policy = (root / 'cux-v3/policies/GITHUB_RELEASE.md').read_text(encoding='utf-8')
-publisher = tomllib.loads((root / 'agents/cux_v3_sol_max_release_worker.toml').read_text(encoding='utf-8'))
-assert publisher['model'] == 'gpt-6.2-sol'
-assert publisher['model_reasoning_effort'] == 'max'
+publisher = tomllib.loads((root / 'agents/cux_v3_astra_max_release_worker.toml').read_text(encoding='utf-8'))
+sol_publisher = tomllib.loads((root / 'agents/cux_v3_sol_max_release_worker.toml').read_text(encoding='utf-8'))
+assert publisher['model'] == registry['profiles'][publisher['name']]['model'] == 'gpt-6.3-astra'
+assert publisher['model_reasoning_effort'] == registry['profiles'][publisher['name']]['effort'] == 'max'
+assert sol_publisher['model'] == registry['profiles'][sol_publisher['name']]['model'] == 'gpt-6.2-sol'
+assert sol_publisher['model_reasoning_effort'] == registry['profiles'][sol_publisher['name']]['effort'] == 'max'
 release = registry['routing_policy']['github_release']
-assert registry['routing_policy']['coordination_default'] == 'gpt-6.2-sol'
+assert registry['routing_policy']['coordination_default'] == 'gpt-6.3-astra'
 assert registry['routing_policy']['coordination_default_effort'] == 'xhigh'
+assert registry['routing_policy']['coordination_default_profile'] == 'cux_v3_astra_xhigh_coordinator'
+assert registry['routing_policy']['coordinator_model_fallback'] == 'gpt-6.2-sol'
+assert registry['routing_policy']['coordinator_fallback_profile'] == 'cux_v3_sol_xhigh_coordinator'
 assert 'release_default_effort' not in registry['routing_policy']
 assert 'release_default' not in registry['routing_policy']
 assert release['profile'] == publisher['name']
 assert release['model'] == publisher['model'] and release['effort'] == 'max'
+assert release['fallback_profile'] == sol_publisher['name']
+assert release['fallback_model'] == sol_publisher['model'] and release['fallback_effort'] == 'max'
 assert release['executor'] == 'subagent' and release['automatic_fallback_allowed'] is False
 review = registry['routing_policy']['astra_release_review']
 assert set(review['triggers']) == {'architecture_release', 'explicit_human_request'}
@@ -121,7 +138,13 @@ assert registry['routing_policy']['max_concurrent_subagents'] == 2
 audit_policy = (root / 'cux-v3/policies/AUDITS.md').read_text(encoding='utf-8')
 audit = registry['routing_policy']['independent_audit']
 assert audit['minimum_reasoning_effort'] == audit['default_effort'] == 'high'
-assert audit['default_model'] == 'gpt-6.2-sol'
+assert audit['default_model'] == 'gpt-6.3-astra'
+assert audit['default_profile'] == 'cux_v3_astra_high_release_review'
+assert audit['fallback_model'] == 'gpt-6.2-sol'
+assert audit['fallback_profiles'] == ['cux_v3_sol_high_worker', 'cux_v3_sol_xhigh_coordinator']
+assert audit['fallback_efforts'] == ['high', 'xhigh']
+assert audit['max_model_steps_per_run'] == 40 and audit['cumulative_read_budget_per_stage'] == 20
+assert audit['fallback_max_model_steps_per_run'] == 30 and audit['fallback_cumulative_read_budget_per_stage'] == 12
 assert audit['reject_author_model_effort_pair'] is True
 assert audit['verify_actual_runtime'] is True
 assert audit['automatic_medium_fallback_allowed'] is False
@@ -143,6 +166,12 @@ assert efficiency['output_max_chars'] == 8000
 assert efficiency['review_stage_extra_read_budget'] == 20
 assert efficiency['native_tool_interception'] is False
 assert efficiency['capability_requires_explicit_human_approval'] is True
+assert efficiency['standard_astra_role_approval_exemptions'] == [
+    'main_xhigh', 'coordinator_xhigh', 'github_publisher_max',
+    'sensitive_scope_audit_high_xhigh', 'third_tier_code_repair_high_xhigh',
+]
+assert efficiency['critical_max_coordinator_or_audit_requires_separate_human_approval'] is True
+assert efficiency['persistent_coordinator_subagent_requires_separate_human_approval'] is True
 assert efficiency['success_output_only_compact'] is True
 assert efficiency['failure_diagnostics_unabridged'] is True
 assert efficiency['final_release_requires_fresh_checks'] is True
@@ -167,7 +196,7 @@ assert luna_route['after_first_failed_code_attempt'] == 'terra_initial_exact_sco
 for compat in luna_route['compatibility_profiles']:
     profile = tomllib.loads((root / f'agents/{compat}.toml').read_text(encoding='utf-8'))
     assert profile['model'] == 'gpt-6-luna' and profile['model_reasoning_effort'] == 'max'
-publisher = tomllib.loads((root / 'agents/cux_v3_sol_max_release_worker.toml').read_text(encoding='utf-8'))
+publisher = tomllib.loads((root / 'agents/cux_v3_astra_max_release_worker.toml').read_text(encoding='utf-8'))
 assert 'не более 25 дополнительных read-вызовов' in publisher['developer_instructions']
 assert 'cumulative ledger' in publisher['developer_instructions']
 assert 'missing_context_request' in publisher['developer_instructions']
@@ -184,7 +213,13 @@ for rel in ('scripts/Cux.Common.ps1', 'cux-v3/tools/Cux.Common.ps1'):
     assert 'Get-Item -LiteralPath $target -Force' in common, f'Manifest verifier must read hidden file sizes: {rel}'
     assert 'Get-ChildItem -LiteralPath $ProjectRoot -Recurse -File -Force' in common, f'Manifest inventory must include hidden files: {rel}'
 for profile in (root / 'agents').glob('*astra*capability*.toml'):
-    assert 'явное согласие человека' in profile.read_text(encoding='utf-8')
+    text = profile.read_text(encoding='utf-8')
+    if profile.name in ('cux_v3_astra_high_capability_worker.toml', 'cux_v3_astra_xhigh_capability_worker.toml'):
+        assert 'Для стандартного третьего эшелона кода отдельное Astra-согласие не требуется' in text
+        capability_scope = 'special-tool' if profile.name == 'cux_v3_astra_high_capability_worker.toml' else 'GUI'
+        assert f'Для {capability_scope}/visual/Blender capability отдельное согласие человека на точный scope обязательно' in text
+    else:
+        assert 'явное согласие человека' in text
 for entry in manifest['files']:
     path = (root / entry['path']).resolve()
     assert path.is_relative_to(root), entry['path']
@@ -208,7 +243,15 @@ assert terra['sol_high_after_terra_failure'] == 'direct_path_second_failed_itera
 assert terra['max_model_steps_per_run'] == 60
 assert terra['retry_other_terra_effort_after_failure'] is False
 assert 'ordinary_review_default' not in terra and 'ordinary_review_escalation' not in terra
-assert terra['sensitive_audit_minimum'] == 'sol_high'
+assert terra['sensitive_audit_minimum'] == 'astra_high'
+assert terra['sensitive_audit_fallback'] == 'sol_high_xhigh'
+code_route = terra['third_tier_code_route']
+assert code_route['default_profiles'] == ['cux_v3_astra_high_capability_worker', 'cux_v3_astra_xhigh_capability_worker']
+assert code_route['default_model'] == 'gpt-6.3-astra'
+assert code_route['operation_scope_requires_approved_checkpoint'] is True
+assert code_route['extra_astra_model_approval_required'] is False
+assert code_route['fallback_profiles'] == ['cux_v3_sol_high_worker', 'cux_v3_sol_xhigh_coordinator']
+assert code_route['fallback_model'] == 'gpt-6.2-sol' and code_route['automatic_fallback_allowed'] is False
 assert terra['real_ui_account_auth_owner'] == 'current_task_main'
 for effort in ('high', 'xhigh'):
     name = f'cux_v3_terra_{effort}_worker'
@@ -241,18 +284,17 @@ for requirement in ('ready goal/changed diff/invariants/tests-readbacks packet',
 for requirement in ('explicit human replacement permission', 'complete state handoff', 'explicit prior-owner release', 'sole ownership with no overlap'):
     assert requirement in coordinator_role, requirement
 assert 'The profile name grants no coordinator ownership' in xhigh_instruction
-assert 'Ordinary main defaults to GPT-6.2 Sol XHigh' in xhigh_instruction
+assert 'Ordinary main and Coordinator default to GPT-6.3 Astra XHigh' in xhigh_instruction
 assert 'Ты единственный persistent coordinator' not in xhigh_instruction
 assert registry['profiles'][sol_xhigh['name']]['capabilities'] == ['narrow_code_repair', 'independent_audit', 'explicit_human_replacement_coordination']
 for rel in ('AGENTS.md', 'AGENTS.override.md', 'developer-instructions.txt', 'cux-v3/policies/EFFICIENCY.md', 'cux-v3/policies/ROUTING.md'):
     path = root / rel
     if rel == 'AGENTS.override.md' and not path.exists():
         continue
-    assert 'Sol High/XHigh code' in path.read_text(encoding='utf-8'), rel
-sol_audit = registry['routing_policy']['independent_audit']
-assert sol_audit['read_only'] is True and sol_audit['ready_packet_only'] is True
-assert sol_audit['max_model_steps_per_run'] == 30 and sol_audit['cumulative_read_budget_per_stage'] == 12
-assert sol_audit['required_packet_sections'] == ['approved_checkpoint', 'criteria', 'goal', 'changed_diff', 'invariants', 'tests_readbacks']
+    text = path.read_text(encoding='utf-8')
+    assert 'Astra High' in text and 'Sol High/XHigh' in text, rel
+assert audit['read_only'] is True and audit['ready_packet_only'] is True
+assert audit['required_packet_sections'] == ['approved_checkpoint', 'criteria', 'goal', 'changed_diff', 'invariants', 'tests_readbacks']
 astra_release = registry['routing_policy']['astra_release_review']
 assert astra_release['read_only'] is True and astra_release['ready_packet_only'] is True
 assert astra_release['max_model_steps_per_run'] == 40 and astra_release['cumulative_read_budget_per_stage'] == 20
@@ -281,6 +323,9 @@ assert not list((root / 'agents').glob('cux_v3_terra_*_review.toml'))
 
 routing = (root / 'cux-v3/policies/ROUTING.md').read_text(encoding='utf-8')
 inbox_template = (root / 'cux-v3/templates/INBOX.md').read_text(encoding='utf-8')
+assert 'Не требуй отдельный `astra_escalation_approved` для Astra main/Coordinator xhigh, штатных Astra High/XHigh reviewer и capability-worker ролей или Astra Max publisher' in routing
+assert 'Для стандартного третьего эшелона кода отдельное Astra-согласие не требуется' in tomllib.loads((root / 'agents/cux_v3_astra_high_capability_worker.toml').read_text(encoding='utf-8'))['developer_instructions']
+assert 'Для стандартного третьего эшелона кода отдельное Astra-согласие не требуется' in tomllib.loads((root / 'agents/cux_v3_astra_xhigh_capability_worker.toml').read_text(encoding='utf-8'))['developer_instructions']
 for requirement in (
     'действующему Координатору целевого проекта', 'Координатора нет',
     'человек назвал точный чат', 'project_id, thread_id и title',
@@ -293,14 +338,14 @@ for requirement in (
 main_route = next(line for line in routing.splitlines() if line.startswith('2. Текущий main'))
 coordinator = routing.split('## Проектная роль «Координатор»', 1)[1]
 coordinator_route = next(line for line in coordinator.splitlines() if line.startswith('2. Для роли'))
-assert '`gpt-6.2-sol`/`xhigh` по умолчанию' in main_route
+assert '`gpt-6.3-astra`/`xhigh` по умолчанию' in main_route
 assert '`gpt-6.2-sol`/`xhigh|max`' in main_route
-assert '`gpt-6.3-astra`/`xhigh|max|persistent`' in main_route
-assert 'выбранные пользователем' in main_route and 'actual runtime' in main_route
-assert '`gpt-6.2-sol`/`xhigh` — по умолчанию' in coordinator_route
-assert all(value in coordinator_route for value in ('`max`', '`gpt-6.3-astra`/`xhigh|max|persistent`', 'Выбранные пользователем', 'runtime metadata'))
-delegation = next(line for line in routing.splitlines() if line.startswith('Именованная Astra-делегация'))
-assert 'отдельным явным согласованием' in delegation
+assert '`gpt-6.3-astra`/`max|persistent`' in main_route
+assert 'выбранной пользователем' in main_route and 'actual runtime' in main_route
+assert '`gpt-6.3-astra`/`xhigh` — по умолчанию' in coordinator_route
+assert all(value in coordinator_route for value in ('`gpt-6.2-sol`/`xhigh|max`', '`gpt-6.3-astra`/`max|persistent`', 'Выбранную пользователем', 'runtime metadata'))
+delegation = next(line for line in routing.splitlines() if '`cux_v3_astra_persistent_coordinator`' in line)
+assert 'Отдельный субагент `cux_v3_astra_persistent_coordinator` запускается только при обоснованной длительной сложной работе и отдельном явном согласовании.' in delegation
 for field in (
     'ID', 'Дата', 'От кого', 'project_id', 'проект', 'чат / title',
     'thread_id', 'Суть', 'Evidence', 'Статус', 'Исполнитель',
@@ -324,7 +369,7 @@ for requirement in (
     assert requirement in process, requirement
 rotation = process.split('## Автоматическая ротация длинного main', 1)[1]
 selection = next(line for line in rotation.splitlines() if line.startswith('5. После drain'))
-assert '`gpt-6.2-sol`/`xhigh` по умолчанию' in selection
+assert '`gpt-6.3-astra`/`xhigh` по умолчанию' in selection
 assert all(value in selection for value in ('`gpt-6.2-sol`/`xhigh`', '`gpt-6.3-astra`/`xhigh`', '/`max`', '/`persistent`', 'прямому выбору пользователя', 'actual runtime'))
 gate = selection.split('Для `gpt-6.3-astra`/`persistent`', 1)[1].split('После проверки возможностей', 1)[0]
 assert all(value in gate for value in ('до `mark_pending_creation` и `create_thread`', 'нативную поддержку', 'top-level `thinking: "persistent"`', 'пока значения нет в enum', 'rotation_pending', 'владение у исходного чата'))

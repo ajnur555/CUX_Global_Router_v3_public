@@ -81,6 +81,39 @@ class PacketTests(unittest.TestCase):
         self.data['human_approval'] = dict(role='capability', message_ref='human-message', scope='read-only task')
         self.assertEqual(self.save()['role'], 'capability')
 
+    def test_astra_code_repair_uses_approved_plan_scope_without_escalation_flag(self):
+        approval = dict(role='capability', message_ref='approved-checkpoint-v1',
+                        scope='CODE_REPAIR operation-123 under approved-checkpoint-v1')
+        self.data.update(role='capability', task_type='CODE_REPAIR',
+                         profile='cux_v3_astra_high_capability_worker', human_approval=approval)
+        packet = self.save()
+        self.assertEqual(packet['human_approval'], approval)
+        self.assertNotIn('astra_escalation_approved', packet)
+
+    def test_astra_max_reviewer_requires_critical_class_and_human_approval(self):
+        approval = dict(role='reviewer', message_ref='approved-checkpoint-v1',
+                        scope='critical final audit')
+        self.data.update(reviewer_profile='cux_v3_astra_max_review', base_class='critical',
+                         human_approval=approval)
+        self.assertEqual(self.save()['human_approval'], approval)
+
+        self.data.pop('human_approval')
+        with self.assertRaisesRegex(p.PacketError, 'explicit human reviewer approval'):
+            self.save()
+
+        self.data['human_approval'] = approval
+        self.data['base_class'] = 'high'
+        with self.assertRaisesRegex(p.PacketError, 'critical base class'):
+            self.save()
+
+    def test_astra_high_xhigh_reviewers_need_no_separate_approval(self):
+        for profile in ('cux_v3_astra_high_release_review', 'cux_v3_astra_xhigh_release_review'):
+            with self.subTest(profile=profile):
+                self.data.update(reviewer_profile=profile)
+                self.data.pop('base_class', None)
+                self.data.pop('human_approval', None)
+                self.assertEqual(self.save()['reviewer_profile'], profile)
+
     def test_publisher_incomplete_gate(self):
         self.data.update(role='publisher', human_approval=dict(role='publisher', message_ref='human-message', scope='push'), remote='origin', branch='main', rollback='revert', operations=['push'], audit_gate='accepted', cleanup='confirmed')
         self.assertEqual(self.save()['role'], 'publisher')

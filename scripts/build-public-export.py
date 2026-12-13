@@ -195,8 +195,17 @@ def _tracked_source_files(source: Path) -> list[tuple[str, str]]:
         result.append((relative, mode))
 
     agent_profiles = [path for path, _ in result if path.startswith("agents/") and path.endswith(".toml")]
-    if len(agent_profiles) != 27:
-        raise BuildError("Expected exactly 27 tracked agent TOML profiles")
+    if len(agent_profiles) != 28:
+        raise BuildError("Expected exactly 28 tracked agent TOML profiles")
+    registry_path = source / "cux-v3" / "registry.json"
+    try:
+        registry = json.loads(registry_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BuildError("CUX registry is missing or invalid JSON") from exc
+    registered_profiles = registry.get("profiles")
+    profile_names = {PurePosixPath(path).stem for path in agent_profiles}
+    if not isinstance(registered_profiles, dict) or set(registered_profiles) != profile_names:
+        raise BuildError("Tracked agent TOML profiles must match the registry exactly")
     if not result:
         raise BuildError("The source allowlist is empty")
     return sorted(result)
