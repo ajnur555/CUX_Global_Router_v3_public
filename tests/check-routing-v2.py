@@ -290,6 +290,17 @@ for requirement in (
     'повторного запроса согласия', 'передачу доступа или секрета',
 ):
     assert requirement in routing, requirement
+main_route = next(line for line in routing.splitlines() if line.startswith('2. Текущий main'))
+coordinator = routing.split('## Проектная роль «Координатор»', 1)[1]
+coordinator_route = next(line for line in coordinator.splitlines() if line.startswith('2. Для роли'))
+assert '`gpt-6.2-sol`/`xhigh` по умолчанию' in main_route
+assert '`gpt-6.2-sol`/`xhigh|max`' in main_route
+assert '`gpt-6.3-astra`/`xhigh|max|persistent`' in main_route
+assert 'выбранные пользователем' in main_route and 'actual runtime' in main_route
+assert '`gpt-6.2-sol`/`xhigh` — по умолчанию' in coordinator_route
+assert all(value in coordinator_route for value in ('`max`', '`gpt-6.3-astra`/`xhigh|max|persistent`', 'Выбранные пользователем', 'runtime metadata'))
+delegation = next(line for line in routing.splitlines() if line.startswith('Именованная Astra-делегация'))
+assert 'отдельным явным согласованием' in delegation
 for field in (
     'ID', 'Дата', 'От кого', 'project_id', 'проект', 'чат / title',
     'thread_id', 'Суть', 'Evidence', 'Статус', 'Исполнитель',
@@ -311,5 +322,18 @@ for requirement in (
     'в приватные `HANDOFF.md` и `CHECKPOINT.md` преемника',
 ):
     assert requirement in process, requirement
+rotation = process.split('## Автоматическая ротация длинного main', 1)[1]
+selection = next(line for line in rotation.splitlines() if line.startswith('5. После drain'))
+assert '`gpt-6.2-sol`/`xhigh` по умолчанию' in selection
+assert all(value in selection for value in ('`gpt-6.2-sol`/`xhigh`', '`gpt-6.3-astra`/`xhigh`', '/`max`', '/`persistent`', 'прямому выбору пользователя', 'actual runtime'))
+gate = selection.split('Для `gpt-6.3-astra`/`persistent`', 1)[1].split('После проверки возможностей', 1)[0]
+assert all(value in gate for value in ('до `mark_pending_creation` и `create_thread`', 'нативную поддержку', 'top-level `thinking: "persistent"`', 'пока значения нет в enum', 'rotation_pending', 'владение у исходного чата'))
+create = next(line for line in rotation.splitlines() if 'В `create_thread` передай' in line)
+sol, astra = create.split('либо', 1)
+assert 'точную унаследованную пару на верхнем уровне' in sol
+assert all(value in sol for value in ('model: "gpt-6.2-sol"', 'thinking: "xhigh"', '"max"'))
+assert all(value in astra for value in ('model: "gpt-6.3-astra"', 'thinking: "xhigh"', '"max"', '"persistent"'))
+readback = rotation.split('До durable `release_ownership`', 1)[1].splitlines()[0]
+assert all(value in readback for value in ('actual runtime metadata', '`model`/`thinking`', 'rotation_pending', 'владение у исходного чата'))
 
 print(json.dumps({'status': 'PASS', 'scope': 'policy/profile/validator contract', 'profiles': len(profiles), 'cux_core_bytes': len(global_core.encode('utf-8'))}))
