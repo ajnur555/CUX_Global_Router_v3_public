@@ -322,6 +322,47 @@ assert not any(name.startswith('cux_v3_terra_') and not name.endswith('_worker')
 assert not list((root / 'agents').glob('cux_v3_terra_*_review.toml'))
 
 routing = (root / 'cux-v3/policies/ROUTING.md').read_text(encoding='utf-8')
+execution_approvals = (root / 'cux-v3/policies/EXECUTION_APPROVALS.md').read_text(encoding='utf-8')
+for policy_name, policy_text in (
+    ('ROUTING.md', routing),
+    ('EXECUTION_APPROVALS.md', execution_approvals),
+):
+    for requirement in (
+        'Если в проекте есть действующий Координатор или его подтверждённый преемник',
+        'фиксирует готовый пакет и ссылку на `HANDOFF.md` в своём `CHECKPOINT.md`',
+        'однострочный пинг Координатору',
+        'Только Координатор ставит пакет в план выпуска по приоритетам',
+        'Исполнитель может передать пакет напрямую в `GitHub` только по прямому указанию Координатора в поручении',
+        'Если в проекте нет Координатора',
+        'Если в проекте нет Координатора и подтверждённого преемника, исполнитель по-прежнему передаёт пакет напрямую в подтверждённый `GitHub`-чат своего проекта на staging/review',
+        'обратный отчёт из `GitHub` Координатору',
+    ):
+        assert requirement in policy_text, f'{policy_name}: {requirement}'
+    assert 'автоматически передай в подтверждённый `GitHub`-чат' not in policy_text, f'{policy_name}: obsolete route'
+
+dot_heading = '## Роль Dot — межпроектный ассистент'
+assert routing.count(dot_heading) == 1
+dot_role = routing.split(dot_heading, 1)[1].split(chr(10) + '## ', 1)[0]
+for requirement in (
+    'только читать `CHECKPOINT.md`, `BLOCKERS.md`, `QUESTIONS.md`, `INBOX.md` и метаданные `state_5.sqlite` без секретов',
+    'готовить сводки, собирать пакетные вопросы, тихо мониторить ЧП и напоминать об отложенных окнах',
+    'передаёт прямые поручения пользователя и пакетные утверждения',
+    'только действующему Координатору целевого проекта или его подтверждённому преемнику',
+    'Dot использует `send_message_to_thread` или `INBOX.md`',
+    'канал `dot` и точный текст либо ссылку на исходное решение пользователя',
+    'Канал `dot` обозначает только маршрут',
+    'не является решением или утверждением пользователя',
+    'не заменяет проверку действующего Координатора или его подтверждённого преемника',
+    'не расширяет решение пользователя или его scope',
+    'Dot не исполняет поручения',
+    'Он не меняет код, БД, серверы, рекламные кампании, доступы, права, `config.toml` или файлы CUX',
+    'Исполнение остаётся за Координаторами и исполнителями проектов по правилам CUX',
+    'включая «План → Утверждение» и красные линии',
+    'Не сохраняй в памяти Dot и не включай в его сводки секреты, пароли, токены, ключи или персональные данные',
+    'согласования с Dot',
+    'Dot не задерживает очереди проектов',
+):
+    assert requirement in dot_role, requirement
 inbox_template = (root / 'cux-v3/templates/INBOX.md').read_text(encoding='utf-8')
 assert 'Не требуй отдельный `astra_escalation_approved` для Astra main/Coordinator xhigh, штатных Astra High/XHigh reviewer и capability-worker ролей или Astra Max publisher' in routing
 assert 'Для стандартного третьего эшелона кода отдельное Astra-согласие не требуется' in tomllib.loads((root / 'agents/cux_v3_astra_high_capability_worker.toml').read_text(encoding='utf-8'))['developer_instructions']
