@@ -6,6 +6,28 @@ import tomllib
 import hashlib
 
 root = pathlib.Path(__file__).resolve().parents[1]
+
+
+def assert_final_confirmation_section(policy_name, policy_text):
+    lines = policy_text.splitlines()
+    heading = '## Финальное подтверждение в чате исполнителя'
+    headings = [index for index, line in enumerate(lines) if line == heading]
+    assert len(headings) == 1, (policy_name, 'expected exactly one final confirmation section')
+    start = headings[0] + 1
+    end = next((index for index in range(start, len(lines)) if lines[index].startswith('## ')), len(lines))
+    section = '\n'.join(lines[start:end]).casefold()
+    required = (
+        'PLAN_ACTIVE', 'pre-install', 'финальный аудит', 'очередь', 'GitHub v1.N',
+        'Guardian', 'deploy --apply', 'merge', 'push', 'main', 'миграция БД',
+        'не запрашивает подтверждение в своём чате', 'codex://threads/', 'полный SHA',
+        'начало и конец окна', 'часовой пояс', 'напрямую в чат исполнителя',
+        'CHECKPOINT.md', 'smoke', 'Wake-Before-Sleep', 'однострочный пинг',
+        'следующий пункт очереди',
+    )
+    for fragment in required:
+        assert fragment.casefold() in section, (policy_name, fragment)
+
+
 registry = json.loads((root / 'cux-v3/registry.json').read_text(encoding='utf-8-sig'))
 assert registry['routing_policy']['max_concurrent_subagents'] == 2
 assert registry['routing_policy']['external_route_order'] == []
@@ -98,6 +120,7 @@ for rel in ('scripts/Cux.Common.ps1', 'cux-v3/tools/Cux.Common.ps1'):
     assert 'return [pscustomobject]@{ required=$false; approved=$true; profile=$CoordinatorProfile }' in approval
     assert 'astra_escalation_approved=' in approval
 release_policy = (root / 'cux-v3/policies/GITHUB_RELEASE.md').read_text(encoding='utf-8')
+assert_final_confirmation_section('GITHUB_RELEASE.md', release_policy)
 publisher = tomllib.loads((root / 'agents/cux_v3_astra_max_release_worker.toml').read_text(encoding='utf-8'))
 sol_publisher = tomllib.loads((root / 'agents/cux_v3_sol_max_release_worker.toml').read_text(encoding='utf-8'))
 assert publisher['model'] == registry['profiles'][publisher['name']]['model'] == 'gpt-6.3-astra'
@@ -322,6 +345,7 @@ assert not any(name.startswith('cux_v3_terra_') and not name.endswith('_worker')
 assert not list((root / 'agents').glob('cux_v3_terra_*_review.toml'))
 
 routing = (root / 'cux-v3/policies/ROUTING.md').read_text(encoding='utf-8')
+assert_final_confirmation_section('ROUTING.md', routing)
 execution_approvals = (root / 'cux-v3/policies/EXECUTION_APPROVALS.md').read_text(encoding='utf-8')
 for policy_name, policy_text in (
     ('ROUTING.md', routing),
