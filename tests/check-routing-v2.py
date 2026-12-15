@@ -402,6 +402,15 @@ for requirement in (
     assert requirement in routing, requirement
 main_route = next(line for line in routing.splitlines() if line.startswith('2. Текущий main'))
 coordinator = routing.split('## Проектная роль «Координатор»', 1)[1]
+coordinator_section = coordinator.split('\n## ', 1)[0]
+simplicity = coordinator_section.split('### Принцип простоты и оптимального пути (Anti-Overengineering)\n', 1)[1].split('\n### ', 1)[0]
+for requirements in (
+    ('самый простой и быстрый путь', 'без потери качества, надёжности и безопасности'),
+    ('в план на утверждение', 'одной строкой объясняет'),
+    ('не дробят работу на микрозадачи', 'дублирующие проверки', 'один исполнитель за один проход', 'без цепочки пересылок'),
+    ('обязательны изоляция DEV', 'cleanup', 'предусмотренный финальный аудит', 'ограничений на действия в production'),
+):
+    assert all(value in simplicity for value in requirements), requirements
 coordinator_route = next(line for line in coordinator.splitlines() if line.startswith('2. Для роли'))
 assert '`gpt-6.3-astra`/`xhigh` по умолчанию' in main_route
 assert '`gpt-6.2-sol`/`xhigh|max`' in main_route
