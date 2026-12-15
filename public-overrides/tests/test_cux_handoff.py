@@ -14,6 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cux-v3/tools"))
 import cux_artifacts as artifacts
 import cux_handoff as handoff
+import cux_prompt_hook
 
 
 SOURCE = "11111111-1111-4111-8111-111111111111"
@@ -242,6 +243,19 @@ class HandoffTests(unittest.TestCase):
         receipt = json.loads((self.base / SOURCE / "CREATION-RECEIPT.json").read_text(encoding="utf-8"))
         return receipt["handoff_sha256"]
 
+    def prompt_stage(self):
+        root = self.base / SOURCE
+        receipt_path = root / "CREATION-RECEIPT.json"
+        handoff_path = root / "HANDOFF.md"
+        receipt_bytes = receipt_path.read_bytes()
+        handoff_bytes = handoff_path.read_bytes()
+        receipt = handoff._read_receipt(receipt_path)
+        handoff._validate_checkpoint(handoff_path, receipt, SOURCE)
+        stage = cux_prompt_hook._analyze_verified_receipt(SOURCE, receipt, handoff)
+        self.assertEqual(receipt_path.read_bytes(), receipt_bytes)
+        self.assertEqual(handoff_path.read_bytes(), handoff_bytes)
+        return stage, receipt
+
     def release(self, **overrides):
         data = {
             "checkpoint_sha256": self.checkpoint_hash(),
@@ -396,6 +410,95 @@ class HandoffTests(unittest.TestCase):
             successor_id_kind="thread_id", project_id=PROJECT,
             tool_ref="confirmed-successor-readback",
         ))
+
+    def test_prompt_hook_diagnoses_prepared_rotation_pending_with_open_work(self):
+        self.call(prepare_request(
+            drain_status="rotation_pending",
+            open_started_work=["Accepted review is still running."],
+        ))
+
+        stage, receipt = self.prompt_stage()
+
+        self.assertEqual(receipt["state"], "prepared")
+        self.assertEqual(receipt["creation_attempt"], 0)
+        self.assertEqual(stage["stage"], "prepared_no_create")
+        self.assertEqual(stage["stage_reason"], "creation_attempt_zero")
+        self.assertEqual(stage["drain_status"], "rotation_pending")
+        self.assertEqual(stage["drain_reason_code"], "started_work_present_or_unknown")
+        self.assertEqual(stage["next_step"], "reinventory_then_refresh_checkpoint")
+        self.assertEqual(stage["open_started_work_count"], 1)
+
+    def test_prompt_hook_tracks_real_receipt_from_mac_pending_to_acceptance(self):
+        self.call(prepare_request(
+            drain_status="rotation_pending",
+            active_dev_assignments=[],
+            open_started_work=[],
+        ))
+        stage, receipt = self.prompt_stage()
+        self.assertEqual(receipt["state"], "prepared")
+        self.assertEqual(receipt["creation_attempt"], 0)
+        self.assertEqual(stage["stage"], "prepared_no_create")
+        self.assertEqual(stage["drain_status"], "rotation_pending")
+        self.assertEqual(stage["drain_reason_code"], "pending_reason_not_recorded")
+        self.assertTrue(stage["admission_closed"])
+        self.assertTrue(stage["work_inventory_complete"])
+        self.assertEqual(stage["active_dev_assignments_count"], 0)
+        self.assertEqual(stage["open_started_work_count"], 0)
+        with self.assertRaisesRegex(handoff.HandoffError, "drain_status must be complete"):
+            self.call(drained_transition(
+                "mark_pending_creation", **receipt["drain_snapshot"],
+            ))
+        stage, receipt = self.prompt_stage()
+        self.assertEqual(receipt["creation_attempt"], 0)
+        self.assertEqual(stage["stage"], "prepared_no_create")
+
+        refreshed = self.call(prepare_request(
+            action="refresh_checkpoint",
+            drain_status="complete",
+            drain_evidence_ref="fresh-empty-inventory-readback",
+        ))
+        self.assertEqual(refreshed["receipt"]["state"], "prepared")
+        stage, receipt = self.prompt_stage()
+        self.assertEqual(stage["stage"], "prepared_no_create")
+        self.assertEqual(stage["drain_status"], "complete")
+        self.assertEqual(stage["next_step"], "reconfirm_drain_then_mark_pending_creation")
+
+        pending = self.call(drained_transition(
+            "mark_pending_creation", **refreshed["receipt"]["drain_snapshot"],
+        ))
+        stage, receipt = self.prompt_stage()
+        self.assertEqual(pending["status"], "pending_creation")
+        self.assertEqual(stage["stage"], "creation_pending")
+        self.assertEqual(stage["stage_attempt"], 1)
+
+        unknown = self.call(transition(
+            "mark_creation_unknown", operation_id=receipt["operation_id"],
+        ))
+        stage, receipt = self.prompt_stage()
+        self.assertEqual(unknown["status"], "creation_unknown")
+        self.assertEqual(stage["stage"], "creation_unknown")
+        self.assertEqual(stage["stage_reason"], "reconcile_same_attempt")
+
+        created = self.call(transition(
+            "record_created", successor_thread_id=SUCCESSOR,
+            successor_id_kind="thread_id", project_id=PROJECT,
+            tool_ref="native:list_threads:confirmed-readback",
+        ))
+        stage, receipt = self.prompt_stage()
+        self.assertEqual(created["status"], "created")
+        self.assertEqual(stage["stage"], "created_wait_release")
+
+        release = self.release(**receipt["drain_snapshot"])
+        stage, receipt = self.prompt_stage()
+        self.assertTrue(release["ownership_released"])
+        self.assertEqual(stage["stage"], "ownership_released")
+
+        accepted = self.accept()
+        stage, receipt = self.prompt_stage()
+        self.assertTrue(accepted["ownership_accepted"])
+        self.assertEqual(stage["stage"], "successor_accepted")
+        self.assertEqual(receipt["creation_attempt"], 1)
+        self.assertEqual(len(receipt["creation_attempts"]), 1)
 
     def test_version_increment_is_single_trailing_suffix(self):
         self.assertEqual(handoff.next_successor_title("CUX session v1.1"), "CUX session v1.2")

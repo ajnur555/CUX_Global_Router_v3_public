@@ -30,18 +30,88 @@ foreach ($common in @('scripts/Cux.Common.ps1','cux-v3/tools/Cux.Common.ps1')) {
         $result = & {
             param($commonPath, $nl)
             . $commonPath
-            $config = 'developer_instructions = "CUX_V3_DEVELOPER_BEGIN old"' + $nl + 'model = "gpt-6.2-sol"' + $nl + 'model_reasoning_effort = "medium"' + $nl + '[features]' + $nl + 'enabled = true' + $nl
+            $config = 'developer_instructions = "user text before CUX_V3_DEVELOPER_BEGIN old CUX_V3_DEVELOPER_END user text after"' + $nl + 'model = "gpt-6.2-sol"' + $nl + 'model_reasoning_effort = "medium"' + $nl + '[features]' + $nl + 'enabled = true' + $nl
             $before = Get-CuxConfigUnmanagedSha $config
-            $patched = Get-CuxPatchedConfig $config 'CUX_V3_DEVELOPER_BEGIN new'
-            $again = Get-CuxPatchedConfig $patched 'CUX_V3_DEVELOPER_BEGIN new'
+            $candidate = 'CUX_V3_DEVELOPER_BEGIN new CUX_V3_DEVELOPER_END'
+            $patched = Get-CuxPatchedConfig $config $candidate
+            $again = Get-CuxPatchedConfig $patched $candidate
             [pscustomobject]@{ Before=$before; After=(Get-CuxConfigUnmanagedSha $patched); Patched=$patched; Again=$again }
         } (Join-Path $root $common) $newline
         Assert-True ($result.Before -ceq $result.After) "Unmanaged bytes changed: $common"
         Assert-True ($result.Patched -ceq $result.Again) "Config patch is not idempotent: $common"
-        $expectedEffort = if ($common -eq 'scripts/Cux.Common.ps1') { 'xhigh' } else { 'medium' }
-        Assert-True ($result.Patched.Contains(('model_reasoning_effort = "' + $expectedEffort + '"') + $newline + '[features]' + $newline)) "Table separator lost: $common"
+        Assert-True ($result.Patched.Contains('model = "gpt-6.2-sol"' + $newline + 'model_reasoning_effort = "medium"' + $newline + '[features]' + $newline)) "Explicit model/effort was changed: $common"
+        $changedModel = $result.Patched.Replace('model = "gpt-6.2-sol"', 'model = "gpt-6.3-astra"')
+        Assert-True ((Get-CuxConfigUnmanagedSha $changedModel) -cne $result.Before) "Explicit model was excluded from unmanaged config hash: $common"
+        if ($common -eq 'scripts/Cux.Common.ps1') {
+            Assert-True ($result.Patched.Contains('user text before CUX_V3_DEVELOPER_BEGIN') -and $result.Patched.Contains('CUX_V3_DEVELOPER_END user text after')) 'Text around CUX markers was lost: scripts/Cux.Common.ps1'
+            $plainConfig = 'model = "gpt-6.2-sol"' + $newline + 'model_reasoning_effort = "medium"' + $newline + '[features]' + $newline + 'enabled = true' + $newline
+            $firstInstallConfig = Get-CuxPatchedConfig $plainConfig 'CUX_V3_DEVELOPER_BEGIN managed CUX_V3_DEVELOPER_END'
+            Assert-True ((Get-CuxConfigUnmanagedSha $plainConfig) -ceq (Get-CuxConfigUnmanagedSha $firstInstallConfig)) 'First install changed unmanaged config comparison: scripts/Cux.Common.ps1'
+            Assert-Rejected { Get-CuxPatchedConfig ("developer_instructions = 'user text'" + $newline + $plainConfig) 'CUX_V3_DEVELOPER_BEGIN managed CUX_V3_DEVELOPER_END' } 'Unsupported developer_instructions TOML was overwritten: scripts/Cux.Common.ps1'
+        }
     }
 }
+. (Join-Path $root 'scripts/Cux.Common.ps1')
+$candidateInstructions = 'CUX_V3_DEVELOPER_BEGIN new CUX_V3_DEVELOPER_END'
+foreach ($key in @('developer_instructions', '"developer_instructions"', "'developer_instructions'")) {
+    $original = $key + ' = "before CUX_V3_DEVELOPER_BEGIN old CUX_V3_DEVELOPER_END after"' + "`n" + 'model = "kept"' + "`n" + '[features]' + "`n" + 'enabled = true' + "`n"
+    $updated = Get-CuxPatchedConfig $original $candidateInstructions
+    Assert-True ($updated -ceq $original.Replace('CUX_V3_DEVELOPER_BEGIN old CUX_V3_DEVELOPER_END', $candidateInstructions)) "Root key or unrelated config changed: $key"
+    Assert-True ((Get-CuxConfigUnmanagedSha $original) -ceq (Get-CuxConfigUnmanagedSha $updated)) "Unmanaged config hash changed: $key"
+    Assert-True ((Get-CuxPatchedConfig $updated $candidateInstructions) -ceq $updated) "Quoted root key patch is not idempotent: $key"
+}
+Assert-Rejected { Get-CuxPatchedConfig ('"developer_instructions" = "CUX_V3_DEVELOPER_BEGIN x CUX_V3_DEVELOPER_END"' + "`n" + 'developer_instructions = "duplicate"') $candidateInstructions } 'Duplicate semantic root keys accepted'
+Assert-Rejected { Get-CuxPatchedConfig ('"developer_\u0069nstructions" = "CUX_V3_DEVELOPER_BEGIN x CUX_V3_DEVELOPER_END"') $candidateInstructions } 'Unsupported escaped root key accepted'
+Assert-Rejected { Get-CuxPatchedConfig ('developer_instructions.extra = "value"') $candidateInstructions } 'Unsupported dotted root key accepted'
+$tripleQuote = '"' * 3
+$misleadingMultiline = 'other = ' + $tripleQuote + "`n" + 'developer_instructions = "CUX_V3_DEVELOPER_BEGIN fake CUX_V3_DEVELOPER_END"' + "`n" + $tripleQuote + "`n" + '"developer_\u0069nstructions" = "CUX_V3_DEVELOPER_BEGIN real CUX_V3_DEVELOPER_END"'
+Assert-Rejected { Get-CuxPatchedConfig $misleadingMultiline $candidateInstructions } 'Multiline text was mistaken for a supported root key'
+Assert-Rejected { Get-CuxPatchedConfig ('model = [') $candidateInstructions } 'Invalid input TOML accepted'
+Assert-Rejected { Get-CuxPatchedConfig '' ('CUX_V3_DEVELOPER_BEGIN invalid' + [char]1 + 'value CUX_V3_DEVELOPER_END') } 'Invalid patched TOML accepted'
+$agentsCandidate = '<!-- BEGIN CUX_GLOBAL_POLICY_V3 -->new<!-- END CUX_GLOBAL_POLICY_V3 -->'
+foreach ($version in @('2','3')) {
+    $reversed = "<!-- END CUX_GLOBAL_POLICY_V$version -->old<!-- BEGIN CUX_GLOBAL_POLICY_V$version -->"
+    Assert-Rejected { Get-CuxPatchedAgents $reversed $agentsCandidate } "Reversed AGENTS v$version markers accepted"
+}
+Assert-Rejected { Get-CuxPatchedAgents '' '<!-- END CUX_GLOBAL_POLICY_V3 -->new<!-- BEGIN CUX_GLOBAL_POLICY_V3 -->' } 'Reversed candidate AGENTS markers accepted'
+$windowsCodexHome = "C:\Users\Тестовый профиль\CUX Данные\O'Brien\.codex"
+$windowsPython = "C:\Program Files\Python's 3.13\python.exe"
+$windowsHook = "C:\Users\Тестовый профиль\CUX Данные\O'Brien\.codex\cux-v3\tools\cux_prompt_hook.py"
+$windowsCommand = "& 'C:\Program Files\Python''s 3.13\python.exe' -I -B 'C:\Users\Тестовый профиль\CUX Данные\O''Brien\.codex\cux-v3\tools\cux_prompt_hook.py'"
+Assert-True ((Get-CuxPromptHookCommand $windowsPython $windowsHook) -ceq $windowsCommand) 'Windows hook paths with spaces and Cyrillic are not quoted safely'
+Assert-True ((Get-CuxPromptHookInterpreter $windowsCommand $windowsHook) -ceq $windowsPython) 'Windows hook command interpreter path did not round-trip'
+$commandTokens = $null; $commandParseErrors = $null
+$commandAst = [System.Management.Automation.Language.Parser]::ParseInput($windowsCommand,[ref]$commandTokens,[ref]$commandParseErrors)
+Assert-True (@($commandParseErrors).Count -eq 0) 'Windows CUX hook command is not valid PowerShell syntax'
+$commandAstNode = $commandAst.Find({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)
+$commandArguments = @($commandAstNode.CommandElements | ForEach-Object { if ($_ -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $_.Value } else { $_.Extent.Text } })
+Assert-True ($commandAstNode.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Ampersand -and $commandArguments.Count -eq 4 -and $commandArguments[0] -ceq $windowsPython -and $commandArguments[1] -ceq '-I' -and $commandArguments[2] -ceq '-B' -and $commandArguments[3] -ceq $windowsHook) 'PowerShell did not parse the absolute Windows paths as single hook arguments'
+$newHooks = Get-CuxPatchedHooks $null $windowsCodexHome $windowsPython
+$newHooksDocument = ConvertFrom-Json -InputObject $newHooks -AsHashtable
+$newHookGroups = $newHooksDocument['hooks']['UserPromptSubmit']
+Assert-True ($newHookGroups -is [Collections.IList] -and $newHookGroups.Count -eq 1) 'CUX prompt hook group was not added as an array'
+$newHookHandler = $newHookGroups[0]['hooks'][0]
+Assert-True ($newHookHandler['type'] -ceq 'command' -and $newHookHandler['command'] -ceq $windowsCommand -and [int]$newHookHandler['timeout'] -eq 30 -and $newHookHandler['statusMessage'] -ceq 'CUX rotation') 'CUX prompt hook fields differ from the Windows contract'
+Assert-True ((Get-CuxPatchedHooks $newHooks $windowsCodexHome $windowsPython) -ceq $newHooks) 'CUX hook installation is not idempotent'
+$foreignHooksObject = [ordered]@{
+    extension='keep this value'
+    hooks=[ordered]@{
+        SessionStart=@([ordered]@{hooks=@([ordered]@{type='command';command='python3 /tmp/foreign-session.py';timeout=7})})
+        UserPromptSubmit=@([ordered]@{hooks=@([ordered]@{type='command';command='python3 /tmp/foreign-prompt.py';timeout=9})})
+    }
+}
+$foreignHooksJson = ConvertTo-Json -InputObject $foreignHooksObject -Depth 10
+$foreignBefore = ConvertFrom-Json -InputObject $foreignHooksJson -AsHashtable
+$foreignPatchedJson = Get-CuxPatchedHooks $foreignHooksJson $windowsCodexHome $windowsPython
+$foreignAfter = ConvertFrom-Json -InputObject $foreignPatchedJson -AsHashtable
+Assert-True ($foreignAfter['extension'] -ceq 'keep this value') 'Unrelated hooks.json root value was lost'
+Assert-True ((ConvertTo-Json -InputObject $foreignBefore['hooks']['SessionStart'][0] -Compress -Depth 10) -ceq (ConvertTo-Json -InputObject $foreignAfter['hooks']['SessionStart'][0] -Compress -Depth 10)) 'Unrelated SessionStart hook was changed'
+Assert-True ($foreignAfter['hooks']['UserPromptSubmit'].Count -eq 2 -and $foreignAfter['hooks']['UserPromptSubmit'][0]['hooks'][0]['command'] -ceq 'python3 /tmp/foreign-prompt.py') 'Existing one-element UserPromptSubmit array was lost or changed'
+$conflictingHooks = [ordered]@{hooks=[ordered]@{UserPromptSubmit=@([ordered]@{hooks=@([ordered]@{type='command';command=$windowsCommand;timeout=30;statusMessage='CUX rotation'},[ordered]@{type='command';command=$windowsCommand;timeout=30;statusMessage='CUX rotation'})})}}
+Assert-Rejected { Get-CuxPatchedHooks (ConvertTo-Json -InputObject $conflictingHooks -Depth 10) $windowsCodexHome $windowsPython } 'Duplicate CUX UserPromptSubmit handlers were accepted'
+$differentPythonCommand = "& 'C:\Other Python\python.exe' -I -B 'C:\Users\Тестовый профиль\CUX Данные\O''Brien\.codex\cux-v3\tools\cux_prompt_hook.py'"
+$conflictObject = [ordered]@{hooks=[ordered]@{UserPromptSubmit=@([ordered]@{hooks=@([ordered]@{type='command';command=$differentPythonCommand;timeout=30;statusMessage='CUX rotation'})})}}
+Assert-Rejected { Get-CuxPatchedHooks (ConvertTo-Json -InputObject $conflictObject -Depth 10) $windowsCodexHome $windowsPython } 'Conflicting command targeting the CUX script was overwritten'
 $inference = [pscustomobject]@{decision='required'}
 $internal = [pscustomobject]@{decision='skipped';route='none';reason='internal work allowed'}
 Assert-CuxRouteSelection $inference $internal @()

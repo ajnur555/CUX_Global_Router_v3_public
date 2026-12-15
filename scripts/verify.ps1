@@ -325,7 +325,13 @@ if (Test-Path -LiteralPath $registryPath) {
     }
 }
 $hooksFile = Join-Path $codexHome 'hooks.json'
+$promptHookConfigured = $false
+if (-not (Test-Path -LiteralPath $hooksFile -PathType Leaf)) { $errors.Add('CODEX_HOME/hooks.json missing') }
+else {
+    try { $null = Assert-CuxPromptHookInstalled -HooksPath $hooksFile -CodexHome $codexHome; $promptHookConfigured = $true }
+    catch { $errors.Add("CUX prompt hook validation failed: $($_.Exception.Message)") }
+}
 $configHooks = if (Test-Path -LiteralPath $configPath) { (Get-CuxUtf8Text $configPath) -match '(?m)^\s*hooks\s*=|(?m)^\s*\[hooks\]' } else { $false }
 $automationCount = if (Test-Path -LiteralPath (Join-Path $codexHome 'automations')) { @(Get-ChildItem -LiteralPath (Join-Path $codexHome 'automations') -Recurse -File -ErrorAction SilentlyContinue).Count } else { 0 }
-[ordered]@{ status = if ($errors.Count) { 'FAIL' } else { 'PASS' }; errors = @($errors); codex_home = $codexHome; new_session_required = $true; hooks_json_exists = (Test-Path -LiteralPath $hooksFile); config_mentions_hooks = $configHooks; automation_files = $automationCount } | ConvertTo-Json -Depth 5
+[ordered]@{ status = if ($errors.Count) { 'FAIL' } else { 'PASS' }; errors = @($errors); codex_home = $codexHome; new_session_required = $true; hooks_json_exists = (Test-Path -LiteralPath $hooksFile); cux_prompt_hook_configured = $promptHookConfigured; config_mentions_hooks = $configHooks; automation_files = $automationCount } | ConvertTo-Json -Depth 5
 if ($errors.Count) { exit 1 }

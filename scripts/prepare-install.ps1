@@ -11,11 +11,15 @@ $override = Join-Path $codexHome 'AGENTS.override.md'
 if (Test-Path -LiteralPath $override -PathType Leaf) { throw 'AGENTS.override.md exists; fail closed and review it manually before installation' }
 $agentsTarget = Join-Path $codexHome 'AGENTS.md'
 $configTarget = Join-Path $codexHome 'config.toml'
+$hooksTarget = Join-Path $codexHome 'hooks.json'
 if (-not (Test-Path -LiteralPath $configTarget -PathType Leaf)) { throw 'config.toml missing' }
 $currentAgents = if (Test-Path -LiteralPath $agentsTarget) { Get-CuxUtf8Text $agentsTarget } else { '' }
 $currentConfig = Get-CuxUtf8Text $configTarget
+$currentHooks = if (Test-Path -LiteralPath $hooksTarget -PathType Leaf) { Get-CuxStrictUtf8Text $hooksTarget } else { $null }
+$pythonExecutable = Get-CuxPromptHookPythonExecutable
 $afterAgents = Get-CuxPatchedAgents $currentAgents (Get-CuxUtf8Text (Join-Path $projectRoot 'AGENTS.md'))
 $afterConfig = Get-CuxPatchedConfig $currentConfig (Get-CuxUtf8Text (Join-Path $projectRoot 'developer-instructions.txt'))
+$afterHooks = Get-CuxPatchedHooks $currentHooks $codexHome $pythonExecutable
 if ((Get-CuxConfigUnmanagedSha $currentConfig) -ne (Get-CuxConfigUnmanagedSha $afterConfig)) { throw 'Unmanaged config bytes would change' }
 
 $assets = @()
@@ -61,7 +65,8 @@ $plan = [ordered]@{
     machine_id=$machineId
     bootstrap=@(
         [ordered]@{kind='agents'; target=$agentsTarget; before_sha256=(Get-CuxSha256 $agentsTarget); after_sha256=(Get-CuxTextSha256 $afterAgents)},
-        [ordered]@{kind='config'; target=$configTarget; before_sha256=(Get-CuxSha256 $configTarget); after_sha256=(Get-CuxTextSha256 $afterConfig); unmanaged_before_sha256=(Get-CuxConfigUnmanagedSha $currentConfig); unmanaged_after_sha256=(Get-CuxConfigUnmanagedSha $afterConfig)}
+        [ordered]@{kind='config'; target=$configTarget; before_sha256=(Get-CuxSha256 $configTarget); after_sha256=(Get-CuxTextSha256 $afterConfig); unmanaged_before_sha256=(Get-CuxConfigUnmanagedSha $currentConfig); unmanaged_after_sha256=(Get-CuxConfigUnmanagedSha $afterConfig)},
+        [ordered]@{kind='hooks'; target=$hooksTarget; before_sha256=(Get-CuxSha256 $hooksTarget); after_sha256=(Get-CuxTextSha256 $afterHooks); python_executable=$pythonExecutable}
     )
     assets=@($assets)
     retired_assets=@($retiredAssets)
@@ -71,4 +76,4 @@ $plan = [ordered]@{
 }
 $json = ($plan | ConvertTo-Json -Depth 8) + "`n"
 Write-CuxAtomicText -Path ([IO.Path]::GetFullPath($Output)) -Text $json
-[ordered]@{ plan=[IO.Path]::GetFullPath($Output); plan_sha256=(Get-CuxSha256 ([IO.Path]::GetFullPath($Output))); changes=($assets.Count + $retiredAssets.Count + 2); retired_assets=$retiredAssets.Count; codex_home=$codexHome; new_session_required=$true } | ConvertTo-Json
+[ordered]@{ plan=[IO.Path]::GetFullPath($Output); plan_sha256=(Get-CuxSha256 ([IO.Path]::GetFullPath($Output))); changes=($assets.Count + $retiredAssets.Count + 3); retired_assets=$retiredAssets.Count; codex_home=$codexHome; new_session_required=$true } | ConvertTo-Json

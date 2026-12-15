@@ -198,9 +198,19 @@ def _metadata_id(path):
         obj = json.loads(line.decode("utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None
-    if not isinstance(obj, dict):
+    if not isinstance(obj, dict) or obj.get("type") != "session_meta":
         return None
     payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+    if payload.get("thread_source") == "subagent":
+        return None
+    source = payload.get("source")
+    if isinstance(source, str):
+        try:
+            source = json.loads(source)
+        except json.JSONDecodeError:
+            source = None
+    if isinstance(source, dict) and "subagent" in source:
+        return None
     return obj.get("id") or payload.get("id") or payload.get("session_id")
 
 

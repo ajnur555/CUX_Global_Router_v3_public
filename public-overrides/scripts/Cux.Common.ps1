@@ -58,6 +58,7 @@ function Get-CuxPatchedAgents([string]$Current, [string]$Candidate) {
     $candidateBegin = ([regex]::Matches($Candidate, '<!-- BEGIN CUX_GLOBAL_POLICY_V3 -->')).Count
     $candidateEnd = ([regex]::Matches($Candidate, '<!-- END CUX_GLOBAL_POLICY_V3 -->')).Count
     if ($candidateBegin -ne 1 -or $candidateEnd -ne 1) { throw 'Candidate AGENTS must contain exactly one CUX v3 block' }
+    if ($Candidate.IndexOf('<!-- END CUX_GLOBAL_POLICY_V3 -->', [StringComparison]::Ordinal) -lt $Candidate.IndexOf('<!-- BEGIN CUX_GLOBAL_POLICY_V3 -->', [StringComparison]::Ordinal)) { throw 'Candidate AGENTS markers are reversed' }
     $presentVersions = @()
     foreach ($version in @('2','3')) {
         $begin = "<!-- BEGIN CUX_GLOBAL_POLICY_V$version -->"
@@ -65,6 +66,7 @@ function Get-CuxPatchedAgents([string]$Current, [string]$Candidate) {
         $beginCount = ([regex]::Matches($Current, [regex]::Escape($begin))).Count
         $endCount = ([regex]::Matches($Current, [regex]::Escape($end))).Count
         if ($beginCount -ne $endCount -or $beginCount -gt 1) { throw "Unbalanced or duplicate CUX v$version markers" }
+        if ($beginCount -eq 1 -and $Current.IndexOf($end, [StringComparison]::Ordinal) -lt $Current.IndexOf($begin, [StringComparison]::Ordinal)) { throw "Reversed CUX v$version markers" }
         if ($beginCount -eq 1) { $presentVersions += $version }
     }
     if ($presentVersions.Count -gt 1) { throw 'Both CUX v2 and v3 blocks are present; manual review required' }
@@ -90,46 +92,142 @@ function Get-CuxManagedPolicyBlock([string]$Text, [string]$Version = '3') {
     return $match.Value
 }
 
+function Test-CuxConfigRootDeveloper([string]$Text, [AllowNull()][object]$After = $null) {
+    $python = Get-CuxPromptHookPythonExecutable
+    $code = @'
+import json, sys, tomllib
+try:
+    before, after = json.loads(sys.stdin.buffer.read().decode('utf-8'))
+    data = tomllib.loads(before)
+    if after is not None:
+        updated = tomllib.loads(after)
+        if 'developer_instructions' not in updated:
+            sys.exit(1)
+        data.pop('developer_instructions', None)
+        updated.pop('developer_instructions')
+        if data != updated:
+            sys.exit(1)
+        print('1')
+        sys.exit(0)
+    print('1' if 'developer_instructions' in data else '0')
+except Exception:
+    sys.exit(1)
+'@
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $python
+    foreach ($arg in @('-I', '-B', '-c', $code)) { $start.ArgumentList.Add($arg) }
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $process.StandardInput.Write((ConvertTo-Json -InputObject @($Text, $After) -Compress))
+        $process.StandardInput.Close()
+        $result = $process.StandardOutput.ReadToEnd().Trim()
+        $null = $process.StandardError.ReadToEnd()
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0 -or $result -notin @('0','1')) { throw 'Config is not valid TOML' }
+        return $result -eq '1'
+    } finally {
+        if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+        $process.Dispose()
+    }
+}
+
 function Get-CuxPatchedConfig([string]$Current, [string]$DeveloperText) {
-    $pattern = '(?m)^developer_instructions[ \t]*=[ \t]*"(?:[^"\\]|\\.)*"[ \t]*(?=\r?$)'
-    $matches = [regex]::Matches($Current, $pattern)
-    if ($matches.Count -gt 1) { throw 'Multiple developer_instructions assignments' }
-    $replacement = 'developer_instructions = "' + (ConvertTo-CuxTomlString $DeveloperText.Trim()) + '"'
-    if ($matches.Count -eq 1) {
-        if ($matches[0].Value -notmatch 'CUX_V(?:2|3)_DEVELOPER_BEGIN') { throw 'Existing developer_instructions is not CUX-managed; refusing overwrite' }
-        $patched = [regex]::Replace($Current, $pattern, [Text.RegularExpressions.MatchEvaluator]{ param($m) $replacement }, 1)
-    } else {
-        $patched = $replacement + "`r`n" + $Current
+    $hasRootDeveloper = Test-CuxConfigRootDeveloper $Current
+    $key = '(?:developer_instructions|"developer_instructions"|''developer_instructions'')'
+    $pattern = '(?m)^(?<prefix>[ \t]*' + $key + '[ \t]*=[ \t]*")(?<value>(?:[^"\\]|\\.)*)(?<suffix>"[ \t]*)(?=\r?$)'
+    $firstSection = [regex]::Match($Current, '(?m)^[ \t]*\[')
+    $headLength = if ($firstSection.Success) { $firstSection.Index } else { $Current.Length }
+    $head = $Current.Substring(0, $headLength)
+    $tail = $Current.Substring($headLength)
+    $lineMatches = [regex]::Matches($head, $pattern)
+    if ($lineMatches.Count -ne [int]$hasRootDeveloper) { throw 'Existing developer_instructions is not a supported single-line TOML basic string' }
+    $candidate = ConvertTo-CuxTomlString $DeveloperText.Trim()
+    if (([regex]::Matches($candidate, 'CUX_V3_DEVELOPER_BEGIN')).Count -ne 1 -or ([regex]::Matches($candidate, 'CUX_V3_DEVELOPER_END')).Count -ne 1) {
+        throw 'Candidate developer instructions must contain one CUX v3 block'
     }
-    $firstSection = [regex]::Match($patched, '(?m)^[ \t]*\[')
-    $headLength = if ($firstSection.Success) { $firstSection.Index } else { $patched.Length }
-    $head = $patched.Substring(0, $headLength)
-    $tail = $patched.Substring($headLength)
-    foreach ($setting in @(@{key='model';value='gpt-6.2-sol'},@{key='model_reasoning_effort';value='xhigh'})) {
-        $settingPattern = '(?m)^' + $setting.key + '[ \t]*=[ \t]*"[^"\r\n]*"[ \t]*(?=\r?$)'
-        $settingMatches = [regex]::Matches($head, $settingPattern)
-        if ($settingMatches.Count -gt 1) { throw "Multiple top-level $($setting.key) assignments" }
-        $settingLine = $setting.key + ' = "' + $setting.value + '"'
-        if ($settingMatches.Count -eq 1) {
-            $head = [regex]::Replace($head, $settingPattern, [Text.RegularExpressions.MatchEvaluator]{ param($m) $settingLine }, 1)
-        } else {
-            $head += $settingLine + "`r`n"
+    if ($lineMatches.Count -eq 1) {
+        $rawValue = $lineMatches[0].Groups['value'].Value
+        $managedMarkers = @(
+            @{begin='CUX_V2_DEVELOPER_BEGIN';end='CUX_V2_DEVELOPER_END'},
+            @{begin='CUX_V3_DEVELOPER_BEGIN';end='CUX_V3_DEVELOPER_END'}
+        )
+        $present = @()
+        foreach ($marker in $managedMarkers) {
+            $beginCount = ([regex]::Matches($rawValue, [regex]::Escape($marker.begin))).Count
+            $endCount = ([regex]::Matches($rawValue, [regex]::Escape($marker.end))).Count
+            if ($beginCount -ne $endCount -or $beginCount -gt 1) { throw 'Existing developer_instructions has unbalanced CUX markers' }
+            if ($beginCount -eq 1) {
+                if ($rawValue.IndexOf($marker.begin, [StringComparison]::Ordinal) -gt $rawValue.IndexOf($marker.end, [StringComparison]::Ordinal)) { throw 'Existing developer_instructions CUX markers are reversed' }
+                $present += $marker
+            }
         }
+        if ($present.Count -ne 1) { throw 'Existing developer_instructions is not a single CUX-managed block; refusing overwrite' }
+        $managedPattern = [regex]::Escape($present[0].begin) + '.*?' + [regex]::Escape($present[0].end)
+        $patchedValue = [regex]::Replace($rawValue, $managedPattern, [Text.RegularExpressions.MatchEvaluator]{ param($m) $candidate }, 1)
+        $patchedHead = [regex]::Replace($head, $pattern, [Text.RegularExpressions.MatchEvaluator]{
+            param($m)
+            return $m.Groups['prefix'].Value + $patchedValue + $m.Groups['suffix'].Value
+        }, 1)
+        $patched = $patchedHead + $tail
+    } else {
+        $patched = 'developer_instructions = "' + $candidate + '"' + "`r`n" + $Current
     }
-    return $head + $tail
+    if (-not (Test-CuxConfigRootDeveloper $Current $patched)) { throw 'Patched config is invalid or changed unrelated settings' }
+    return $patched
 }
 
 function Get-CuxConfigUnmanagedSha([string]$Text) {
-    $pattern = '(?m)^developer_instructions[ \t]*=[ \t]*"(?:[^"\\]|\\.)*"[ \t]*(?=\r?$)'
-    $normalized = [regex]::Replace($Text, $pattern, 'developer_instructions = "<CUX_MANAGED>"', 1)
+    $hasRootDeveloper = Test-CuxConfigRootDeveloper $Text
+    $key = '(?:developer_instructions|"developer_instructions"|''developer_instructions'')'
+    $pattern = '(?m)^(?<prefix>[ \t]*' + $key + '[ \t]*=[ \t]*")(?<value>(?:[^"\\]|\\.)*)(?<suffix>"[ \t]*)(?<ending>\r?\n|\r|$)'
+    $firstSection = [regex]::Match($Text, '(?m)^[ \t]*\[')
+    $headLength = if ($firstSection.Success) { $firstSection.Index } else { $Text.Length }
+    $head = $Text.Substring(0, $headLength)
+    $tail = $Text.Substring($headLength)
+    $lineMatches = [regex]::Matches($head, $pattern)
+    if ($lineMatches.Count -ne [int]$hasRootDeveloper) { throw 'Existing developer_instructions is not a supported single-line TOML basic string' }
+    $normalizedHead = $head
+    if ($lineMatches.Count -eq 1) {
+        $rawValue = $lineMatches[0].Groups['value'].Value
+        $managedMarkers = @(
+            @{begin='CUX_V2_DEVELOPER_BEGIN';end='CUX_V2_DEVELOPER_END'},
+            @{begin='CUX_V3_DEVELOPER_BEGIN';end='CUX_V3_DEVELOPER_END'}
+        )
+        $present = @()
+        foreach ($marker in $managedMarkers) {
+            $beginCount = ([regex]::Matches($rawValue, [regex]::Escape($marker.begin))).Count
+            $endCount = ([regex]::Matches($rawValue, [regex]::Escape($marker.end))).Count
+            if ($beginCount -ne $endCount -or $beginCount -gt 1) { throw 'Existing developer_instructions has unbalanced CUX markers' }
+            if ($beginCount -eq 1) {
+                if ($rawValue.IndexOf($marker.begin, [StringComparison]::Ordinal) -gt $rawValue.IndexOf($marker.end, [StringComparison]::Ordinal)) { throw 'Existing developer_instructions CUX markers are reversed' }
+                $present += $marker
+            }
+        }
+        if ($present.Count -ne 1) { throw 'Existing developer_instructions is not a single CUX-managed block' }
+        $managedPattern = [regex]::Escape($present[0].begin) + '.*?' + [regex]::Escape($present[0].end)
+        $outsideValue = [regex]::Replace($rawValue, $managedPattern, '', 1)
+        if ($outsideValue.Length -eq 0) {
+            $linePattern = '(?m)^[ \t]*' + $key + '[ \t]*=[ \t]*"(?:[^"\\]|\\.)*"[ \t]*(?:\r\n|\n|\r|$)'
+            $normalizedHead = [regex]::Replace($head, $linePattern, '', 1)
+        } else {
+            $normalizedValue = [regex]::Replace($rawValue, $managedPattern, '<CUX_MANAGED>', 1)
+            $normalizedHead = [regex]::Replace($head, $pattern, [Text.RegularExpressions.MatchEvaluator]{
+                param($m)
+                return $m.Groups['prefix'].Value + $normalizedValue + $m.Groups['suffix'].Value + $m.Groups['ending'].Value
+            }, 1)
+        }
+    }
+    $normalized = $normalizedHead + $tail
     $firstSection = [regex]::Match($normalized, '(?m)^[ \t]*\[')
     $headLength = if ($firstSection.Success) { $firstSection.Index } else { $normalized.Length }
     $head = $normalized.Substring(0, $headLength)
     $tail = $normalized.Substring($headLength)
-    foreach ($key in @('model','model_reasoning_effort')) {
-        $settingPattern = '(?m)^' + $key + '[ \t]*=[ \t]*"[^"\r\n]*"[ \t]*(?=\r?$)'
-        $head = [regex]::Replace($head, $settingPattern, ($key + ' = "<CUX_MANAGED>"'), 1)
-    }
     # This machine's approved root setting is runtime-specific; omit only its exact scalar line and line ending.
     $approvedSettingPattern = [regex]::new('(?m)^[ \t]*project_doc_max_bytes[ \t]*=[ \t]*65536[ \t]*(?:\r\n|\n|\r|$)')
     $head = $approvedSettingPattern.Replace($head, '', 1)
@@ -149,6 +247,192 @@ function Get-CuxConfigUnmanagedSha([string]$Text) {
         return $sectionMatch.Groups['header'].Value + $body
     })
     return Get-CuxTextSha256 $normalized
+}
+
+function Get-CuxStrictUtf8Text([string]$Path) {
+    $encoding = [Text.UTF8Encoding]::new($false, $true)
+    return $encoding.GetString([IO.File]::ReadAllBytes($Path))
+}
+
+function Test-CuxWindowsAbsolutePath([string]$Path) {
+    return $Path -match '^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)'
+}
+
+function ConvertTo-CuxHookArgument([string]$Value, [switch]$Windows) {
+    if ($Windows) {
+        return "'" + $Value.Replace("'", "''") + "'"
+    }
+    return "'" + $Value.Replace("'", "'\''") + "'"
+}
+
+function Get-CuxPromptHookCommand([string]$PythonExecutable, [string]$HookPath) {
+    $pythonIsWindows = Test-CuxWindowsAbsolutePath $PythonExecutable
+    $hookIsWindows = Test-CuxWindowsAbsolutePath $HookPath
+    if ($pythonIsWindows -ne $hookIsWindows) { throw 'Python executable and hook path use different path formats' }
+    if (-not $pythonIsWindows -and (-not $PythonExecutable.StartsWith('/') -or -not $HookPath.StartsWith('/'))) {
+        throw 'Python executable and hook path must be absolute'
+    }
+    $pythonArgument = ConvertTo-CuxHookArgument $PythonExecutable -Windows:$pythonIsWindows
+    $hookArgument = ConvertTo-CuxHookArgument $HookPath -Windows:$pythonIsWindows
+    if ($pythonIsWindows) { return '& ' + $pythonArgument + ' -I -B ' + $hookArgument }
+    return $pythonArgument + ' -I -B ' + $hookArgument
+}
+
+function Get-CuxPythonVersion([string]$PythonExecutable) {
+    if (-not (Test-Path -LiteralPath $PythonExecutable -PathType Leaf)) { throw "Python executable is missing: $PythonExecutable" }
+    $versionText = & $PythonExecutable -I -B -c "import sys; print('%d.%d' % (sys.version_info[0], sys.version_info[1]))" 2>$null
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0 -or [string]$versionText -notmatch '^\s*(\d+)\.(\d+)\s*$') {
+        throw "Python executable did not report a version: $PythonExecutable"
+    }
+    $major = [int]$Matches[1]
+    $minor = [int]$Matches[2]
+    if ($major -lt 3 -or ($major -eq 3 -and $minor -lt 11)) { throw "CUX prompt hook requires Python 3.11+: $PythonExecutable" }
+    return "$major.$minor"
+}
+
+function Get-CuxPromptHookPythonExecutable {
+    $runningOnWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+    $commandName = if ($runningOnWindows) { 'python.exe' } else { 'python3' }
+    $commands = @(Get-Command -Name $commandName -CommandType Application -ErrorAction SilentlyContinue)
+    foreach ($command in $commands) {
+        $candidate = [string]$command.Source
+        if (-not $candidate -or -not [IO.Path]::IsPathRooted($candidate)) { continue }
+        $candidate = [IO.Path]::GetFullPath($candidate)
+        try { $null = Get-CuxPythonVersion $candidate; return $candidate } catch { continue }
+    }
+    throw "A usable absolute $commandName for Python 3.11+ was not found on PATH"
+}
+
+function ConvertFrom-CuxHookArgument([string]$Value, [switch]$Windows) {
+    if ($Windows) {
+        if (-not ($Value.StartsWith("'") -and $Value.EndsWith("'") -and $Value.Length -ge 2)) { throw 'Windows hook command argument is not single-quoted for PowerShell' }
+        $inner = $Value.Substring(1, $Value.Length - 2)
+        if ([regex]::IsMatch($inner, "(?<!')'(?!')")) { throw 'Windows hook command contains an invalid PowerShell quote escape' }
+        return $inner.Replace("''", "'")
+    }
+    if (-not ($Value.StartsWith("'") -and $Value.EndsWith("'") -and $Value.Length -ge 2)) {
+        throw 'POSIX hook command argument is not shell-quoted'
+    }
+    $inner = $Value.Substring(1, $Value.Length - 2)
+    return $inner.Replace("'\''", "'")
+}
+
+function Get-CuxPromptHookInterpreter([string]$Command, [string]$HookPath) {
+    $windows = Test-CuxWindowsAbsolutePath $HookPath
+    $hookArgument = ConvertTo-CuxHookArgument $HookPath -Windows:$windows
+    $suffix = ' -I -B ' + $hookArgument
+    $comparison = if ($windows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    $prefix = if ($windows) { '& ' } else { '' }
+    if (-not $Command.StartsWith($prefix, $comparison) -or -not $Command.EndsWith($suffix, $comparison)) { throw 'Prompt hook command does not target the managed script with -I -B' }
+    $pythonArgument = $Command.Substring($prefix.Length, $Command.Length - $prefix.Length - $suffix.Length)
+    $pythonPath = ConvertFrom-CuxHookArgument $pythonArgument -Windows:$windows
+    if ($windows) {
+        if (-not (Test-CuxWindowsAbsolutePath $pythonPath)) { throw 'Prompt hook Python path is not absolute' }
+    } elseif (-not $pythonPath.StartsWith('/')) { throw 'Prompt hook Python path is not absolute' }
+    return $pythonPath
+}
+
+function Get-CuxPatchedHooks([AllowNull()][object]$Current, [string]$CodexHome, [string]$PythonExecutable) {
+    if ($null -eq $Current) {
+        $document = [ordered]@{}
+    } else {
+        if ($Current -isnot [string]) { throw 'Existing hooks.json content must be text' }
+        try { $document = ConvertFrom-Json -InputObject ([string]$Current) -AsHashtable -ErrorAction Stop }
+        catch { throw 'CODEX_HOME/hooks.json is invalid UTF-8 JSON' }
+    }
+    if ($document -isnot [Collections.IDictionary]) { throw 'hooks.json root must be an object' }
+    if (-not $document.Contains('hooks')) { $document['hooks'] = [ordered]@{} }
+    $hooks = $document['hooks']
+    if ($hooks -isnot [Collections.IDictionary]) { throw 'hooks.json hooks property must be an object' }
+    if (-not $hooks.Contains('UserPromptSubmit')) { $hooks['UserPromptSubmit'] = @() }
+    $eventGroups = $hooks['UserPromptSubmit']
+    if ($eventGroups -isnot [Collections.IList] -or $eventGroups -is [string]) { throw 'hooks.json UserPromptSubmit property must be an array' }
+
+    $hookPath = if (Test-CuxWindowsAbsolutePath $CodexHome) {
+        [IO.Path]::Combine($CodexHome, 'cux-v3', 'tools', 'cux_prompt_hook.py').Replace('/','\')
+    } else {
+        [IO.Path]::GetFullPath((Join-Path (Join-Path $CodexHome 'cux-v3') 'tools/cux_prompt_hook.py'))
+    }
+    $command = Get-CuxPromptHookCommand $PythonExecutable $hookPath
+    $normalizedTarget = if (Test-CuxWindowsAbsolutePath $hookPath) { $hookPath.Replace('/','\') } else { $hookPath }
+    $normalizedHookArgument = ConvertTo-CuxHookArgument $hookPath -Windows:(Test-CuxWindowsAbsolutePath $hookPath)
+    if (Test-CuxWindowsAbsolutePath $hookPath) { $normalizedHookArgument = $normalizedHookArgument.Replace('/','\') }
+    $comparison = if (Test-CuxWindowsAbsolutePath $hookPath) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    $hookMatches = [Collections.Generic.List[object]]::new()
+
+    foreach ($group in $eventGroups) {
+        if ($group -isnot [Collections.IDictionary]) { throw 'UserPromptSubmit hook group must be an object' }
+        if (-not $group.Contains('hooks')) { continue }
+        $handlers = $group['hooks']
+        if ($handlers -isnot [Collections.IList] -or $handlers -is [string]) { throw 'UserPromptSubmit hook group hooks property must be an array' }
+        foreach ($handler in $handlers) {
+            if ($handler -isnot [Collections.IDictionary]) { throw 'UserPromptSubmit hook handler must be an object' }
+            $handlerCommand = $handler['command']
+            if ($handlerCommand -isnot [string]) { continue }
+            $normalizedCommand = if ($comparison -eq [StringComparison]::OrdinalIgnoreCase) { $handlerCommand.Replace('/','\') } else { $handlerCommand }
+            if ($normalizedCommand.IndexOf($normalizedTarget, $comparison) -lt 0 -and $normalizedCommand.IndexOf($normalizedHookArgument, $comparison) -lt 0) { continue }
+            if ([string]$handler['type'] -cne 'command') { throw 'CUX prompt hook path conflicts with a non-command handler' }
+            if (-not [string]::Equals($handlerCommand, $command, $comparison)) { throw 'Existing hook references the CUX script with a different command; refusing to alter it' }
+            if ($group.Contains('matcher')) { throw 'Existing CUX prompt hook is inside a filtered group; refusing to alter it' }
+            if ([int]$handler['timeout'] -ne 30 -or [string]$handler['statusMessage'] -cne 'CUX rotation' -or $handler['async'] -eq $true -or $handler.Contains('commandWindows')) {
+                throw 'Existing hook references the CUX script with conflicting settings'
+            }
+            $hookMatches.Add([pscustomobject]@{ Group=$group; Handler=$handler })
+        }
+    }
+    if ($hookMatches.Count -gt 1) { throw 'Multiple UserPromptSubmit hooks already target the managed CUX script' }
+
+    $handler = [ordered]@{type='command';command=$command;timeout=30;statusMessage='CUX rotation'}
+    if ($hookMatches.Count -eq 0) {
+        $groups = [Collections.Generic.List[object]]::new()
+        foreach ($group in $eventGroups) { $groups.Add($group) }
+        $groups.Add([ordered]@{hooks=@($handler)})
+        $hooks['UserPromptSubmit'] = @($groups.ToArray())
+    }
+    return ((ConvertTo-Json -InputObject $document -Depth 100) + "`n")
+}
+
+function Assert-CuxPromptHookInstalled([string]$HooksPath, [string]$CodexHome) {
+    if (-not (Test-Path -LiteralPath $HooksPath -PathType Leaf)) { throw 'CODEX_HOME/hooks.json is missing' }
+    try { $document = ConvertFrom-Json -InputObject (Get-CuxStrictUtf8Text $HooksPath) -AsHashtable -ErrorAction Stop }
+    catch { throw 'CODEX_HOME/hooks.json is invalid UTF-8 JSON' }
+    if ($document -isnot [Collections.IDictionary] -or $document['hooks'] -isnot [Collections.IDictionary]) { throw 'hooks.json root or hooks property is invalid' }
+    $hookConfig = $document['hooks']
+    $groups = $hookConfig['UserPromptSubmit']
+    if ($groups -isnot [Collections.IList] -or $groups -is [string]) { throw 'UserPromptSubmit hook array is missing or invalid' }
+    $hookPath = [IO.Path]::GetFullPath((Join-Path (Join-Path $CodexHome 'cux-v3') 'tools/cux_prompt_hook.py'))
+    if (-not (Test-Path -LiteralPath $hookPath -PathType Leaf)) { throw 'Installed CUX prompt hook script is missing' }
+    $normalizedTarget = if (Test-CuxWindowsAbsolutePath $hookPath) { $hookPath.Replace('/','\') } else { $hookPath }
+    $normalizedHookArgument = ConvertTo-CuxHookArgument $hookPath -Windows:(Test-CuxWindowsAbsolutePath $hookPath)
+    if (Test-CuxWindowsAbsolutePath $hookPath) { $normalizedHookArgument = $normalizedHookArgument.Replace('/','\') }
+    $comparison = if (Test-CuxWindowsAbsolutePath $hookPath) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    $hookMatches = [Collections.Generic.List[object]]::new()
+    foreach ($group in $groups) {
+        if ($group -isnot [Collections.IDictionary]) { throw 'UserPromptSubmit hook group must be an object' }
+        if (-not $group.Contains('hooks')) { continue }
+        $handlers = $group['hooks']
+        if ($handlers -isnot [Collections.IList] -or $handlers -is [string]) { throw 'UserPromptSubmit hook group hooks property is invalid' }
+        foreach ($handler in $handlers) {
+            if ($handler -isnot [Collections.IDictionary]) { throw 'UserPromptSubmit hook handler must be an object' }
+            if ($handler['command'] -isnot [string]) { continue }
+            $normalizedCommand = if ($comparison -eq [StringComparison]::OrdinalIgnoreCase) { $handler['command'].Replace('/','\') } else { $handler['command'] }
+            if ($normalizedCommand.IndexOf($normalizedTarget, $comparison) -ge 0 -or $normalizedCommand.IndexOf($normalizedHookArgument, $comparison) -ge 0) {
+                if ($group.Contains('matcher')) { throw 'CUX prompt hook is inside a filtered UserPromptSubmit group' }
+                $hookMatches.Add($handler)
+            }
+        }
+    }
+    if ($hookMatches.Count -ne 1) { throw 'Exactly one unfiltered CUX UserPromptSubmit hook is required' }
+    $handler = $hookMatches[0]
+    if ([string]$handler['type'] -cne 'command' -or [int]$handler['timeout'] -ne 30 -or [string]$handler['statusMessage'] -cne 'CUX rotation' -or $handler['async'] -eq $true -or $handler.Contains('commandWindows')) {
+        throw 'CUX UserPromptSubmit hook settings are invalid'
+    }
+    $pythonPath = Get-CuxPromptHookInterpreter ([string]$handler['command']) $hookPath
+    $null = Get-CuxPythonVersion $pythonPath
+    $expectedCommand = Get-CuxPromptHookCommand $pythonPath $hookPath
+    if ([string]$handler['command'] -cne $expectedCommand) { throw 'CUX UserPromptSubmit hook command is not canonical' }
+    return $true
 }
 
 function Copy-CuxAtomicFile([string]$Source, [string]$Destination) {

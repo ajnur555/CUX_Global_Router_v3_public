@@ -23,9 +23,13 @@ if (Test-Path -LiteralPath (Join-Path $codexHome 'AGENTS.override.md')) { throw 
 
 $agentsTarget = Join-Path $codexHome 'AGENTS.md'
 $configTarget = Join-Path $codexHome 'config.toml'
+$hooksTarget = Join-Path $codexHome 'hooks.json'
 $bootstrap = @($planData.bootstrap)
-if ($bootstrap.Count -ne 2 -or $bootstrap[0].kind -ne 'agents' -or $bootstrap[1].kind -ne 'config') { throw 'Install plan bootstrap set is invalid' }
-if ([IO.Path]::GetFullPath($bootstrap[0].target) -ne [IO.Path]::GetFullPath($agentsTarget) -or [IO.Path]::GetFullPath($bootstrap[1].target) -ne [IO.Path]::GetFullPath($configTarget)) { throw 'Install plan bootstrap targets are invalid' }
+if ($bootstrap.Count -ne 3 -or $bootstrap[0].kind -ne 'agents' -or $bootstrap[1].kind -ne 'config' -or $bootstrap[2].kind -ne 'hooks') { throw 'Install plan bootstrap set is invalid' }
+if ([IO.Path]::GetFullPath($bootstrap[0].target) -ne [IO.Path]::GetFullPath($agentsTarget) -or [IO.Path]::GetFullPath($bootstrap[1].target) -ne [IO.Path]::GetFullPath($configTarget) -or [IO.Path]::GetFullPath($bootstrap[2].target) -ne [IO.Path]::GetFullPath($hooksTarget)) { throw 'Install plan bootstrap targets are invalid' }
+$pythonExecutable = [string]$bootstrap[2].python_executable
+if (-not $pythonExecutable -or -not [IO.Path]::IsPathRooted($pythonExecutable)) { throw 'Install plan prompt hook Python path is invalid' }
+$null = Get-CuxPythonVersion $pythonExecutable
 $expectedAssets = @()
 foreach ($source in Get-ChildItem -LiteralPath (Join-Path $projectRoot 'agents') -Filter 'cux_v3_*.toml' -File | Sort-Object Name) {
     $sourceSha256 = Get-CuxSha256 $source.FullName
@@ -83,10 +87,13 @@ foreach ($asset in $planData.assets) {
 
 $currentAgents = if (Test-Path -LiteralPath $agentsTarget) { Get-CuxUtf8Text $agentsTarget } else { '' }
 $currentConfig = Get-CuxUtf8Text $configTarget
+$currentHooks = if (Test-Path -LiteralPath $hooksTarget -PathType Leaf) { Get-CuxStrictUtf8Text $hooksTarget } else { $null }
 $afterAgents = Get-CuxPatchedAgents $currentAgents (Get-CuxUtf8Text (Join-Path $projectRoot 'AGENTS.md'))
 $afterConfig = Get-CuxPatchedConfig $currentConfig (Get-CuxUtf8Text (Join-Path $projectRoot 'developer-instructions.txt'))
+$afterHooks = Get-CuxPatchedHooks $currentHooks $codexHome $pythonExecutable
 if ((Get-CuxTextSha256 $afterAgents) -ne $planData.bootstrap[0].after_sha256) { throw 'AGENTS output no longer matches approved plan' }
 if ((Get-CuxTextSha256 $afterConfig) -ne $planData.bootstrap[1].after_sha256) { throw 'Config output no longer matches approved plan' }
+if ((Get-CuxTextSha256 $afterHooks) -ne $planData.bootstrap[2].after_sha256) { throw 'hooks.json output no longer matches approved plan' }
 if ((Get-CuxConfigUnmanagedSha $currentConfig) -ne $planData.bootstrap[1].unmanaged_before_sha256 -or (Get-CuxConfigUnmanagedSha $afterConfig) -ne $planData.bootstrap[1].unmanaged_after_sha256) { throw 'Unmanaged config preservation check failed' }
 
 $machineId = $planData.machine_id
@@ -174,10 +181,13 @@ try {
     }
     $agentsTemp = Join-Path $backupRoot 'AGENTS.after.tmp'
     $configTemp = Join-Path $backupRoot 'config.after.tmp'
+    $hooksTemp = Join-Path $backupRoot 'hooks.after.tmp'
     Write-CuxAtomicText $agentsTemp $afterAgents
     Write-CuxAtomicText $configTemp $afterConfig
+    Write-CuxAtomicText $hooksTemp $afterHooks
     Install-File $agentsTemp $agentsTarget $planData.bootstrap[0].before_sha256 $planData.bootstrap[0].after_sha256
     Install-File $configTemp $configTarget $planData.bootstrap[1].before_sha256 $planData.bootstrap[1].after_sha256
+    Install-File $hooksTemp $hooksTarget $planData.bootstrap[2].before_sha256 $planData.bootstrap[2].after_sha256
     $journal.status='complete'; $journal.completed_at=[DateTimeOffset]::UtcNow.ToString('o'); Save-Journal
     [ordered]@{status='INSTALLED'; codex_home=$codexHome; backup=$backupRoot; journal=$journalPath; machine_id=$machineId; new_session_required=$true} | ConvertTo-Json
 } catch {
