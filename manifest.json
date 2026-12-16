@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-16T18:11:18+03:00",
+  "generated_at": "2026-12-16T19:37:05+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -16,8 +16,8 @@
     },
     {
       "path": "AGENTS.md",
-      "sha256": "7deaf86f2c4e0d5a70ddb687f850f621288be7f0f9136387da6ea065c4035a8b",
-      "size": 10547
+      "sha256": "f352aea5186155b9263b2269c08863ba2d48a53c3849771dafc09879a4858167",
+      "size": 10606
     },
     {
       "path": "INSTALL.md",
@@ -186,13 +186,13 @@
     },
     {
       "path": "cux-v3/policies/AUDITS.md",
-      "sha256": "9294729b802baa411810934dd1156b2efec43d26e5fc5b0e9b5b621e104a5030",
-      "size": 10111
+      "sha256": "8dfc9ee5e368eb1a35fdf2b340fb1b1c96e4300bef5dd1eaa43d75b40171d295",
+      "size": 10886
     },
     {
       "path": "cux-v3/policies/BLOCKERS_AND_ESCALATION.md",
-      "sha256": "af48bc114e942f541daef4c16e4e4107f1727de6c5005f0325861badbc8339f9",
-      "size": 13696
+      "sha256": "eab79a901c3f58ba529261871bfd0a12dd067fe82c7ba3a8e07198886978afb5",
+      "size": 15315
     },
     {
       "path": "cux-v3/policies/CHECKPOINT.md",
@@ -221,8 +221,8 @@
     },
     {
       "path": "cux-v3/policies/GITHUB_RELEASE.md",
-      "sha256": "c78af60b72e10c8cd63183fd93b36d0c8912ef75a2b1504339daafe80e3b06ec",
-      "size": 23994
+      "sha256": "783d790c8d42eff712a5fa2d0868aab38296c0a04b695639dab97dd1881fe42d",
+      "size": 26886
     },
     {
       "path": "cux-v3/policies/MEDIA_AND_BLENDER.md",
@@ -246,13 +246,13 @@
     },
     {
       "path": "cux-v3/policies/ROUTING.md",
-      "sha256": "5bf32a81c090a618f1f4f8f7c49e2badeeb76b33ed2ac38141d6f6b6fb99a1a4",
-      "size": 62631
+      "sha256": "3775afe0468bc0b365b8b841a58e69f5244d2650743d0a453c9c207e53d0579e",
+      "size": 66103
     },
     {
       "path": "cux-v3/policies/TASK_SEPARATION.md",
-      "sha256": "f3bfa48d9353fa1036bf827ccbda896b81363f7f10827115a516ef6f7d25e137",
-      "size": 9827
+      "sha256": "156f95c267aa159135f9ea2eabb0378dd7093712c412e40354c0b2239b0212e7",
+      "size": 16701
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
@@ -331,8 +331,8 @@
     },
     {
       "path": "cux-v3/templates/TASK_CARD.md",
-      "sha256": "4c70a04b556d6a882a43baa5c81d9261ab9ce61fdae05cf6bf034c5f0892d253",
-      "size": 4064
+      "sha256": "7779f731a1091344a7643a40bed9bcae0a43817a67aad7ec219c6c1d91752d56",
+      "size": 6506
     },
     {
       "path": "cux-v3/tools/Cux.Common.ps1",
@@ -391,8 +391,8 @@
     },
     {
       "path": "cux-v3/tools/cux_stream_guard.py",
-      "sha256": "596d2355ba456475a8282f10a87400eb596ccd1564122a8e1fcb6eec3861079f",
-      "size": 13567
+      "sha256": "2275aeaa7f8a6788dc09a15f40d536a4fe42a10207e24a845ee7b2fc848d9c58",
+      "size": 27614
     },
     {
       "path": "cux-v3/tools/cux_successor_observer.mjs",
@@ -431,8 +431,8 @@
     },
     {
       "path": "developer-instructions.txt",
-      "sha256": "6ee068b636d54456ea58cc3550060eb72a5e1007c95bb610022a8ef921ee18c4",
-      "size": 7726
+      "sha256": "dc61a426c39db17568d3bbd38fecf087167bd3e43e5c1c9f52938a050406863b",
+      "size": 8336
     },
     {
       "path": "portable-skills/antigravity-route/SKILL.md",
@@ -696,8 +696,8 @@
     },
     {
       "path": "tests/test_cux_stream_guard.py",
-      "sha256": "8b26634b86f0277c8fe599e3f748e05fb154a4e4b8a4f8bf9c38b7fd6f07dd19",
-      "size": 11071
+      "sha256": "9099cb346c61b3b7d5a114cfcabc575a0533e7ab0b39b354e4369b9d3b2e2cc0",
+      "size": 16067
     },
     {
       "path": "tests/test_cux_successor_observer.mjs",

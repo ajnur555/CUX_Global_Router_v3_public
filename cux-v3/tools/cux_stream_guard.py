@@ -3,8 +3,12 @@
 import argparse
 import ast
 import fnmatch
+import hashlib
 import json
+import os
+import posixpath
 import re
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
@@ -263,14 +267,315 @@ def check(card, tasks_dir, stage, diff=None, now=None):
     return {"ok": not errors, "stage": stage, "errors": errors, "warnings": warnings, "findings": findings}
 
 
+PY_EXT = (".py",)
+JS_EXT = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
+SCRIPT_EXT = PY_EXT + JS_EXT + (".sh", ".bash", ".ps1", ".cmd", ".bat")
+JS_LEXEME = re.compile(
+    r"//[^\r\n\u2028\u2029]*|/\*[\s\S]*?\*/|"
+    r"""'(?:\\(?:\r\n|[\s\S])|[^'\\\r\n])*'|"(?:\\(?:\r\n|[\s\S])|[^"\\\r\n])*"|"""
+    r"`(?:\\[\s\S]|[^`\\])*`|[A-Za-z_$][\w$]*|\+\+|--|=>|\S"
+)
+JS_REGEXP = re.compile(
+    r"/(?:[^/\\\[\r\n\u2028\u2029]|\\[^\r\n\u2028\u2029]|"
+    r"\[(?:[^\]\\\r\n\u2028\u2029]|\\[^\r\n\u2028\u2029])*\])+/[a-z]*"
+)
+JS_REGEXP_PREFIX = set("([{=,:;!?+-*/%&|^~") | {
+    "=>", "return", "throw", "case", "yield", "await", "typeof", "void", "delete",
+    "instanceof", "in", "of", "default", "do", "else",
+}
+
+
+def js_imports(source):
+    """Find static module specifiers in code, ignoring comments and other strings."""
+    tokens = []
+    pos = 0
+    while match := JS_LEXEME.search(source, pos):
+        # A slash after an operand is division. Only consume a regexp at an expression start.
+        if match.group() == "/" and (not tokens or tokens[-1] in JS_REGEXP_PREFIX):
+            match = JS_REGEXP.match(source, match.start()) or match
+        pos = match.end()
+        if not match.group().startswith(("//", "/*")):
+            tokens.append(match.group())
+    for i, token in enumerate(tokens):
+        if token not in ("import", "export", "require"):
+            continue
+        if i and tokens[i - 1] in (".", "?."):
+            continue
+        j = i + 1
+        if j >= len(tokens):
+            continue
+        if token in ("require", "import") and tokens[j] == "(":
+            j += 1
+            if j + 1 >= len(tokens) or tokens[j + 1] != ")":
+                continue
+        elif token == "require":
+            continue
+        elif token == "import" and tokens[j][:1] in ("'", '"'):
+            pass
+        else:
+            while j < len(tokens) and tokens[j] not in ("from", ";"):
+                # Another statement or string cannot belong to this declaration.
+                if tokens[j] in ("import", "export") or tokens[j][:1] in ("'", '"', "`"):
+                    break
+                j += 1
+            if j >= len(tokens) or tokens[j] != "from":
+                continue
+            j += 1
+        if j < len(tokens) and tokens[j][:1] in ("'", '"'):
+            yield tokens[j][1:-1]
+
+
+def git_read(repo, *args, data=None):
+    env = os.environ.copy()
+    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0")
+    try:
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(repo), *args],
+            input=data, capture_output=True, env=env, timeout=120, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"Git read failed: {exc}") from exc
+    if result.returncode:
+        raise ValueError("Git read failed: " + result.stderr.decode("utf-8", "replace").strip())
+    return result.stdout
+
+
+def git_tree(repo, sha):
+    if not isinstance(sha, str) or not FULL_SHA.fullmatch(sha):
+        raise ValueError("base and target must be full 40-character commit SHAs")
+    resolved = git_read(repo, "rev-parse", "--verify", sha + "^{commit}").decode().strip()
+    if resolved.lower() != sha.lower():
+        raise ValueError("revision must identify a commit directly")
+    tree = {}
+    for entry in git_read(repo, "ls-tree", "-r", "-l", "-z", "--full-tree", resolved).split(b"\0"):
+        if not entry:
+            continue
+        meta, name = entry.split(b"\t", 1)
+        mode, kind, oid, size = meta.split()
+        if kind == b"blob" and mode in (b"100644", b"100755"):
+            tree[name.decode("utf-8", "surrogateescape")] = (oid.decode(), int(size))
+    return tree
+
+
+def git_blobs(repo, trees, paths):
+    sizes = {oid: size for tree in trees for path, (oid, size) in tree.items() if path in paths}
+    if not sizes:
+        return {}
+    ids = sorted(sizes)
+    raw = git_read(repo, "cat-file", "--batch", data=("\n".join(ids) + "\n").encode())
+    blobs, offset = {}, 0
+    for oid in ids:
+        end = raw.index(b"\n", offset)
+        header = raw[offset:end].split()
+        if header != [oid.encode(), b"blob", str(sizes[oid]).encode()]:
+            raise ValueError("unexpected Git blob response")
+        offset = end + 1
+        blobs[oid] = raw[offset:offset + sizes[oid]]
+        offset += sizes[oid] + 1
+    return blobs
+
+
+def dependency_graph(files, contents, gaps, revision):
+    """Resolve static local imports to tracked files without loading project code."""
+    graph = {p: set() for p in files if p.endswith(PY_EXT + JS_EXT)}
+    py_names = {}
+    for path in sorted(graph):
+        if path.endswith(PY_EXT):
+            name = path[:-3].replace("/", ".")
+            if name.endswith(".__init__"):
+                name = name[:-9]
+            py_names.setdefault(name, set()).add(path)
+            if name.startswith("src."):
+                py_names.setdefault(name[4:], set()).add(path)
+
+    def python_target(name):
+        matches = py_names.get(name, set())
+        return next(iter(matches)) if len(matches) == 1 else None
+
+    for path in sorted(graph):
+        source = contents.get(path)
+        if source is None:
+            continue
+        if path.endswith(PY_EXT):
+            try:
+                nodes = ast.walk(ast.parse(source, filename=path))
+            except (SyntaxError, ValueError, UnicodeError):
+                gaps.append({"revision": revision, "path": path, "reason": "python_parse"})
+                continue
+            for node in nodes:
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        target = python_target(alias.name)
+                        if target and target != path:
+                            graph[path].add(target)
+                elif isinstance(node, ast.ImportFrom):
+                    parts = path.split("/")[:-1]
+                    if node.level:
+                        if node.level > len(parts):
+                            gaps.append({"revision": revision, "path": path, "reason": "relative_python_import"})
+                            continue
+                        prefix = parts[:len(parts) - node.level + 1]
+                        name = ".".join(prefix + ([node.module] if node.module else []))
+                    else:
+                        name = node.module or ""
+                    for alias in node.names:
+                        child = python_target(name + "." + alias.name) if name else python_target(alias.name)
+                        target = child or python_target(name)
+                        if target and target != path:
+                            graph[path].add(target)
+                    if node.level and not python_target(name) and not any(
+                        python_target(name + "." + a.name) for a in node.names
+                    ):
+                        gaps.append({"revision": revision, "path": path, "reason": "unresolved_python_import"})
+        else:
+            for spec in js_imports(source):
+                if not spec.startswith("."):
+                    continue
+                base = posixpath.normpath(posixpath.join(posixpath.dirname(path), spec))
+                candidates = [base] + [base + ext for ext in JS_EXT]
+                if base.endswith((".js", ".mjs", ".cjs")):
+                    candidates += [posixpath.splitext(base)[0] + ext for ext in JS_EXT]
+                candidates += [base + "/index" + ext for ext in JS_EXT]
+                target = next((p for p in candidates if p in graph), None)
+                if target and target != path:
+                    graph[path].add(target)
+                elif target is None:
+                    gaps.append({"revision": revision, "path": path, "reason": "unresolved_js_import", "specifier": spec})
+    return graph
+
+
+def cyclic_edges(graph):
+    """Find edges within strongly connected components using iterative DFS."""
+    seen, order = set(), []
+    for root in sorted(graph):
+        if root in seen:
+            continue
+        seen.add(root)
+        stack = [(root, iter(sorted(graph[root])))]
+        while stack:
+            node, children = stack[-1]
+            child = next(children, None)
+            if child is None:
+                order.append(node)
+                stack.pop()
+            elif child not in seen:
+                seen.add(child)
+                stack.append((child, iter(sorted(graph[child]))))
+    reverse = {p: set() for p in graph}
+    for path, targets in graph.items():
+        for target in targets:
+            reverse[target].add(path)
+    components = {}
+    for root in reversed(order):
+        if root in components:
+            continue
+        components[root] = root
+        stack = [root]
+        while stack:
+            for child in reverse[stack.pop()]:
+                if child not in components:
+                    components[child] = root
+                    stack.append(child)
+    return {(p, q) for p, targets in graph.items() for q in targets if components[p] == components[q]}
+
+
+def tangle_report(repo, base, target):
+    trees = [git_tree(repo, sha) for sha in (base, target)]
+    paths = set().union(*(set(tree) for tree in trees))
+    # Bound analysis of individual files; Git's numstat still supplies the LOC balance.
+    limit = 2 * 1024 * 1024
+    relevant = {p for p in paths if p.endswith(SCRIPT_EXT) or trees[0].get(p) != trees[1].get(p)}
+    eligible = {p for p in relevant if all(tree.get(p, ("", 0))[1] <= limit for tree in trees)}
+    blobs = git_blobs(repo, trees, eligible)
+    gaps = []
+    sources, duplicates = [], []
+    for revision, tree in zip(("base", "target"), trees):
+        contents, groups = {}, {}
+        for path, (oid, _) in sorted(tree.items()):
+            if path not in relevant:
+                continue
+            if path not in eligible:
+                gaps.append({"revision": revision, "path": path, "reason": "file_over_2_mib"})
+                continue
+            data = blobs[oid]
+            if b"\0" in data:
+                continue
+            try:
+                source = data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                if path.endswith(SCRIPT_EXT):
+                    gaps.append({"revision": revision, "path": path, "reason": "non_utf8"})
+                continue
+            contents[path] = source
+            if path.endswith(SCRIPT_EXT) and source.strip():
+                digest = hashlib.sha256(source.replace("\r\n", "\n").encode()).hexdigest()
+                groups.setdefault(digest, []).append(path)
+        sources.append(contents)
+        duplicates.append([group for group in groups.values() if len(group) > 1])
+    graphs = [dependency_graph(tree, src, gaps, rev) for tree, src, rev in zip(trees, sources, ("base", "target"))]
+    edges = [{(p, q) for p, targets in graph.items() for q in targets} for graph in graphs]
+    cycles = [cyclic_edges(graph) for graph in graphs]
+    sizes = []
+    for path, source in sorted(sources[1].items()):
+        lines = len(source.splitlines())
+        old = len(sources[0].get(path, "").splitlines())
+        if lines > 800 and lines > old:
+            sizes.append({"path": path, "base_lines": old, "target_lines": lines})
+    new_duplicates = [group for group in duplicates[1]
+                      if not any(set(group) <= set(old) for old in duplicates[0])]
+    large_delta = sum(
+        int(len(sources[1].get(p, "").splitlines()) > 800)
+        - int(len(sources[0].get(p, "").splitlines()) > 800)
+        for p in eligible
+    )
+    duplicate_pairs = [sum(len(g) * (len(g) - 1) // 2 for g in groups) for groups in duplicates]
+    added = removed = 0
+    for row in git_read(repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+                        "--numstat", "-z", base, target, "--").split(b"\0"):
+        if row:
+            plus, minus, _ = row.split(b"\t", 2)
+            if plus == b"-" or minus == b"-":
+                continue
+            added += int(plus)
+            removed += int(minus)
+    return {
+        "ok": True, "base": base.lower(), "target": target.lower(),
+        "loc": {"added": added, "removed": removed, "net": added - removed},
+        "delta": {"files_over_800": large_delta, "imports": len(edges[1]) - len(edges[0]),
+                  "cyclic_edges": len(cycles[1]) - len(cycles[0]),
+                  "duplicate_pairs": duplicate_pairs[1] - duplicate_pairs[0]},
+        "growing_files_over_800": sizes,
+        "new_imports": [list(edge) for edge in sorted(edges[1] - edges[0])],
+        "new_cyclic_edges": [list(edge) for edge in sorted(cycles[1] - cycles[0])],
+        "new_duplicate_groups": sorted(new_duplicates),
+        "gaps": sorted(gaps, key=lambda gap: json.dumps(gap, sort_keys=True)),
+        "limitations": ["Static Python and relative JS/TS imports only; aliases and dynamic imports may be missed.",
+                        "Cycles are reported as newly cyclic edges, including edges through unchanged files.",
+                        "Duplicates use whole-script content with normalized line endings; binary files do not count in LOC.",
+                        "Files over 2 MiB and non-UTF-8 sources may be omitted from analysis."],
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", required=True, choices=("plan", "pre-install", "release", "wip"))
+    parser.add_argument("--stage", choices=("plan", "pre-install", "release", "wip"))
     parser.add_argument("--card", type=Path)
-    parser.add_argument("--tasks-dir", required=True, type=Path)
+    parser.add_argument("--tasks-dir", type=Path)
     parser.add_argument("--diff", type=Path)
+    parser.add_argument("--tangle-report", action="store_true")
+    parser.add_argument("--base")
+    parser.add_argument("--target")
+    parser.add_argument("--repo", type=Path)
     args = parser.parse_args(argv)
     try:
+        if args.tangle_report:
+            if any((args.stage, args.card, args.tasks_dir, args.diff)):
+                raise ValueError("--tangle-report cannot be combined with stage options")
+            result = tangle_report(args.repo or Path.cwd(), args.base, args.target)
+            print(json.dumps(result, ensure_ascii=True, sort_keys=True))
+            return 0
+        if not args.stage or args.tasks_dir is None or any((args.base, args.target, args.repo)):
+            raise ValueError("--stage and --tasks-dir are required for stage checks")
         if args.stage != "wip" and args.card is None:
             raise ValueError("--card is required for this stage")
         card = read_json(args.card) if args.card else {}

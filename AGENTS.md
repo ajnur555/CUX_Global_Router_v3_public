@@ -7,7 +7,7 @@ CUX помогает вести задачу от поручения до про
 
 Для специализированных задач применяй только нужную политику: `VECTOR_PDF_QA.md` для векторных PDF, `MEDIA_AND_BLENDER.md` для медиа, `EXTERNAL_BROWSER.md` для внешнего браузера и `ANTIGRAVITY.md` для явно разрешённого внешнего маршрута.
 
-Обязательно [TASK_SEPARATION.md](cux-v3/policies/TASK_SEPARATION.md).
+[TASK_SEPARATION.md](cux-v3/policies/TASK_SEPARATION.md) обязателен. Архитектор и ARCH_APPROVED — GITHUB_RELEASE.md.
 
 ## План и согласие
 

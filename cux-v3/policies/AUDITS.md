@@ -37,3 +37,7 @@ Vector/PDF — VECTOR_PDF_QA.md, media — visual QA; provider self-review не 
 | G4 | Исправлена первопричина инцидента. Есть подтверждение pre-switch, switchover и post-start soak >= 2.5 × T_max_worker |
 
 Правило не добавляет промежуточного аудитора и не отменяет Anti-Bloat для остальных предложений.
+
+## Решение Архитектора и независимость аудита
+
+Сверь применимость [Pre-Release Anti-Tangle Gate](GITHUB_RELEASE.md), версию кандидата и запись `ARCH_APPROVED` либо основание пропуска, включая обязательство немедленного post-hotfix review для SEV-1/P0. При `ARCH_REJECTED` выпуск закрыт до разрешения замечаний по [TASK_SEPARATION.md](TASK_SEPARATION.md). Сохрани отдельный финальный аудит по утверждённому CHECKPOINT.md и его критерии независимости. Ни один из двух вердиктов не заменяет другой.

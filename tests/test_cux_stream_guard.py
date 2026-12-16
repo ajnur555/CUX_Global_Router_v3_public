@@ -1,4 +1,6 @@
 import importlib.util
+import contextlib
+import io
 import json
 import subprocess
 import sys
@@ -191,6 +193,106 @@ class StreamGuardTests(unittest.TestCase):
         self.card["changed_files"] = ["deploy/app.sh"]
         diff = "diff --git a/deploy/app.sh b/deploy/app.sh\n--- a/deploy/app.sh\n+++ b/deploy/app.sh\n@@ -1 +1 @@\n-old\n+new\n"
         self.assertIn("SCOPE", self.codes(self.check(diff=diff)))
+
+
+class TangleTests(unittest.TestCase):
+    def test_revision_delta_with_unchanged_cycle_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-C", tmp, "-c", "core.hooksPath=" + str(repo / "no-hooks"),
+                     "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                    check=True, capture_output=True, text=True,
+                ).stdout.strip()
+
+            def write(path, content):
+                dest = repo / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(content, encoding="utf-8")
+
+            git("init")
+            write("a.py", "import b\n")
+            write("b.py", "import c\n")
+            write("c.py", "pass\n")
+            write("web/a.ts", "import './b';\n")
+            quote = "const quote = /'/g;\n"
+            write("web/b.ts", quote + "// import './a';\nexport const b = 1;\n")
+            git("add", ".")
+            git("commit", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            write("c.py", "import a\n")
+            write("web/b.ts", quote + "import './a';\nexport const b = 1;\n")
+            write("large.py", "# line\n" * 801)
+            write("copy.sh", "echo hello\n")
+            write("other.sh", "echo hello\n")
+            git("add", ".")
+            git("commit", "-m", "target")
+            target = git("rev-parse", "HEAD")
+            # Uncommitted files must not affect either revision.
+            write("c.py", "pass\n")
+            report = guard.tangle_report(repo, base, target)
+            self.assertEqual(report, guard.tangle_report(repo, base, target))
+            self.assertIn(["c.py", "a.py"], report["new_imports"])
+            self.assertNotIn(["a.py", "b.py"], report["new_imports"])
+            self.assertIn(["a.py", "b.py"], report["new_cyclic_edges"])
+            self.assertIn(["b.py", "c.py"], report["new_cyclic_edges"])
+            self.assertIn(["web/a.ts", "web/b.ts"], report["new_cyclic_edges"])
+            self.assertIn(["web/b.ts", "web/a.ts"], report["new_imports"])
+            self.assertIn(["web/b.ts", "web/a.ts"], report["new_cyclic_edges"])
+            self.assertEqual(report["growing_files_over_800"][0]["target_lines"], 801)
+            self.assertIn(["copy.sh", "other.sh"], report["new_duplicate_groups"])
+            self.assertEqual(report["loc"]["net"], report["loc"]["added"] - report["loc"]["removed"])
+            self.assertEqual(report["delta"]["cyclic_edges"], 5)
+
+    def test_cli_errors_and_legacy_mode_conflict(self):
+        for args in (["--tangle-report"], ["--tangle-report", "--base", "HEAD", "--target", "HEAD"],
+                     ["--tangle-report", "--stage", "wip"]):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(guard.main(args), 1)
+            self.assertFalse(json.loads(output.getvalue())["ok"])
+
+    def test_static_imports_and_gaps(self):
+        files = {"pkg/__init__.py", "pkg/a.py", "pkg/b.py", "web/a.js", "web/b.ts", "broken.py"}
+        sources = {"pkg/__init__.py": "", "pkg/a.py": "from . import b\n",
+                   "pkg/b.py": "from .a import value\n", "web/a.js": "const b = require('./b.js');",
+                   "web/b.ts": "export const b = 1;", "broken.py": "def ("}
+        gaps = []
+        graph = guard.dependency_graph(files, sources, gaps, "target")
+        self.assertIn("pkg/b.py", graph["pkg/a.py"])
+        self.assertIn("pkg/a.py", graph["pkg/b.py"])
+        self.assertIn("web/b.ts", graph["web/a.js"])
+        self.assertEqual(gaps[0]["reason"], "python_parse")
+
+    def test_js_imports_ignore_comments_and_strings(self):
+        source = '''
+            // import './fake1';
+            /* require('./fake2'); export { x } from './fake3'; */
+            const text = "import './fake4'";
+            const template = `require('./fake5')`;
+            import /* comment */ {
+                x
+            } from /* comment */ './one';
+            export { x } from './two';
+            import /* comment */ './three';
+            const x = require(/* comment */ './four');
+            import(/* comment */ './five');
+        '''
+        self.assertEqual(list(guard.js_imports(source)),
+                         ['./one', './two', './three', './four', './five'])
+
+    def test_js_imports_after_regexp_and_line_breaks(self):
+        source = r'''
+            const pattern = /import 'fake'/;
+            const quote = /[/"]\/'/g; import './one';
+            const continued = "escaped \" quote \
+                import './fake'";
+            const ratio = value / require('./two') / scale;
+        '''
+        self.assertEqual(list(guard.js_imports(source)), ['./one', './two'])
+        self.assertEqual(list(guard.js_imports("const s = 'unfinished\nimport './three';")), ['./three'])
 
 
 if __name__ == "__main__":

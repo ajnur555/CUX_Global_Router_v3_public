@@ -16,4 +16,8 @@ Within an approved task, proceed without separate user confirmation for read-onl
 One release approval covers the approved merge, deploy, smoke and planned rollback. A routine rebase or diagnostic pause needs no renewed consent when intent, scope and risk stay the same. Verify the current candidate and any prior action with an unknown outcome.
 Seek fresh consent for out-of-scope spending, ads, public/customer messages, irreversible production data changes, production credential/access changes, data-loss risk, or a new or materially changed major production deployment. Platform approval and release gates still apply.
 
+Apply the Pre-Release Anti-Tangle Gate in GITHUB_RELEASE.md after DEV PASS and before the final main/prod decision. If the project has a user-appointed Architect (Архитектор) or a confirmed successor, require ARCH_APPROVED for the candidate unless a documented exception applies. Otherwise skip this gate automatically. Keep the independent final audit.
+
+Record sanitized, deduplicated errors in the project's own configured tracker or Control Center per TASK_SEPARATION.md. Review affected modules' incident history before ARCH_APPROVED. Resolve chronic failures before adding features or retries.
+
 CUX_V3_DEVELOPER_END

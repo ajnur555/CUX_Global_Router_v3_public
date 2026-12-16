@@ -95,3 +95,9 @@ Evidence must be minimal and redacted. Never include credentials, cookies, token
 Supervisor/maintainer may inspect evidence, reject an unsafe request, improve the proposed diff and return a reviewed package. It must not edit or install global/project rules, agent profiles, permissions, registry, safety settings or provider enablement until the user explicitly confirms the exact final diff or exact action.
 
 User confirmation does not override system/developer restrictions. After confirmation, use normal backup, hash, install, validation and rollback procedures. Report the applied diff, checks, remaining blockers and backup location to the originating task through the available local route; if that route no longer exists, report in the current chat.
+
+## Ошибки проекта и недоступность журнала
+
+Применяй [правила регистрации и дедупликации](TASK_SEPARATION.md). Инцидент, откат выкладки или повторяющийся сбой задачи либо DEV зарегистрируй в собственной панели разработки (DEV Center) или Control Center согласно подключению проекта. В локальном `BLOCKERS.md` укажи ссылку на запись при фактической остановке. Разовая опечатка, исправленная в том же ходе, не является инцидентом.
+
+Если обязательный канал отсутствует, укажи в чекпоинте затронутый модуль и период пробела. Отдельно поставь задачу восстановления канала в A или устранения потери событий в B. При остановке пункта запиши реальный блокер и условие продолжения. Не используй чужой контур и не сохраняй необработанные данные. После восстановления сверь существующие группы, восполни подтверждённые пропуски без двойного подсчёта и прочитай результат. Неподтверждённый период оставь явно отмеченным.
