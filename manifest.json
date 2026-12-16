@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-16T22:06:13+03:00",
+  "generated_at": "2026-12-16T22:57:03+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -251,8 +251,8 @@
     },
     {
       "path": "cux-v3/policies/TASK_SEPARATION.md",
-      "sha256": "7bb4ba80e1b0d7d96d50f33030ea19d8c2fa20bb330df1416a59c4969699c34a",
-      "size": 19052
+      "sha256": "c88c2988047f762b0230bbd3c3b4e7d6beef951f109ab5e54075b8717c0346de",
+      "size": 22304
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
