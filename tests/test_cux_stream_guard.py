@@ -18,6 +18,101 @@ SPEC.loader.exec_module(guard)
 
 
 class StreamGuardTests(unittest.TestCase):
+    def test_jsonl_external_approval_cli(self):
+        import hashlib
+
+        def sha(data):
+            return hashlib.sha256(data).hexdigest()
+
+        root = self.tasks
+        registry, before, after = (root / name for name in ("registry", "before", "after"))
+        for directory in (registry, before, after):
+            directory.mkdir()
+        (before / "файл.txt").write_bytes(b"old\n")
+        (after / "файл.txt").write_bytes(b"new\n")
+        base, target, approval = (root / name for name in ("base.jsonl", "target.json", "approval.json"))
+        card_path, diff_path = root / "card.json", root / "change.diff"
+        spec = importlib.util.spec_from_file_location("cux_inventory", Path(guard.__file__).with_name("cux_inventory.py"))
+        inv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(inv)
+        record = {"path": "файл.txt", "bytes": 4, "sha256": sha(b"old\n")}
+        line = json.dumps(record, ensure_ascii=False).encode("utf-8")
+        base.write_bytes(line + b"\r\n")
+        target.write_text(json.dumps({"project": "p", "component": "c",
+                                      "files": {"файл.txt": sha(b"new\n")}}), encoding="utf-8")
+        diff_path.write_bytes(inv.full_diff(inv.snapshot(before), inv.snapshot(after)).encode("utf-8"))
+        now = datetime.now(timezone.utc).isoformat()
+        config = {"project": "p", "component": "c", "no_clean_git_base": True, "base_format": "jsonl",
+                  "base_root": str(before), "target_root": str(after), "base_manifest": str(base),
+                  "target_manifest": str(target), "consent": {"approved": True, "project": "p",
+                  "component": "c", "decision_reference": "decision", "base_sha256": sha(base.read_bytes())},
+                  "wip": {"owner": "o", "version": "v", "reference": sha(target.read_bytes()), "updated_at": now}}
+        approved = {"project": "p", "component": "c", "format": "jsonl", "approved": True,
+                    "base_sha256": sha(base.read_bytes()), "decision_reference": "decision"}
+
+        def save():
+            approval.write_text(json.dumps(approved), encoding="utf-8")
+            card = {**self.card, "module": "c", "base": config["consent"]["base_sha256"],
+                    "runtime_sha": config["consent"]["base_sha256"], "main_sha": config["consent"]["base_sha256"],
+                    "updated_at": now, "changed_files": ["файл.txt"], "closed_inventory": config}
+            card_path.write_text(json.dumps(card), encoding="utf-8")
+
+        def run(stage, path=approval):
+            cmd = [sys.executable, "-I", "-B", str(Path(guard.__file__)), "--stage", stage,
+                   "--card", str(card_path), "--tasks-dir", str(registry), "--diff", str(diff_path)]
+            if path is not None:
+                cmd += ["--base-approval", str(path)]
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertNotIn("Traceback", result.stderr)
+            return result.returncode, json.loads(result.stdout)
+
+        save()
+        for stage in ("wip", "plan", "pre-install", "release"):
+            code, result = run(stage)
+            self.assertEqual(code, 0, result)
+            self.assertNotEqual(run(stage, None)[0], 0)
+        for path in (Path("approval.json"), root, card_path, base, before / "файл.txt"):
+            self.assertNotEqual(run("plan", path)[0], 0)
+        for field, value in (("project", "other"), ("component", "other"), ("format", "json"),
+                             ("approved", False), ("base_sha256", "0" * 64), ("decision_reference", "other")):
+            original = approved[field]
+            approved[field] = value
+            save()
+            self.assertNotEqual(run("release")[0], 0, field)
+            approved[field] = original
+        save()
+        base.write_bytes(line + b"\n")
+        self.assertNotEqual(run("plan")[0], 0)  # Same records, different approved bytes.
+        bad_lines = [line + b"\r", line + b"\n\n", line + b"\n" + line, b"\xef\xbb\xbf" + line,
+                     b"\xff", json.dumps({**record, "bytes": True}).encode(),
+                     json.dumps({**record, "bytes": -1}).encode(),
+                     json.dumps({**record, "bytes": 5}).encode(),
+                     json.dumps({**record, "sha256": "0" * 64}).encode(),
+                     json.dumps({**record, "path": "../bad"}).encode(),
+                     b'{"path":"x","path":"y","bytes":0,"sha256":"' + b"0" * 64 + b'"}']
+        for raw in bad_lines:
+            base.write_bytes(raw)
+            config["consent"]["base_sha256"] = approved["base_sha256"] = sha(raw)
+            save()
+            self.assertNotEqual(run("release")[0], 0, raw)
+        for ending in (b"", b"\n", b"\r\n"):
+            raw = line + ending
+            base.write_bytes(raw)
+            config["consent"]["base_sha256"] = approved["base_sha256"] = sha(raw)
+            save()
+            self.assertEqual(run("plan")[0], 0)
+        from unittest.mock import patch
+        snapshot = inv.snapshot
+        def change_approval(directory):
+            approval.write_bytes(approval.read_bytes() + b" ")
+            return snapshot(directory)
+        with patch.object(inv, "snapshot", side_effect=change_approval):
+            with self.assertRaisesRegex(ValueError, "approval changed"):
+                inv.verify(config, "plan", diff_path.read_bytes().decode("utf-8"), approval)
+        (before / "extra").write_bytes(b"extra")
+        save()
+        self.assertNotEqual(run("release")[0], 0)
+
     def test_closed_inventory_cli_all_stages_and_refusals(self):
         spec = importlib.util.spec_from_file_location("cux_inventory", Path(guard.__file__).with_name("cux_inventory.py"))
         inv = importlib.util.module_from_spec(spec)

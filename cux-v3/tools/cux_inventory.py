@@ -9,7 +9,7 @@ import re
 import stat
 from pathlib import Path, PurePosixPath
 
-VERSION = "Q76.4-1"
+VERSION = "Q76.4-2"
 HASH = re.compile(r"[0-9a-f]{64}\Z")
 
 
@@ -47,8 +47,43 @@ def unique_object(pairs):
     return result
 
 
-def load_manifest(path, project, component):
+def read_approval(path):
+    if path is None or not path.is_absolute():
+        raise ValueError("JSONL requires an absolute external --base-approval file")
+    path = checked(path)
+    if not path.is_file():
+        raise ValueError("base approval must be a regular file")
+    return path.read_bytes()
+
+
+def load_manifest(path, project, component, fmt="json"):
     raw = checked(path).read_bytes()
+    if fmt == "jsonl":
+        # Split only on LF so the approved byte sequence is never normalized.
+        lines = raw.split(b"\n")
+        terminated = raw.endswith(b"\n")
+        if lines[-1] == b"":
+            lines.pop()
+        if not lines:
+            raise ValueError("empty JSONL inventory")
+        files, seen = {}, set()
+        for index, line in enumerate(lines):
+            if line.endswith(b"\r") and (index < len(lines) - 1 or terminated):
+                line = line[:-1]
+            if not line or b"\r" in line:
+                raise ValueError("invalid JSONL line")
+            obj = json.loads(line.decode("utf-8"), object_pairs_hook=unique_object)
+            if not isinstance(obj, dict) or set(obj) != {"path", "bytes", "sha256"}:
+                raise ValueError("invalid JSONL record fields")
+            name, size, sha = relative(obj["path"]), obj["bytes"], obj["sha256"]
+            if (name.casefold() in seen or type(size) is not int or size < 0
+                    or not isinstance(sha, str) or not HASH.fullmatch(sha)):
+                raise ValueError(f"duplicate path or invalid size/SHA-256: {name}")
+            seen.add(name.casefold())
+            files[name] = (size, sha)
+        return digest(raw), files
+    if fmt != "json":
+        raise ValueError("unsupported inventory format")
     obj = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_object)
     if not isinstance(obj, dict) or set(obj) != {"project", "component", "files"}:
         raise ValueError("invalid inventory structure")
@@ -118,7 +153,7 @@ def full_diff(before, after):
     return "".join(out)
 
 
-def verify(config, stage, diff):
+def verify(config, stage, diff, base_approval=None, input_paths=()):
     if not isinstance(config, dict):
         raise ValueError("closed_inventory must be an object")
     for key in ("base_root", "target_root", "base_manifest", "target_manifest"):
@@ -135,7 +170,35 @@ def verify(config, stage, diff):
     roots = [checked(config[k]) for k in ("base_root", "target_root")]
     if roots[0] == roots[1] or roots[0] in roots[1].parents or roots[1] in roots[0].parents:
         raise ValueError("inventory roots must be separate")
-    manifests = [load_manifest(config[k], project, component) for k in ("base_manifest", "target_manifest")]
+    fmt = config.get("base_format", "json")
+    if fmt not in ("json", "jsonl"):
+        raise ValueError("unsupported base inventory format")
+    approval_raw = None
+    if fmt == "jsonl":
+        if base_approval is None or not base_approval.is_absolute():
+            raise ValueError("JSONL requires an absolute external --base-approval file")
+        approval_path = checked(base_approval)
+        others = [*roots, *(checked(config[k]) for k in ("base_manifest", "target_manifest")),
+                  *(checked(p) for p in input_paths if p is not None)]
+        if any(approval_path == p or p in approval_path.parents or
+               (p.is_file() and approval_path.samefile(p)) for p in others):
+            raise ValueError("base approval must be separate from roots and other inputs")
+        approval_raw = read_approval(approval_path)
+        approval = json.loads(approval_raw.decode("utf-8"), object_pairs_hook=unique_object)
+        if (not isinstance(approval, dict) or set(approval) != {
+                "project", "component", "format", "approved", "base_sha256", "decision_reference"}
+                or approval["approved"] is not True or approval["format"] != "jsonl"
+                or (approval["project"], approval["component"]) != (project, component)
+                or not isinstance(approval["base_sha256"], str) or not HASH.fullmatch(approval["base_sha256"])
+                or not isinstance(approval["decision_reference"], str) or not approval["decision_reference"].strip()
+                or consent.get("decision_reference") != approval["decision_reference"]):
+            raise ValueError("external base approval scope or decision differs")
+    elif base_approval is not None:
+        raise ValueError("--base-approval applies only to JSONL")
+    manifests = [load_manifest(config["base_manifest"], project, component, fmt),
+                 load_manifest(config["target_manifest"], project, component)]
+    if approval_raw is not None and approval["base_sha256"] != manifests[0][0]:
+        raise ValueError("external approval does not match raw base inventory SHA-256")
     if consent.get("base_sha256") != manifests[0][0]:
         raise ValueError("consent does not match base inventory SHA-256")
     state = config.get("wip")
@@ -154,20 +217,25 @@ def verify(config, stage, diff):
             if folded in names and names[folded] != path:
                 raise ValueError(f"ambiguous path across inventories: {path}")
             names[folded] = path
-    for (_, expected), actual in zip(manifests, states):
-        if {p: digest(data) for p, data in actual.items()} != expected:
+    for index, ((_, expected), actual) in enumerate(zip(manifests, states)):
+        actual_files = {p: (len(data), digest(data)) if index == 0 and fmt == "jsonl" else digest(data)
+                        for p, data in actual.items()}
+        if actual_files != expected:
             raise ValueError("inventory differs from actual files")
     if diff is None or diff != full_diff(*states):
         raise ValueError("full content diff differs from inventories")
     # Read the manifests and roots again after constructing the diff.
-    for root, manifest, original, key in zip(roots, manifests, states, ("base_manifest", "target_manifest")):
-        if load_manifest(config[key], project, component) != manifest or snapshot(root) != original:
+    for root, manifest, original, key, format_name in zip(roots, manifests, states, ("base_manifest", "target_manifest"), (fmt, "json")):
+        if load_manifest(config[key], project, component, format_name) != manifest or snapshot(root) != original:
             raise ValueError("inventory inputs changed during verification")
+    if approval_raw is not None and read_approval(base_approval) != approval_raw:
+        raise ValueError("base approval changed during verification")
     return states, manifests
 
 
 def main():
     parser = argparse.ArgumentParser(description="Create a closed inventory or its canonical diff")
+    parser.add_argument("--version", action="version", version="CUX inventory " + VERSION)
     sub = parser.add_subparsers(dest="action", required=True)
     manifest = sub.add_parser("manifest")
     manifest.add_argument("root")

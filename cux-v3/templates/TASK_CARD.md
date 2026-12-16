@@ -67,3 +67,22 @@ python -I -B cux-v3/tools/cux_inventory.py diff BASE_ROOT TARGET_ROOT --output C
 ```
 
 Отдельное согласие фиксирует SHA-256 точных байтов BASE.json. Guard проверяет полный UTF-8 diff и неизменность входов; вывод `ok=false` и ненулевой код означают отказ с причиной. Изменённые бинарные файлы этим форматом не поддерживаются. Отчёт Tangle показывает метрики и пробелы статического анализа; решение Архитектора и остальные обязательные проверки сохраняются. Git SHA другого компонента не используй.
+
+## Исходная опись JSONL Q76.4-2
+
+Для исходной описи установи в closed_inventory `base_format="jsonl"`. Целевая опись остаётся JSON Q76.4-1. Каждая строка исходного файла содержит ровно path, bytes (целое неотрицательное число) и sha256 (64 строчные шестнадцатеричные цифры). Используй UTF-8 без BOM, LF или CRLF, последний перевод строки необязателен. Пустые строки, повторные ключи и пути, небезопасные или неоднозначные пути запрещены. SHA-256 считается по исходным байтам файла целиком, включая переводы строк.
+
+В consent добавь decision_reference со ссылкой на решение. Владелец передаёт независимый файл основания UTF-8 JSON с полями project, component, format="jsonl", approved=true, base_sha256 и decision_reference. Значения должны совпадать с карточкой и исходной описью. Файл основания передавай отдельно абсолютным путём через --base-approval. Он должен находиться вне обоих корней и отдельно от карточки, diff и описей. Guard сверяет содержимое основания, области и неизменность байтов. Достоверность решения и независимую выдачу файла подтверждает владелец. Карточка сама по себе согласия не подтверждает. Для прежней JSON-описи этот аргумент не нужен.
+
+Проверка установленной версии и вызовы из корня комплекта
+
+```text
+python -I -B cux-v3/tools/cux_stream_guard.py --version
+python -I -B cux-v3/tools/cux_inventory.py --version
+python -I -B cux-v3/tools/cux_stream_guard.py --stage wip --card CARD --tasks-dir REGISTRY --diff CHANGE.diff --base-approval ABSOLUTE_APPROVAL
+python -I -B cux-v3/tools/cux_stream_guard.py --stage plan --card CARD --tasks-dir REGISTRY --diff CHANGE.diff --base-approval ABSOLUTE_APPROVAL
+python -I -B cux-v3/tools/cux_stream_guard.py --stage pre-install --card CARD --tasks-dir REGISTRY --diff CHANGE.diff --base-approval ABSOLUTE_APPROVAL
+python -I -B cux-v3/tools/cux_stream_guard.py --stage release --card CARD --tasks-dir REGISTRY --diff CHANGE.diff --base-approval ABSOLUTE_APPROVAL
+```
+
+Для корректного состава ожидай код 0 и `ok=true`. При изменении исходных байтов, размера, хеша, области или основания, при неполном diff и лишних файлах ожидай ненулевой код и `ok=false`. Сохраняются проверки WIP, TTL, потоков, CB, G и Tangle.

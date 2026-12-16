@@ -639,15 +639,16 @@ def main(argv=None):
     parser.add_argument("--card", type=Path)
     parser.add_argument("--tasks-dir", type=Path)
     parser.add_argument("--diff", type=Path)
+    parser.add_argument("--base-approval", type=Path, help="Independent approval file for a JSONL base inventory")
     parser.add_argument("--tangle-report", action="store_true")
     parser.add_argument("--base")
     parser.add_argument("--target")
     parser.add_argument("--repo", type=Path)
-    parser.add_argument("--version", action="version", version="CUX guard Q76.4-1")
+    parser.add_argument("--version", action="version", version="CUX guard Q76.4-2")
     args = parser.parse_args(argv)
     try:
         if args.tangle_report:
-            if any((args.stage, args.card, args.tasks_dir, args.diff)):
+            if any((args.stage, args.card, args.tasks_dir, args.diff, args.base_approval)):
                 raise ValueError("--tangle-report cannot be combined with stage options")
             result = tangle_report(args.repo or Path.cwd(), args.base, args.target)
             print(json.dumps(result, ensure_ascii=True, sort_keys=True))
@@ -658,6 +659,8 @@ def main(argv=None):
             raise ValueError("--card is required for this stage")
         card_bytes = args.card.read_bytes() if args.card else None
         card = read_json(args.card, card_bytes) if args.card else {}
+        if args.base_approval and "closed_inventory" not in card:
+            raise ValueError("--base-approval requires a closed inventory")
         diff_bytes = args.diff.read_bytes() if args.diff else None
         diff = diff_bytes.decode("utf-8-sig") if diff_bytes is not None else None
         if "closed_inventory" in card:
@@ -665,7 +668,12 @@ def main(argv=None):
             inventory = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(inventory)
             config = card["closed_inventory"]
-            states, manifests = inventory.verify(config, args.stage, diff)
+            if args.base_approval and (not isinstance(config, dict) or config.get("base_format", "json") != "jsonl"):
+                raise ValueError("--base-approval applies only to JSONL")
+            approval_bytes = inventory.read_approval(args.base_approval) if args.base_approval else None
+            def verify_inventory():
+                return inventory.verify(config, args.stage, diff, args.base_approval, (args.card, args.diff))
+            states, manifests = verify_inventory()
             if card.get("module") != config["component"]:
                 raise ValueError("card module differs from inventory component")
             if "project" in card and card["project"] != config["project"]:
@@ -697,7 +705,8 @@ def main(argv=None):
                 result["ok"] = False
             if (args.card.read_bytes() != card_bytes
                     or (args.diff and args.diff.read_bytes() != diff_bytes)
-                    or inventory.verify(config, args.stage, diff) != (states, manifests)):
+                    or verify_inventory() != (states, manifests)
+                    or (args.base_approval and inventory.read_approval(args.base_approval) != approval_bytes)):
                 raise ValueError("closed inventory inputs changed during stage check")
     except (OSError, ValueError, TypeError) as exc:
         result = {"ok": False, "stage": args.stage, "errors": [{"code": "INPUT", "message": str(exc)}], "warnings": [], "findings": []}
