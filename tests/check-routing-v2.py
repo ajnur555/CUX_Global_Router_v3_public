@@ -455,4 +455,31 @@ assert all(value in astra for value in ('model: "gpt-6.3-astra"', 'thinking: "xh
 readback = rotation.split('До durable `release_ownership`', 1)[1].splitlines()[0]
 assert all(value in readback for value in ('actual runtime metadata', '`model`/`thinking`', 'rotation_pending', 'владение у исходного чата'))
 
+keep_heading = '## Хранить только последнюю резервную копию (Keep Last 1)'
+release_policy = (root / 'cux-v3/policies/GITHUB_RELEASE.md').read_text(encoding='utf-8')
+test_policy = (root / 'cux-v3/policies/TEST_EXECUTION.md').read_text(encoding='utf-8')
+for policy_name, policy_text, requirements in (
+    ('GITHUB_RELEASE.md', release_policy, (
+        'подтверждённого релиза или установки', '`smoke PASS`', 'версии `N`',
+        'ровно одну проверенную резервную копию', 'версию `N-1`',
+        'Сначала проверь сохранность `N-1`', 'Только после этого удали',
+        '`N-2`, `N-3` и старше', 'только собственных копий и пакетов этой задачи',
+    )),
+    ('TEST_EXECUTION.md', test_policy, (
+        'При пересборке DEV-кандидата', 'только после замены новым кандидатом',
+        'только если они больше не нужны для активного отката',
+        'только собственные предрелизные пакеты этой задачи',
+    )),
+):
+    assert policy_text.count(keep_heading) == 1, policy_name
+    section = policy_text.split(keep_heading, 1)[1].split('\n## ', 1)[0]
+    if policy_name == 'GITHUB_RELEASE.md':
+        assert section.index('Сначала проверь сохранность `N-1`') < section.index('Только после этого удали'), policy_name
+    for requirement in requirements + (
+        'Не удаляй плановые архивные бэкапы БД и серверов',
+        'собственные сроки хранения', 'рабочие исходники, чужие каталоги',
+        'журналы аудита, `CHECKPOINT.md` и квитанции',
+    ):
+        assert requirement in section, (policy_name, requirement)
+
 print(json.dumps({'status': 'PASS', 'scope': 'policy/profile/validator contract', 'profiles': len(profiles), 'cux_core_bytes': len(global_core.encode('utf-8'))}))

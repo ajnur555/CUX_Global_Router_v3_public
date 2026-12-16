@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-15T20:05:04+03:00",
+  "generated_at": "2026-12-16T14:53:41+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -221,8 +221,8 @@
     },
     {
       "path": "cux-v3/policies/GITHUB_RELEASE.md",
-      "sha256": "86ac1934fe07c9a1ba8dda698e353b84ee47c18fd9d161eb9cc8f482832038e2",
-      "size": 20117
+      "sha256": "d9cb12644926ce3896c7032443bc855521131ec7f77d40a56b05b37d46d02cb8",
+      "size": 21357
     },
     {
       "path": "cux-v3/policies/MEDIA_AND_BLENDER.md",
@@ -251,8 +251,8 @@
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
-      "sha256": "0747f23b4d7cb62d91427651997a067060742405096a642da38533a0da0f257c",
-      "size": 9842
+      "sha256": "fdf98460f96cd82854a8aad6de861b081544e802139b31339e44b6fb4d73b7cf",
+      "size": 10944
     },
     {
       "path": "cux-v3/policies/VECTOR_PDF_QA.md",
@@ -541,8 +541,8 @@
     },
     {
       "path": "tests/check-routing-v2.py",
-      "sha256": "c73b3e86201732fd95dd4b105e71d409f9aa8d824967758dc7ceb88dca15ac07",
-      "size": 36511
+      "sha256": "bbf164fd5fd1fea79f1613687c660e66e7d51331bc134ce15009c112609c60c3",
+      "size": 38539
     },
     {
       "path": "tests/fixtures/AGENTS.md",
