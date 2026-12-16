@@ -1,4 +1,5 @@
 """Rotation sensor and named-agent validation tests; execute on DEV."""
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -104,7 +105,37 @@ class RotationTests(unittest.TestCase):
         self.assertTrue(result['rotation_required'])
         self.assertEqual(result['rotation']['coverage']['usage_scan'], 'skipped_file_threshold')
 
-    def test_overlong_output_line_is_skipped_across_bounded_calls(self):
+    def test_long_header_identity_and_subagent_checks(self):
+        padding = 'ж' * cux_rotation.LINE_LIMIT
+        for source in ('cli', {'subagent': {'id': 'other'}},
+                       json.dumps({'subagent': {'id': 'other'}})):
+            with self.subTest(source=source):
+                self.write_records([{'type': 'session_meta', 'payload': {
+                    'id': self.sid, 'source': source, 'padding': padding}}])
+                result = self.inspect(self.session_request())['rotation']['coverage']
+                expected = 'verified' if source == 'cli' else 'session_file_identity_mismatch'
+                self.assertEqual(result['session_identity'], expected)
+        self.write_records([{'type': 'session_meta', 'payload': {
+            'id': 'fedcba98-7654-3210-fedc-ba9876543210', 'padding': padding}}])
+        self.assertEqual(self.inspect(self.session_request())['rotation']['coverage']['session_identity'],
+                         'session_file_identity_mismatch')
+        self.write_records([{'type': 'session_meta', 'payload': {
+            'id': self.sid, 'thread_source': 'subagent', 'padding': padding}}])
+        self.assertEqual(self.inspect(self.session_request())['rotation']['coverage']['session_identity'],
+                         'session_file_identity_mismatch')
+
+    def test_long_header_at_file_limit_does_not_scan_body(self):
+        self.write_records([{'type': 'session_meta', 'payload': {
+            'id': self.sid, 'padding': 'x' * (cux_rotation.LINE_LIMIT + 1)}}])
+        with self.session_file.open('ab') as stream:
+            stream.truncate(cux_rotation.FILE_LIMIT)
+        with patch.object(cux_rotation, '_scan_usage', side_effect=AssertionError('body scan')):
+            result = self.inspect(self.session_request())
+        self.assertTrue(result['rotation_required'])
+        self.assertEqual(result['rotation']['coverage']['session_identity'], 'verified')
+        self.assertEqual(result['rotation']['coverage']['usage_scan'], 'skipped_file_threshold')
+
+    def test_invalid_long_line_keeps_coverage_incomplete(self):
         header = json.dumps({'type': 'session_meta', 'payload': {'id': self.sid}}) + '\n'
         record = {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {
             'last_token_usage': {'input_tokens': 4}, 'total_token_usage': {
@@ -113,10 +144,335 @@ class RotationTests(unittest.TestCase):
         self.session_file.write_text(header + ('x' * 700000) + '\n' + json.dumps(record) + '\n', encoding='utf-8')
         result = self.inspect(self.session_request())
         self.assertEqual(result['rotation']['coverage']['usage_scan'], 'lower_bound')
-        self.assertIsNotNone(result['rotation']['coverage'].get('scanned_bytes'))
-        # A subsequent bounded pass skips the remainder and reaches the next metadata line.
+        self.assertEqual(result['rotation']['metrics']['modelsteps'], 1)
         result = self.inspect(self.session_request())
         self.assertEqual(result['rotation']['metrics']['latest_step_input_tokens'], 4)
+        self.assertEqual(result['rotation']['coverage']['usage_scan'], 'lower_bound')
+
+    @staticmethod
+    def usage_record(n, padding=''):
+        return {'type': 'event_msg', 'payload': {
+            'padding': padding, 'type': 'token_count', 'info': {
+                'last_token_usage': {'input_tokens': n + 100},
+                'total_token_usage': {
+                    'input_tokens': n * 10, 'cached_input_tokens': 0,
+                    'output_tokens': n, 'reasoning_output_tokens': 0,
+                    'total_tokens': n * 11}}}}
+
+    def test_long_records_legacy_recovery_and_consecutive_duplicates(self):
+        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
+        records = [header]
+        for n in range(1, 344):
+            padding = ('Ж\\\"' * 100000) if n in (278, 290, 310, 330, 342) else ''
+            records.extend([self.usage_record(n, padding), self.usage_record(n)])
+        records[-1]['payload']['info']['last_token_usage']['input_tokens'] = 123446
+        self.write_records(records)
+        # Older versions could checkpoint inside a discarded record.
+        self.state.mkdir(parents=True)
+        legacy = {'session_id': self.sid, 'device': self.session_file.stat().st_dev,
+                  'inode': self.session_file.stat().st_ino, 'offset': 300000,
+                  'steps': 277, 'skipped_overlong': True, 'discard_partial_line': True,
+                  'last_usage_signature': [2770, 0, 277, 0, 3047]}
+        (self.state / (self.sid + '.json')).write_text(json.dumps(legacy), encoding='utf-8')
+        expected = 0
+        previous = None
+        for record in records:
+            if record.get('payload', {}).get('type') == 'token_count':
+                total = record['payload']['info']['total_token_usage']
+                signature = tuple(total[k] for k in cux_rotation._USAGE_FIELDS)
+                expected += signature != previous
+                previous = signature
+        result = self.inspect(self.session_request())['rotation']
+        self.assertEqual(expected, 343)
+        self.assertEqual(result['metrics']['modelsteps'], expected)
+        self.assertEqual(result['metrics']['latest_step_input_tokens'], 123446)
+        self.assertEqual(result['coverage']['usage_scan'], 'complete')
+        self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], expected)
+
+    def test_partial_long_record_resumes_without_losing_or_doubling(self):
+        self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}},
+                            self.usage_record(1)])
+        line = json.dumps(self.usage_record(2, 'x' * (cux_rotation.SCAN_BUDGET + 13)),
+                          ensure_ascii=False).encode('utf-8') + b'\n'
+        with self.session_file.open('ab') as stream:
+            stream.write(line[:-12])
+        first = self.inspect(self.session_request())['rotation']
+        self.assertEqual(first['coverage']['usage_scan'], 'lower_bound')
+        self.assertEqual(first['metrics']['modelsteps'], 1)
+        with self.session_file.open('ab') as stream:
+            stream.write(line[-12:])
+        second = self.inspect(self.session_request())['rotation']
+        self.assertEqual(second['coverage']['usage_scan'], 'complete')
+        self.assertEqual(second['metrics']['modelsteps'], 2)
+        self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 2)
+
+    def test_legacy_partial_checkpoint_recovers_after_newline(self):
+        self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}},
+                            self.usage_record(1)])
+        self.inspect(self.session_request())
+        line = (json.dumps(self.usage_record(2, 'x' * (cux_rotation.LINE_LIMIT + 10))) + '\n').encode()
+        with self.session_file.open('ab') as stream:
+            stream.write(line[:-12])
+        state_file = self.state / (self.sid + '.json')
+        saved = json.loads(state_file.read_text(encoding='utf-8'))
+        saved.update(offset=self.session_file.stat().st_size, discard_partial_line=True,
+                     skipped_overlong=True, checkpoint_hash=hashlib.sha256(line[-76:-12]).hexdigest())
+        state_file.write_text(json.dumps(saved), encoding='utf-8')
+        first = self.inspect(self.session_request())['rotation']
+        self.assertEqual(first['metrics']['modelsteps'], 1)
+        self.assertEqual(first['coverage']['usage_scan'], 'lower_bound')
+        with self.session_file.open('ab') as stream:
+            stream.write(line[-12:])
+        after = self.inspect(self.session_request())['rotation']
+        self.assertEqual(after['coverage']['usage_scan'], 'complete')
+        self.assertEqual(after['metrics']['modelsteps'], 2)
+        self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 2)
+
+    def test_long_unterminated_value_and_corrupt_usage_record(self):
+        self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}},
+                            self.usage_record(1)])
+        line = json.dumps(self.usage_record(2, 'x' * (cux_rotation.LINE_LIMIT + 10))).encode()
+        with self.session_file.open('ab') as stream:
+            stream.write(line)
+        first = self.inspect(self.session_request())['rotation']
+        self.assertEqual(first['metrics']['modelsteps'], 2)
+        with self.session_file.open('ab') as stream:
+            stream.write(b'\n' + line[:-1] + b'!}\n')
+            stream.write((json.dumps(self.usage_record(3)) + '\n').encode())
+        result = self.inspect(self.session_request())['rotation']
+        self.assertEqual(result['metrics']['modelsteps'], 3)
+        self.assertEqual(result['coverage']['usage_scan'], 'lower_bound')
+        self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 3)
+
+    def test_step_boundary_after_append_and_sticky_after_truncation(self):
+        self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}}]
+                           + [self.usage_record(n) for n in range(1, 450)])
+        below = self.inspect(self.session_request())
+        self.assertEqual(below['rotation']['metrics']['modelsteps'], 449)
+        self.assertFalse(below['rotation_required'])
+        with self.session_file.open('ab') as stream:
+            stream.write((json.dumps(self.usage_record(450)) + '\n').encode())
+        at = self.inspect(self.session_request())
+        self.assertEqual(at['rotation']['metrics']['modelsteps'], 450)
+        self.assertTrue(at['rotation_required'])
+        self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}}])
+        truncated = self.inspect(self.session_request())
+        self.assertTrue(truncated['rotation_required'])
+        self.assertEqual(truncated['rotation']['coverage']['usage_scan'], 'lower_bound')
+
+    def test_exact_copy_recounts_repeated_signature_and_449_boundary(self):
+        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
+        for values in ([1, 2, 1], list(range(1, 448)) + [1, 2]):
+            with self.subTest(count=len(values)):
+                # Each case owns a separate state so threshold latches do not leak.
+                self.state = self.root / ('state-' + str(len(values)))
+                self.assertFalse(self.state.exists())
+                self.write_records([header] + [self.usage_record(n) for n in values])
+                before = self.inspect(self.session_request())['rotation']
+                self.assertEqual(before['metrics']['modelsteps'], len(values))
+                saved = json.loads((self.state / (self.sid + '.json')).read_text(encoding='utf-8'))
+                self.assertNotIn('prefix_hash', saved)
+                copy = self.session_file.with_suffix('.copy')
+                copy.write_bytes(self.session_file.read_bytes())
+                copy.replace(self.session_file)
+                after = self.inspect(self.session_request())['rotation']
+                self.assertEqual(after['metrics']['modelsteps'], len(values))
+                self.assertEqual(after['coverage']['usage_scan'], 'complete')
+                self.assertNotIn('modelsteps>=450', after['reasons'])
+                again = self.inspect(self.session_request())['rotation']
+                self.assertEqual(again['metrics']['modelsteps'], len(values))
+                self.assertEqual(again['coverage']['scanned_bytes'], 0)
+                if len(values) == 449:
+                    suffix = (json.dumps(self.usage_record(450)) + '\n').encode()
+                    with self.session_file.open('ab') as stream:
+                        stream.write(suffix)
+                    at = self.inspect(self.session_request())
+                    self.assertEqual(at['rotation']['coverage']['scanned_bytes'], len(suffix))
+                    self.assertEqual(at['rotation']['metrics']['modelsteps'], 450)
+                    self.assertTrue(at['rotation_required'])
+
+    def test_exact_copy_recounts_verified_legacy_skips(self):
+        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
+        self.write_records([header, self.usage_record(1), self.usage_record(2), self.usage_record(1)])
+        self.inspect(self.session_request())
+        for suffix in ('.json', '.sticky.json'):
+            state_file = self.state / (self.sid + suffix)
+            state = json.loads(state_file.read_text(encoding='utf-8'))
+            state.pop('scan_version', None)
+            state.pop('prefix_hash', None)
+            state.update(steps=2, skipped_overlong=True)
+            state_file.write_text(json.dumps(state), encoding='utf-8')
+        copy = self.session_file.with_suffix('.copy')
+        copy.write_bytes(self.session_file.read_bytes())
+        copy.replace(self.session_file)
+        result = self.inspect(self.session_request())['rotation']
+        self.assertEqual(result['metrics']['modelsteps'], 3)
+        self.assertEqual(result['coverage']['usage_scan'], 'complete')
+
+    def test_matching_checkpoint_suffix_cannot_hide_missing_steps(self):
+        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
+        self.write_records([header] + [self.usage_record(n) for n in (1, 2, 1)])
+        self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 3)
+        copy = self.session_file.with_suffix('.copy')
+        copy.write_bytes(self.session_file.read_bytes().replace(
+            json.dumps(self.usage_record(2)).encode(), json.dumps(self.usage_record(1)).encode()))
+        copy.replace(self.session_file)
+        result = self.inspect(self.session_request())['rotation']
+        self.assertEqual(result['metrics']['modelsteps'], 3)
+        self.assertEqual(result['coverage']['usage_scan'], 'lower_bound')
+
+    def test_truncated_repeated_anchor_does_not_trigger_rotation(self):
+        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
+        self.write_records([header] + [self.usage_record(n) for n in list(range(1, 449)) + [1]])
+        self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 449)
+        self.write_records([header] + [self.usage_record(n) for n in (1, 2, 1)])
+        result = self.inspect(self.session_request())
+        self.assertEqual(result['rotation']['metrics']['modelsteps'], 449)
+        self.assertEqual(result['rotation']['coverage']['usage_scan'], 'lower_bound')
+        self.assertFalse(result['rotation_required'])
+
+    def test_truncated_early_anchor_and_existing_suffix_are_not_added(self):
+        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
+        self.write_records([header] + [self.usage_record(n) for n in list(range(1, 449)) + [1]])
+        self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 449)
+        self.write_records([header, self.usage_record(1), self.usage_record(2)])
+        for _ in range(2):
+            result = self.inspect(self.session_request())
+            self.assertEqual(result['rotation']['metrics']['modelsteps'], 449)
+            self.assertEqual(result['rotation']['coverage']['usage_scan'], 'lower_bound')
+            self.assertFalse(result['rotation_required'])
+        with self.session_file.open('ab') as stream:
+            stream.write((json.dumps(self.usage_record(2)) + '\n').encode())
+        self.assertFalse(self.inspect(self.session_request())['rotation_required'])
+        with self.session_file.open('ab') as stream:
+            stream.write((json.dumps(self.usage_record(1)) + '\n' +
+                          json.dumps(self.usage_record(3)) + '\n').encode())
+        result = self.inspect(self.session_request())
+        self.assertEqual(result['rotation']['metrics']['modelsteps'], 450)
+        self.assertTrue(result['rotation_required'])
+
+    def test_replay_repeated_anchor_across_read_boundaries(self):
+        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
+        old = list(range(1, 447)) + [1, 2, 1]
+        for split in (2, 3, 100, 446, 448):
+            with self.subTest(split=split):
+                self.state = self.root / ('replay-repeat-' + str(split))
+                self.write_records([header] + [self.usage_record(n) for n in old])
+                self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 449)
+                self.write_records([header] + [self.usage_record(n) for n in old[:2]])
+                self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 449)
+                for values in (old[2:split], old[split:]):
+                    with self.session_file.open('ab') as stream:
+                        for n in values:
+                            stream.write((json.dumps(self.usage_record(n)) + '\n').encode())
+                    result = self.inspect(self.session_request())
+                    self.assertEqual(result['rotation']['metrics']['modelsteps'], 449)
+                    self.assertFalse(result['rotation_required'])
+                    self.assertEqual(result['rotation']['coverage']['usage_scan'], 'lower_bound')
+
+    def test_replay_file_count_reaches_threshold_without_old_last_tuple(self):
+        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
+        restored = list(range(2, 449)) + [450, 451]
+        for split in (0, 1, 200, 447, len(restored)):
+            with self.subTest(split=split):
+                self.state = self.root / ('replay-file-' + str(split))
+                self.write_records([header] + [self.usage_record(n) for n in range(1, 450)])
+                self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 449)
+                self.write_records([header, self.usage_record(1)])
+                self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 449)
+                for values in (restored[:split], restored[split:]):
+                    with self.session_file.open('ab') as stream:
+                        for n in values:
+                            stream.write((json.dumps(self.usage_record(n)) + '\n').encode())
+                    result = self.inspect(self.session_request())
+                self.assertEqual(result['rotation']['metrics']['modelsteps'], 450)
+                self.assertEqual(result['rotation']['coverage']['usage_scan'], 'lower_bound')
+                self.assertTrue(result['rotation_required'])
+
+    def test_replay_new_step_before_repeated_last_anchor_at_read_boundaries(self):
+        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
+        for split in (0, 1, 2):
+            with self.subTest(split=split):
+                self.state = self.root / ('replay-last-again-' + str(split))
+                self.write_records([header] + [self.usage_record(n) for n in range(1, 450)])
+                self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 449)
+                self.write_records([header, self.usage_record(448), self.usage_record(449)])
+                before = self.inspect(self.session_request())
+                self.assertEqual(before['rotation']['metrics']['modelsteps'], 449)
+                self.assertFalse(before['rotation_required'])
+                values = (450, 449)
+                for part in (values[:split], values[split:]):
+                    with self.session_file.open('ab') as stream:
+                        for n in part:
+                            stream.write((json.dumps(self.usage_record(n)) + '\n').encode())
+                    result = self.inspect(self.session_request())
+                self.assertEqual(result['rotation']['metrics']['modelsteps'], 451)
+                self.assertEqual(result['rotation']['coverage']['usage_scan'], 'lower_bound')
+                self.assertTrue(result['rotation_required'])
+                self.assertTrue(self.inspect(self.session_request())['rotation_required'])
+
+    def test_partial_total_usage_never_reports_complete(self):
+        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
+        for padding in ('', 'x' * (cux_rotation.LINE_LIMIT + 10)):
+            for newline in (True, False):
+                with self.subTest(padding=len(padding), newline=newline):
+                    self.state = self.root / ('partial-%s-%s' % (len(padding), newline))
+                    partial = self.usage_record(2, padding)
+                    del partial['payload']['info']['total_token_usage']['total_tokens']
+                    self.write_records([header, self.usage_record(1)])
+                    with self.session_file.open('ab') as stream:
+                        stream.write(json.dumps(partial).encode() + (b'\n' if newline else b''))
+                    for _ in range(2):
+                        result = self.inspect(self.session_request())['rotation']
+                        self.assertEqual(result['metrics']['modelsteps'], 1)
+                        self.assertEqual(result['coverage']['usage_scan'], 'lower_bound')
+
+    def test_events_without_usage_do_not_make_scan_incomplete(self):
+        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
+        self.write_records([header, self.usage_record(1),
+                            {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': None}},
+                            {'type': 'event_msg', 'payload': {'type': 'other'}}])
+        result = self.inspect(self.session_request())['rotation']
+        self.assertEqual(result['metrics']['modelsteps'], 1)
+        self.assertEqual(result['coverage']['usage_scan'], 'complete')
+
+    def test_truncated_last_signature_retains_progress_and_counts_append(self):
+        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
+        self.write_records([header] + [self.usage_record(n) for n in range(1, 450)])
+        before = self.inspect(self.session_request())
+        self.assertEqual(before['rotation']['metrics']['modelsteps'], 449)
+        self.assertFalse(before['rotation_required'])
+        self.write_records([header, self.usage_record(449)])
+        recovered = self.inspect(self.session_request())
+        self.assertEqual(recovered['rotation']['metrics']['modelsteps'], 449)
+        self.assertEqual(recovered['rotation']['coverage']['usage_scan'], 'lower_bound')
+        self.assertFalse(recovered['rotation_required'])
+        self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 449)
+        with self.session_file.open('ab') as stream:
+            stream.write((json.dumps(self.usage_record(449)) + '\n' +
+                          json.dumps(self.usage_record(450)) + '\n').encode())
+        after = self.inspect(self.session_request())
+        self.assertEqual(after['rotation']['metrics']['modelsteps'], 450)
+        self.assertEqual(after['rotation']['coverage']['usage_scan'], 'lower_bound')
+        self.assertTrue(after['rotation_required'])
+        self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 450)
+
+    def test_truncated_without_anchor_preserves_lower_bound(self):
+        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
+        self.write_records([header] + [self.usage_record(n) for n in range(1, 450)])
+        self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 449)
+        self.write_records([header, self.usage_record(1)])
+        result = self.inspect(self.session_request())
+        self.assertEqual(result['rotation']['metrics']['modelsteps'], 449)
+        self.assertEqual(result['rotation']['coverage']['usage_scan'], 'lower_bound')
+        self.assertFalse(result['rotation_required'])
+        with self.session_file.open('ab') as stream:
+            stream.write((json.dumps(self.usage_record(449)) + '\n' +
+                          json.dumps(self.usage_record(450)) + '\n').encode())
+        result = self.inspect(self.session_request())
+        self.assertEqual(result['rotation']['metrics']['modelsteps'], 450)
+        self.assertEqual(result['rotation']['coverage']['usage_scan'], 'lower_bound')
+        self.assertTrue(result['rotation_required'])
 
     def test_usage_scan_catches_up_to_snapshot_eof_in_one_call(self):
         header = json.dumps({'type': 'session_meta', 'payload': {'id': self.sid}}) + '\n'

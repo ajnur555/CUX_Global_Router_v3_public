@@ -5,6 +5,7 @@ and model output are never copied into the checkpoint.
 """
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ import tempfile
 import uuid
 
 from cux_artifacts import ArtifactPathError, validate_artifact_path
+from cux_usage_json import USAGE_FIELDS as _USAGE_FIELDS, UsageJSON
 
 INPUT_LIMIT = 500_000
 FILE_LIMIT = 500 * 1024 * 1024
@@ -22,8 +24,6 @@ STEP_LIMIT = 450
 SCAN_BUDGET = 1024 * 1024
 LINE_LIMIT = 256 * 1024
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-_USAGE_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens",
-                 "reasoning_output_tokens", "total_tokens")
 _OBSOLETE_ROTATION_REASONS = {
     "latest_step_input_tokens>=180000",
     "session_file_bytes>=50MiB",
@@ -193,10 +193,17 @@ def _metadata_id(path):
     try:
         with path.open("rb") as stream:
             line = stream.readline(LINE_LIMIT + 1)
-        if len(line) > LINE_LIMIT:
-            return None
-        obj = json.loads(line.decode("utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
+            if len(line) <= LINE_LIMIT:
+                obj = json.loads(line.decode("utf-8"))
+            else:
+                paths = {("type",), ("id",), ("payload", "id"),
+                         ("payload", "session_id"), ("payload", "thread_source"),
+                         ("payload", "source"), ("payload", "source", "subagent")}
+                parser = UsageJSON(_decode_chunks(_record_chunks(stream, line, path.stat().st_size)), paths)
+                obj = parser.parse()
+                if parser.oversized:
+                    return None
+    except (OSError, UnicodeError, ValueError, RecursionError):
         return None
     if not isinstance(obj, dict) or obj.get("type") != "session_meta":
         return None
@@ -270,12 +277,12 @@ def _resolve_session(session, state_path):
 
 
 def _token_metadata(obj):
-    """Return latest-step input count and cumulative usage signature only."""
+    """Return input count, cumulative signature and whether usage is incomplete."""
     if not isinstance(obj, dict):
-        return None, None
+        return None, None, False
     payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
     if payload.get("type") != "token_count" and obj.get("type") != "token_count":
-        return None, None
+        return None, None, False
     info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
     last = info.get("last_token_usage")
     if not isinstance(last, dict):
@@ -289,20 +296,34 @@ def _token_metadata(obj):
         values = tuple(total.get(key) for key in _USAGE_FIELDS)
         if all(_nonnegative_int(value) for value in values):
             signature = values
-    return latest_input, signature
+    return latest_input, signature, total is not None and signature is None
 
 
-def _line_records(chunk, max_lines=None):
-    """Yield bounded JSON records; bodies are parsed but never retained."""
-    lines = chunk.splitlines()
-    if max_lines is not None:
-        lines = lines[-max_lines:]
-    for line in lines:
-        if len(line) <= LINE_LIMIT:
-            try:
-                yield json.loads(line.decode("utf-8"))
-            except (UnicodeError, json.JSONDecodeError):
-                continue
+_SCAN_VERSION = 2
+
+
+def _record_chunks(stream, first, end):
+    chunk = first
+    while chunk:
+        yield chunk
+        if chunk.endswith(b"\n") or stream.tell() >= end:
+            return
+        chunk = stream.readline(min(SCAN_BUDGET // 2, end - stream.tell()))
+
+
+def _decode_chunks(chunks):
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    for chunk in chunks:
+        yield decoder.decode(chunk)
+    yield decoder.decode(b"", final=True)
+
+
+def _ends_with_newline(stream):
+    pos = stream.tell()
+    stream.seek(pos - 1)
+    last = stream.read(1)
+    stream.seek(pos)
+    return last == b"\n"
 
 
 def _try_lock(lock_path):
@@ -358,6 +379,36 @@ def _merge_sticky(target, *sources):
     return target
 
 
+def _usage_sequence(value):
+    if not isinstance(value, list) or len(value) > STEP_LIMIT:
+        return []
+    if any(not isinstance(item, (list, tuple)) or len(item) != len(_USAGE_FIELDS)
+           for item in value):
+        return []
+    return [tuple(item) for item in value]
+
+
+def _replay_extra(old, current):
+    """Keep the greatest suffix proven new at any replay prefix."""
+    if not old or not current:
+        return 0
+    # All starts that can still explain the whole observed prefix as old
+    # history must be ruled out before counting from an anchor.
+    starts = list(range(len(old)))
+    last_anchor = None
+    fixed_anchor = None
+    for index, value in enumerate(current):
+        if fixed_anchor is not None:
+            continue
+        starts = [start for start in starts
+                  if start + index < len(old) and old[start + index] == value]
+        if value == old[-1]:
+            last_anchor = index
+        if not starts and last_anchor is not None:
+            fixed_anchor = last_anchor
+    return len(current) - fixed_anchor - 1 if fixed_anchor is not None else 0
+
+
 def _scan_usage(path, sid, state_path, state):
     metrics = {"latest_step_input_tokens": None, "modelsteps": None}
     coverage = {"usage_scan": "unknown"}
@@ -388,156 +439,154 @@ def _scan_usage(path, sid, state_path, state):
             offset = 0
         if not _nonnegative_int(steps):
             steps = 0
+        if st.st_size >= FILE_LIMIT:
+            state.update(session_id=sid, session_file=str(path), file_limit_seen=True)
+            coverage["usage_scan"] = "skipped_file_threshold"
+            _atomic_state(state_path, state)
+            return metrics, coverage, state
         same_file = state.get("device") == st.st_dev and state.get("inode") == st.st_ino
-        if not same_file:
-            # Same verified session ID; retain the sticky flag and accumulated
-            # lower bound, but rescan the replacement file from its start.
-            offset = 0
-            state["resync_signature"] = bool(state.get("last_usage_signature") or steps > 0)
-            state["skipped_overlong"] = bool(state.get("skipped_overlong"))
         checkpoint_hash = state.get("checkpoint_hash")
-        checkpoint_ok = True
-        if offset and isinstance(checkpoint_hash, str) and same_file and offset <= st.st_size:
+        checkpoint_ok = same_file
+        if offset and isinstance(checkpoint_hash, str) and offset <= st.st_size:
             with path.open("rb") as stream:
                 start_hash = max(0, offset - 64)
                 stream.seek(start_hash)
                 checkpoint_ok = hashlib.sha256(stream.read(offset - start_hash)).hexdigest() == checkpoint_hash
-        if offset > st.st_size or not checkpoint_ok:
-            # Truncation/rewrite of the same session invalidates the offset, not
-            # the session's prior count or already-latched rotation reasons.
-            offset = 0
-            state["resync_signature"] = bool(state.get("last_usage_signature") or steps > 0)
+
+        # Older scans could discard a line or save an offset inside it. Rebuild
+        # from the beginning once; keep any already-issued threshold latch.
+        changed = not same_file or offset > st.st_size or not checkpoint_ok
+        discard_partial = state.get("discard_partial_line")
+        skipped = state.get("skipped_overlong") or discard_partial
+        legacy = (state.get("scan_version") != _SCAN_VERSION or skipped or
+                  state.get("resync_signature"))
+        previous = state.get("last_usage_signature")
+        if isinstance(previous, list):
+            previous = tuple(previous)
+        target = state.get("resync_target")
+        floor = state.get("resync_floor", 0)
+        sequence = _usage_sequence(state.get("usage_sequence"))
+        old_sequence = _usage_sequence(state.get("resync_sequence"))
+        if not _nonnegative_int(floor):
+            floor = 0
+        replay_offset = None
+        lost_position = False
+        if changed or legacy:
+            if offset or steps:
+                # Only a recount at the saved byte position can confirm a copy.
+                # A signature can recur earlier in the very same history.
+                lost_position = True
+                if checkpoint_ok and offset and not (target or floor or state.get("resync_signature")):
+                    replay_offset = offset
+                if not target:
+                    target = previous
+                floor = max(floor, steps)
+                if not old_sequence and len(sequence) == steps:
+                    old_sequence = sequence
+            if steps >= STEP_LIMIT:
+                _merge_sticky(state, {"sticky_reasons": ["modelsteps>=450"]})
+            old_input = state.get("latest_step_input_tokens")
+            if _nonnegative_int(old_input) and old_input >= INPUT_LIMIT:
+                _merge_sticky(state, {"sticky_reasons": ["latest_step_input_tokens>=500000"]})
+            offset = steps = 0
+            previous = None
+            sequence = []
+            state["latest_step_input_tokens"] = None
+        if isinstance(target, list):
+            target = tuple(target)
+        if not isinstance(target, tuple) or len(target) != len(_USAGE_FIELDS):
+            target = None
         state.update(session_id=sid, device=st.st_dev, inode=st.st_ino,
-                     session_file=str(path), steps=steps, offset=offset)
-
-        # A large session needs only stat and the already-verified bounded first
-        # metadata line. Avoid body scanning and write only the small sticky state.
-        if st.st_size >= FILE_LIMIT:
-            state["file_limit_seen"] = True
-            metrics["modelsteps"] = None
-            coverage["usage_scan"] = "skipped_file_threshold"
-            _atomic_state(state_path, state)
-            return metrics, coverage, state
-
-        discard_partial = bool(state.get("discard_partial_line"))
-        scan_budget = SCAN_BUDGET // 2
-        cursor = min(offset, st.st_size)
-        buffer_start = cursor
-        pending = bytearray()
+                     session_file=str(path), steps=steps, offset=offset,
+                     scan_version=_SCAN_VERSION, skipped_overlong=False,
+                     discard_partial_line=False, resync_signature=False)
+        incomplete = bool(state.get("usage_incomplete"))
+        tail_step = False
+        tail_pending = False
+        latest = state.get("latest_step_input_tokens")
+        visible_latest = latest
         scan_bytes = 0
-        first_chunk_size = None
-        skipped = bool(state.get("skipped_overlong"))
-        stopped_at_limit = steps >= STEP_LIMIT
+        # Read each record in bounded chunks. Long records are validated and
+        # projected to usage fields without keeping their message bodies.
         with path.open("rb") as stream:
-            while cursor < st.st_size and not stopped_at_limit:
-                chunk_start = cursor
-                stream.seek(chunk_start)
-                chunk = stream.read(min(scan_budget, st.st_size - chunk_start))
-                if first_chunk_size is None:
-                    first_chunk_size = len(chunk)
-                if not chunk:
+            stream.seek(offset)
+            while stream.tell() < st.st_size:
+                start = stream.tell()
+                first = stream.readline(min(LINE_LIMIT + 1, st.st_size - start))
+                if not first:
+                    incomplete = True
                     break
-                cursor += len(chunk)
-                scan_bytes += len(chunk)
-                records = chunk
-                if discard_partial:
-                    newline = chunk.find(b"\n")
-                    if newline < 0:
-                        state["offset"] = cursor
-                        skipped = True
-                        break
-                    consumed = newline + 1
-                    buffer_start = chunk_start + consumed
-                    state["offset"] = buffer_start
-                    records = chunk[consumed:]
-                    discard_partial = False
-                if records:
-                    if not pending:
-                        buffer_start = chunk_start + (len(chunk) - len(records))
-                    pending.extend(records)
-                    while True:
-                        newline = pending.find(b"\n")
-                        if newline < 0:
-                            break
-                        line = bytes(pending[:newline])
-                        if line.endswith(b"\r"):
-                            line = line[:-1]
-                        line_end = buffer_start + newline + 1
-                        del pending[:newline + 1]
-                        buffer_start = line_end
-                        state["offset"] = line_end
-                        if len(line) > LINE_LIMIT:
-                            skipped = True
-                            continue
-                        try:
-                            obj = json.loads(line.decode("utf-8"))
-                        except (UnicodeError, json.JSONDecodeError):
-                            continue
-                        _, signature = _token_metadata(obj)
-                        if signature is not None:
-                            previous = state.get("last_usage_signature")
-                            if state.get("resync_signature"):
-                                if isinstance(previous, (tuple, list)) and len(previous) == len(_USAGE_FIELDS):
-                                    if signature[-1] <= previous[-1]:
-                                        if tuple(signature) == tuple(previous):
-                                            state["resync_signature"] = False
-                                        continue
-                                    state["resync_signature"] = False
-                                else:
-                                    continue
-                            if signature != previous:
-                                steps += 1
-                                state["last_usage_signature"] = signature
-                                if steps >= STEP_LIMIT:
-                                    stopped_at_limit = True
-                                    break
-                    if stopped_at_limit:
-                        break
-                    if pending and len(pending) > LINE_LIMIT:
-                        # Yield at an unfinished overlong line; the next call
-                        # resumes in bounded chunks until its newline arrives.
-                        state["offset"] = cursor
-                        discard_partial = True
-                        skipped = True
-                        pending.clear()
-                        break
-        state["discard_partial_line"] = discard_partial
-        state["steps"] = steps
-        state["skipped_overlong"] = skipped
-
-        new_offset = state.get("offset", cursor)
-        checkpoint_start = max(0, new_offset - 64)
+                chunks = _record_chunks(stream, first, st.st_size)
+                obj = None
+                invalid = False
+                try:
+                    if len(first) <= LINE_LIMIT:
+                        obj = json.loads(first.decode("utf-8"))
+                    else:
+                        obj = UsageJSON(_decode_chunks(chunks)).parse()
+                except (UnicodeError, ValueError, RecursionError):
+                    invalid = True
+                # A failed parser may have stopped before the end of the record.
+                for _ in chunks:
+                    pass
+                end = stream.tell()
+                scan_bytes += end - start
+                if end <= start:
+                    incomplete = True
+                    break
+                complete = _ends_with_newline(stream)
+                if not complete:
+                    # An unfinished append is retried from its beginning. A valid
+                    # final JSON value is visible for this inspection only.
+                    if not invalid:
+                        input_value, signature, bad_usage = _token_metadata(obj)
+                        tail_pending = bad_usage
+                        if input_value is not None:
+                            visible_latest = input_value
+                        tail_step = signature is not None and signature != previous
+                    else:
+                        tail_pending = True
+                elif invalid:
+                    incomplete = True
+                else:
+                    input_value, signature, bad_usage = _token_metadata(obj)
+                    incomplete = incomplete or bad_usage
+                    if input_value is not None:
+                        latest = input_value
+                        visible_latest = input_value
+                    if signature is not None:
+                        if signature != previous:
+                            steps += 1
+                            if len(sequence) < STEP_LIMIT:
+                                sequence.append(signature)
+                        previous = signature
+                if replay_offset is not None and end >= replay_offset:
+                    # The old scanner could checkpoint inside a discarded line
+                    # and miss usage records. The new count may then be higher.
+                    if ((skipped and steps >= floor and (discard_partial or end == replay_offset)) or
+                            (complete and end == replay_offset and steps == floor and previous == target)):
+                        lost_position = False
+                        floor = 0
+                        target = None
+                        old_sequence = []
+                    replay_offset = None
+                if not complete:
+                    break
+                offset = end
+        incomplete = incomplete or lost_position
+        state.update(offset=offset, steps=steps, last_usage_signature=previous,
+                     latest_step_input_tokens=latest, usage_incomplete=incomplete,
+                     resync_target=target, resync_floor=floor,
+                     usage_sequence=sequence, resync_sequence=old_sequence)
+        checkpoint_start = max(0, offset - 64)
         with path.open("rb") as stream:
             stream.seek(checkpoint_start)
-            state["checkpoint_hash"] = hashlib.sha256(stream.read(new_offset - checkpoint_start)).hexdigest()
-
-        # Tail sampling is independent of the incremental checkpoint. Walk every
-        # bounded line backwards; if no usage snapshot is present, report unknown.
-        tail_budget = max(0, SCAN_BUDGET - (first_chunk_size or 0))
-        tail_start = max(0, st.st_size - tail_budget)
-        with path.open("rb") as stream:
-            stream.seek(tail_start)
-            tail = stream.read(min(tail_budget, st.st_size - tail_start))
-        if tail_start:
-            first_newline = tail.find(b"\n")
-            tail = tail[first_newline + 1:] if first_newline >= 0 else b""
-        lines = tail.splitlines()
-        if tail and not tail.endswith(b"\n") and lines:
-            # JSONL may end in a complete line without a trailing newline.
-            pass
-        for line in reversed(lines):
-            if len(line) > LINE_LIMIT:
-                continue
-            try:
-                obj = json.loads(line.decode("utf-8"))
-            except (UnicodeError, json.JSONDecodeError):
-                continue
-            latest_input, _ = _token_metadata(obj)
-            if latest_input is not None:
-                metrics["latest_step_input_tokens"] = latest_input
-                break
-        metrics["modelsteps"] = steps
-        state["checkpoint_hash"] = state.get("checkpoint_hash")
+            state["checkpoint_hash"] = hashlib.sha256(stream.read(offset - checkpoint_start)).hexdigest()
+        metrics["latest_step_input_tokens"] = visible_latest
+        current_sequence = sequence + ([signature] if tail_step and len(sequence) < STEP_LIMIT else [])
+        metrics["modelsteps"] = max(steps + tail_step, floor + _replay_extra(old_sequence, current_sequence))
+        if tail_step and metrics["modelsteps"] >= STEP_LIMIT:
+            _merge_sticky(state, {"sticky_reasons": ["modelsteps>=450"]})
         _atomic_state(state_path, state)
         sticky_backup = {"session_id": sid,
                          "sticky_rotation_required": state.get("sticky_rotation_required") is True,
@@ -547,17 +596,19 @@ def _scan_usage(path, sid, state_path, state):
                          "offset": state.get("offset", 0), "steps": state.get("steps", 0),
                          "last_usage_signature": state.get("last_usage_signature"),
                          "checkpoint_hash": state.get("checkpoint_hash"),
-                         "resync_signature": state.get("resync_signature", False),
-                         "discard_partial_line": state.get("discard_partial_line", False),
-                         "skipped_overlong": state.get("skipped_overlong", False)}
+                         "scan_version": state.get("scan_version"),
+                         "latest_step_input_tokens": state.get("latest_step_input_tokens"),
+                         "usage_incomplete": state.get("usage_incomplete", False),
+                         "resync_target": state.get("resync_target"),
+                         "resync_floor": state.get("resync_floor", 0),
+                         "usage_sequence": state.get("usage_sequence", []),
+                         "resync_sequence": state.get("resync_sequence", []),
+                         "resync_signature": False, "discard_partial_line": False,
+                         "skipped_overlong": False}
         _atomic_state(state_path.with_suffix(".sticky.json"), sticky_backup)
-        if (state.get("discard_partial_line") or state.get("offset", 0) < st.st_size
-                or skipped or state.get("resync_signature")):
-            coverage["usage_scan"] = "lower_bound"
-        else:
-            coverage["usage_scan"] = "complete"
+        coverage["usage_scan"] = "lower_bound" if incomplete or target or floor or tail_pending else "complete"
         coverage["count_definition"] = "distinct consecutive cumulative total_token_usage tuples"
-        coverage["scanned_bytes"] = scan_bytes + len(tail)
+        coverage["scanned_bytes"] = scan_bytes
         return metrics, coverage, state
     except OSError as exc:
         if sys.platform == "darwin":

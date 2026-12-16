@@ -325,6 +325,8 @@ def _status_record(result: dict, diagnostic: Optional[str], source_id: str) -> d
         "stage_reason": "rotation_not_required" if status == "clear" else "session_identity_unverified",
         "stage_attempt": None,
     }
+    if status == "required" and stage["stage"] == "not_recorded":
+        stage["next_step"] = "complete_drain_then_prepare_and_create"
     diagnostic_code = diagnostic
     if diagnostic_code is None and unknown_reason:
         diagnostic_code = "unknown_rotation_reason"
@@ -345,6 +347,9 @@ def _status_record(result: dict, diagnostic: Optional[str], source_id: str) -> d
         "metrics": known_metrics,
         "coverage": safe_coverage,
         "diagnostic_code": diagnostic_code,
+        "main_instruction": ("При действующем постоянном согласии на тот же проект и scope main после "
+                             "штатных проверок выполняет ротацию, включая prepared/0, без новой фразы человека.")
+                            if status == "required" else None,
         **stage,
         "signal_only": True,
         "consent_check_performed": False,
@@ -423,6 +428,7 @@ def _hook_output(record: dict) -> dict:
         pieces.append("identity=verified; usage_scan=complete; recheck_before_large_stage")
     elif status == "required":
         pieces.append("admission=closed; finish_current_item_checks_cleanup; inventory_started_work; move_external_waits_to_transferred_waits; after_clean_drain_follow_PROCESS_LIFECYCLE_create_reconcile_release_accept_then_archive")
+        pieces.append(record["main_instruction"])
         pieces.append("advisory_only; standing_consent_does_not_bypass_gates; no_native_action")
     else:
         pieces.append("do_not_assume_clear_or_admit_new_work_until_main_verifies")

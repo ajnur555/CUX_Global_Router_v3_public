@@ -116,6 +116,36 @@ class PromptHookTests(unittest.TestCase):
         self.assertIn("active_dev_assignments_count=0", context)
         self.assertNotIn("drain_status=complete", context)
 
+    def test_required_without_receipt_directs_main_to_execute_after_gates(self):
+        result = sensor_result(required=True, reasons=["modelsteps>=450"])
+        with patch.object(cux_prompt_hook, "_read_stage", return_value={
+            "stage": "not_recorded", "stage_reason": "no_receipt", "stage_attempt": None,
+        }):
+            record = cux_prompt_hook._status_record(result, None, SESSION_ID)
+        self.assertEqual(record["next_step"], "complete_drain_then_prepare_and_create")
+        context = cux_prompt_hook._hook_output(record)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("prepared/0", context)
+        self.assertIn("без новой фразы человека", context)
+        self.assertIn(record["main_instruction"], context)
+        self.assertFalse(record["native_action"])
+        stdout = io.StringIO()
+        with patch.dict(cux_prompt_hook.os.environ, {"CODEX_THREAD_ID": SESSION_ID}, clear=True), \
+                patch.object(cux_prompt_hook.sys, "stdout", stdout), \
+                patch.object(cux_prompt_hook, "_run_for_session", return_value=record):
+            self.assertEqual(cux_prompt_hook.main(["--status"]), 0)
+        self.assertEqual(json.loads(stdout.getvalue())["main_instruction"], record["main_instruction"])
+
+    def test_prepared_zero_keeps_drain_gate_and_directs_creation(self):
+        handoff = type("Handoff", (), {"_UUID": cux_prompt_hook._UUID})
+        receipt = {"schema_version": 2, "source_thread_id": SESSION_ID, "state": "prepared",
+                   "creation_attempt": 0, "creation_attempts": [],
+                   "drain_snapshot": {"drain_status": "complete"}}
+        stage = cux_prompt_hook._analyze_verified_receipt(SESSION_ID, receipt, handoff)
+        self.assertEqual(stage["next_step"], "reconfirm_drain_then_mark_pending_creation")
+        receipt["drain_snapshot"]["drain_status"] = "rotation_pending"
+        stage = cux_prompt_hook._analyze_verified_receipt(SESSION_ID, receipt, handoff)
+        self.assertEqual(stage["next_step"], "reinventory_then_refresh_checkpoint")
+
     def test_prompt_text_is_never_returned(self):
         sentinel = "PRIVATE PROMPT CONTENT"
         event = {
