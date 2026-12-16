@@ -19,6 +19,13 @@ if ([IO.Path]::GetFullPath($planData.codex_home) -ne [IO.Path]::GetFullPath($cod
 if ($planData.machine_id -ne (Get-CuxMachineId $codexHome)) { throw 'Plan machine identity mismatch' }
 if ((Get-CuxSha256 (Join-Path $projectRoot 'manifest.json')) -ne $planData.source_manifest_sha256) { throw 'Portable manifest changed after preview' }
 $null = Test-CuxPortableManifest $projectRoot
+$manifest = [IO.File]::ReadAllText((Join-Path $projectRoot 'manifest.json')) | ConvertFrom-Json
+$manifestPaths = @($manifest.files | ForEach-Object { [string]$_.path })
+foreach ($required in @('AGENTS.md', 'developer-instructions.txt', 'cux-v3/registry.json',
+    'cux-v3/policies/TASK_SEPARATION.md', 'cux-v3/templates/TASK_CARD.md',
+    'cux-v3/templates/FEATURE_FLAGS_AND_SHADOW.md', 'cux-v3/tools/cux_stream_guard.py')) {
+    if ($manifestPaths -cnotcontains $required) { throw "Required CUX asset absent from manifest: $required" }
+}
 if (Test-Path -LiteralPath (Join-Path $codexHome 'AGENTS.override.md')) { throw 'AGENTS.override.md appeared after preview; refusing apply' }
 
 $agentsTarget = Join-Path $codexHome 'AGENTS.md'

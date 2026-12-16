@@ -14,6 +14,13 @@ function Assert-True([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
 
+function Get-TestLinuxStartTicks([int]$ProcessId) {
+    $stat = [IO.File]::ReadAllText("/proc/$ProcessId/stat")
+    $fields = $stat.Substring($stat.LastIndexOf(')') + 1).Trim() -split '\s+'
+    if ($fields.Count -le 19) { throw 'Linux process stat is incomplete.' }
+    $fields[19]
+}
+
 try {
     $hold = Set-CuxProviderHold -Provider 'antigravity' -Source 'user_reported'
     Assert-True $hold.active 'Indefinite quota hold was not active.'
@@ -50,6 +57,18 @@ try {
     }
     Assert-True $queuedSeen 'Second Antigravity request never entered the queue.'
     Assert-True ($job.State -eq 'Running') 'Capacity=1 did not block the second Antigravity request.'
+    if ([bool](Get-Variable -Name IsLinux -ValueOnly -ErrorAction SilentlyContinue)) {
+        $poolPath = Join-Path $testHome 'cux-v3-local/provider-scheduler/antigravity--inference'
+        $leaseRecord = Get-Content -LiteralPath $mainLease.lease_path -Raw | ConvertFrom-Json
+        Assert-True ($leaseRecord.owner_start_ticks -eq (Get-TestLinuxStartTicks $PID)) 'Live lease has an incorrect Linux start time.'
+        $ticketFile = @(Get-ChildItem -LiteralPath (Join-Path $poolPath 'tickets') -Filter '*.json' -File)[0]
+        Assert-True ($null -ne $ticketFile) 'Queued Linux ticket is missing.'
+        $ticketRecord = Get-Content -LiteralPath $ticketFile.FullName -Raw | ConvertFrom-Json
+        Assert-True ($ticketRecord.owner_start_ticks -eq (Get-TestLinuxStartTicks $ticketRecord.owner_pid)) 'Queued ticket has an incorrect Linux start time.'
+        $null = Get-CuxProviderSchedulerStatus
+        Assert-True (Test-Path -LiteralPath $mainLease.lease_path -PathType Leaf) 'A live Linux lease was removed.'
+        Assert-True (Test-Path -LiteralPath $ticketFile.FullName -PathType Leaf) 'A live Linux ticket was removed.'
+    }
     Exit-CuxProviderLease -Lease $mainLease
     $null = Wait-Job -Job $job -Timeout 25
     $waitMs = [int](Receive-Job -Job $job)
@@ -69,6 +88,26 @@ try {
     Assert-True ($flashPool.active -eq 2) 'Flash pool did not allow exactly two active leases.'
     Exit-CuxProviderLease -Lease $flash2
     Exit-CuxProviderLease -Lease $flash1
+
+    if ([bool](Get-Variable -Name IsLinux -ValueOnly -ErrorAction SilentlyContinue)) {
+        $legacy = Enter-CuxProviderLease -Provider 'identity-test' -ModelClass 'legacy' -Capacity 1 -WaitTimeoutSeconds 5
+        $legacyRecord = Get-Content -LiteralPath $legacy.lease_path -Raw | ConvertFrom-Json
+        $legacyRecord.PSObject.Properties.Remove('owner_start_ticks')
+        $legacyRecord.PSObject.Properties.Remove('owner_boot_id')
+        $legacyRecord.owner_start_time_utc = [DateTimeOffset]::UtcNow.AddSeconds(-1).ToString('o')
+        [IO.File]::WriteAllText($legacy.lease_path, ($legacyRecord | ConvertTo-Json -Compress))
+        $null = Get-CuxProviderSchedulerStatus
+        Assert-True (Test-Path -LiteralPath $legacy.lease_path -PathType Leaf) 'A live legacy lease was removed due to wall-clock time.'
+        Exit-CuxProviderLease -Lease $legacy
+
+        $reused = Enter-CuxProviderLease -Provider 'identity-test' -ModelClass 'reused' -Capacity 1 -WaitTimeoutSeconds 5
+        $reusedRecord = Get-Content -LiteralPath $reused.lease_path -Raw | ConvertFrom-Json
+        # Represent a record left by an earlier owner of this same PID.
+        $reusedRecord.owner_start_ticks = '0'
+        [IO.File]::WriteAllText($reused.lease_path, ($reusedRecord | ConvertTo-Json -Compress))
+        $null = Get-CuxProviderSchedulerStatus
+        Assert-True (-not (Test-Path -LiteralPath $reused.lease_path -PathType Leaf)) 'A reused Linux PID retained the previous lease.'
+    }
 
     $staleJob = Start-Job -ScriptBlock {
         param($ModulePath, $TestHome)

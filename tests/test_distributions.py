@@ -1,0 +1,102 @@
+"""Exercise the distribution builder against a temporary public export."""
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+import zipfile
+
+
+BUILDER = Path(__file__).resolve().parents[1] / "scripts" / "build-distributions.py"
+REQUIRED = (
+    "cux-v3/policies/TASK_SEPARATION.md",
+    "cux-v3/templates/TASK_CARD.md",
+    "cux-v3/templates/FEATURE_FLAGS_AND_SHADOW.md",
+    "cux-v3/tools/cux_stream_guard.py",
+)
+
+
+class DistributionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.source = self.root / "export"
+        self.output = self.root / "archives"
+        self.source.mkdir()
+        self.contents = {name: (name + "\n").encode() for name in REQUIRED}
+        self.contents["scripts/example.sh"] = b"#!/bin/sh\n"
+        self.contents["tests/fixtures/config.toml"] = (
+            BUILDER.parents[1] / "tests" / "fixtures" / "config.toml"
+        ).read_bytes()
+        for name, data in self.contents.items():
+            path = self.source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        self.manifest = {
+            "schema_version": 1,
+            "files": [
+                {"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                for name, data in self.contents.items()
+            ],
+        }
+        self.write_manifest()
+
+    def write_manifest(self):
+        (self.source / "manifest.json").write_text(json.dumps(self.manifest), encoding="utf-8")
+
+    def run_builder(self, output=None):
+        return subprocess.run(
+            [sys.executable, "-I", "-B", str(BUILDER), "--source", str(self.source),
+             "--output", str(output or self.output)],
+            capture_output=True, text=True, check=False,
+        )
+
+    def test_archives_match_manifest_and_are_reproducible(self):
+        (self.source / "config.toml").write_text("local only", encoding="utf-8")
+        result = self.run_builder()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = dict(self.contents)
+        expected["manifest.json"] = (self.source / "manifest.json").read_bytes()
+        with zipfile.ZipFile(self.output / "CUX-Windows.zip") as archive:
+            self.assertEqual({name: archive.read(name) for name in archive.namelist()}, expected)
+        with tarfile.open(self.output / "CUX-macOS.tar.gz", "r:gz") as archive:
+            self.assertEqual({item.name: archive.extractfile(item).read() for item in archive}, expected)
+            self.assertEqual(archive.getmember("scripts/example.sh").mode, 0o755)
+        other = self.root / "other"
+        result = self.run_builder(other)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("CUX-Windows.zip", "CUX-macOS.tar.gz"):
+            self.assertEqual((self.output / name).read_bytes(), (other / name).read_bytes())
+
+    def test_rejects_bad_inventory_before_output(self):
+        original = list(self.manifest["files"])
+        cases = [
+            original[1:],
+            original + [original[0]],
+            original + [{**original[0], "path": "../outside"}],
+            original + [{**original[0], "path": "config.toml"}],
+            original + [{**original[0], "path": "other/config.toml"}],
+            [{**original[0], "size": 0}] + original[1:],
+            [{**original[0], "sha256": "0" * 64}] + original[1:],
+        ]
+        for entries in cases:
+            with self.subTest(entries=entries):
+                self.manifest["files"] = entries
+                self.write_manifest()
+                result = self.run_builder()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.output.exists())
+
+    def test_rejects_output_inside_source(self):
+        result = self.run_builder(self.source / "archives")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.source / "archives").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

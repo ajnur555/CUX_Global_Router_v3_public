@@ -67,8 +67,66 @@ function Use-CuxSchedulerLock {
     try { return (& $Action) } finally { $stream.Dispose() }
 }
 
+function Test-CuxSchedulerLinux {
+    [bool](Get-Variable -Name IsLinux -ValueOnly -ErrorAction SilentlyContinue)
+}
+
+function Get-CuxLinuxMissingOwnerState {
+    param([int]$OwnerPid)
+    # A restricted /proc may hide a live process. Check PID existence before removal.
+    try {
+        $process = [Diagnostics.Process]::GetProcessById($OwnerPid)
+        $process.Dispose()
+        return [pscustomobject]@{ state = 'unknown'; start_ticks = $null; boot_id = $null }
+    } catch [ArgumentException] {
+        return [pscustomobject]@{ state = 'dead'; start_ticks = $null; boot_id = $null }
+    } catch {
+        return [pscustomobject]@{ state = 'unknown'; start_ticks = $null; boot_id = $null }
+    }
+}
+
+function Get-CuxLinuxSchedulerOwner {
+    param([Parameter(Mandatory=$true)][int]$OwnerPid)
+    $unknown = [pscustomobject]@{ state = 'unknown'; start_ticks = $null; boot_id = $null }
+    if ($OwnerPid -le 0 -or -not [IO.Directory]::Exists('/proc/self')) { return $unknown }
+    try {
+        $stat = [IO.File]::ReadAllText("/proc/$OwnerPid/stat")
+        # The comm field can contain spaces and closing parentheses.
+        $end = $stat.LastIndexOf(')')
+        if ($end -lt 0) { return $unknown }
+        $fields = $stat.Substring($end + 1).Trim() -split '\s+'
+        if ($fields.Count -le 19 -or $fields[19] -notmatch '^\d+$') { return $unknown }
+        if ($fields[0] -in @('Z','X','x')) {
+            return [pscustomobject]@{ state = 'dead'; start_ticks = $null; boot_id = $null }
+        }
+        $bootId = $null
+        try { $bootId = [IO.File]::ReadAllText('/proc/sys/kernel/random/boot_id').Trim() } catch { }
+        return [pscustomobject]@{ state = 'live'; start_ticks = $fields[19]; boot_id = $bootId }
+    } catch [IO.FileNotFoundException] {
+        return Get-CuxLinuxMissingOwnerState -OwnerPid $OwnerPid
+    } catch [IO.DirectoryNotFoundException] {
+        return Get-CuxLinuxMissingOwnerState -OwnerPid $OwnerPid
+    } catch { return $unknown }
+}
+
 function Test-CuxSchedulerOwnerAlive {
     param([Parameter(Mandatory=$true)]$Record)
+    if (Test-CuxSchedulerLinux) {
+        $pidProperty = $Record.PSObject.Properties['owner_pid']
+        if ($null -eq $pidProperty) { return $true }
+        $ownerPid = 0
+        if (-not [int]::TryParse([string]$pidProperty.Value, [ref]$ownerPid)) { return $true }
+        $identity = Get-CuxLinuxSchedulerOwner -OwnerPid $ownerPid
+        if ($identity.state -eq 'dead') { return $false }
+        if ($identity.state -ne 'live') { return $true }
+        $ticks = $Record.PSObject.Properties['owner_start_ticks']
+        $boot = $Record.PSObject.Properties['owner_boot_id']
+        if ($null -ne $boot -and $boot.Value -and $identity.boot_id -and $boot.Value -ne $identity.boot_id) { return $false }
+        if ($null -ne $ticks -and $ticks.Value) { return [string]$ticks.Value -eq $identity.start_ticks }
+        # Legacy records have only a rounded wall-clock start time. A live PID
+        # cannot safely be rejected on that basis.
+        return $true
+    }
     try {
         $process = [Diagnostics.Process]::GetProcessById([int]$Record.owner_pid)
         $actual = $process.StartTime.ToUniversalTime().ToString('o')
@@ -219,6 +277,12 @@ function Enter-CuxProviderLease {
         requested_at_utc = $requestedAt.ToString('o'); owner_pid = $OwnerPid
         owner_start_time_utc = ([DateTimeOffset]::Parse($OwnerStartTimeUtc)).UtcDateTime.ToString('o')
     }
+    if (Test-CuxSchedulerLinux) {
+        $identity = Get-CuxLinuxSchedulerOwner -OwnerPid $OwnerPid
+        if ($identity.state -ne 'live') { throw 'CUX provider scheduler cannot identify the Linux owner process.' }
+        $record['owner_start_ticks'] = $identity.start_ticks
+        $record['owner_boot_id'] = $identity.boot_id
+    }
     Use-CuxSchedulerLock { Write-CuxSchedulerJson -Path $ticketPath -Value $record }
     $deadline = $requestedAt.AddSeconds($WaitTimeoutSeconds)
     try {
@@ -248,6 +312,10 @@ function Enter-CuxProviderLease {
                         provider = $record.provider; model_class = $record.model_class
                         capacity = $Capacity; acquired_at_utc = $now.ToString('o'); heartbeat_utc = $now.ToString('o')
                         owner_pid = $OwnerPid; owner_start_time_utc = $record.owner_start_time_utc
+                    }
+                    if (Test-CuxSchedulerLinux) {
+                        $leaseRecord['owner_start_ticks'] = $record['owner_start_ticks']
+                        $leaseRecord['owner_boot_id'] = $record['owner_boot_id']
                     }
                     Write-CuxSchedulerJson -Path $leasePath -Value $leaseRecord
                     Remove-Item -LiteralPath $ticketPath -Force -ErrorAction SilentlyContinue

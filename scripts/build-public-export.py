@@ -19,6 +19,12 @@ MANIFEST_NAME = "manifest.json"
 BUILDER_RELATIVE_PATH = "scripts/build-public-export.py"
 OVERRIDES_NAME = "public-overrides"
 KIT_VERSION = "3.0.0"
+REQUIRED_TASK_ASSETS = frozenset({
+    "cux-v3/policies/TASK_SEPARATION.md",
+    "cux-v3/templates/TASK_CARD.md",
+    "cux-v3/templates/FEATURE_FLAGS_AND_SHADOW.md",
+    "cux-v3/tools/cux_stream_guard.py",
+})
 
 ROOT_FILES = frozenset(
     {
@@ -509,6 +515,9 @@ def build(args: argparse.Namespace) -> int:
         _copy_overrides(output, stage)
         builder_path = Path(__file__).resolve()
         _preserve_builder(builder_path, output, stage)
+        missing = REQUIRED_TASK_ASSETS - {path.relative_to(stage).as_posix() for path in _release_files(stage)}
+        if missing:
+            raise BuildError("Required CUX assets are absent from public export: " + ", ".join(sorted(missing)))
         _write_manifest(stage, source_timestamp)
 
         findings = _scan_tree(stage)

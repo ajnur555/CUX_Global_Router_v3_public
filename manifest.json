@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-16T16:04:49+03:00",
+  "generated_at": "2026-12-16T18:11:18+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -16,13 +16,13 @@
     },
     {
       "path": "AGENTS.md",
-      "sha256": "5d29d899a29381ac4ab698c3cbd4c2d728fa2455340013b870fa116e975c03e6",
-      "size": 10465
+      "sha256": "7deaf86f2c4e0d5a70ddb687f850f621288be7f0f9136387da6ea065c4035a8b",
+      "size": 10547
     },
     {
       "path": "INSTALL.md",
-      "sha256": "3900a12d99d06152795bfbe19b90d8290885ea7b136ef7901d35748e0feb7709",
-      "size": 19575
+      "sha256": "48d51c024f0b62b028e140008cde1a801f8397cb2e3d8ecb8f19127eda026ad2",
+      "size": 20604
     },
     {
       "path": "MANUAL_MODE.md",
@@ -36,143 +36,143 @@
     },
     {
       "path": "agents/cux_v3_astra_high_capability_worker.toml",
-      "sha256": "0e788656e4c9a65ee64430538f56e7cc9db2f823de889cc510f6efa7573db09c",
-      "size": 2599
+      "sha256": "b42cb5068bcae6c826183b77a77605aee45e093d9a59321e4e036ac86e178e4b",
+      "size": 3114
     },
     {
       "path": "agents/cux_v3_astra_high_coordinator.toml",
-      "sha256": "33eb212926ffca90791b41b6b2abcdabc5c89a6f12b25d40f47d8dc979fbbb37",
-      "size": 2084
+      "sha256": "17d353a940bd68bede08edc014a881c7113e934956ae8852b1cfff6f51ee1bb7",
+      "size": 2599
     },
     {
       "path": "agents/cux_v3_astra_high_release_review.toml",
-      "sha256": "6f916dca27058281356e5232ddee2eadcd4016e33ca060dbafc5e8e963de99f8",
-      "size": 4374
+      "sha256": "a5a2aa875ad9353f7fc837509d644801c29815bf99c860dde8e0eb1552c2bdb3",
+      "size": 4889
     },
     {
       "path": "agents/cux_v3_astra_low_capability_worker.toml",
-      "sha256": "a51e87f841b63258f9cf489605cd8f392b0c6563d92320e4a565755713f80be9",
-      "size": 1432
+      "sha256": "40a79f1702596ac963fdead273383bfd6addb660d6590f38d13d47c898faa54b",
+      "size": 1947
     },
     {
       "path": "agents/cux_v3_astra_max_capability_worker.toml",
-      "sha256": "0bb21d8e02a8652c82eed9f8bf14a3a8ea560639a56398571b0730725ba57503",
-      "size": 1726
+      "sha256": "398f43b41ea2ae28bf2babb7fd8d3afff55de31c92593b8d6f5a17e197e7c259",
+      "size": 2241
     },
     {
       "path": "agents/cux_v3_astra_max_coordinator.toml",
-      "sha256": "5e337be7daf9c0b179683bd022682a7613da1764d44a7061913ea49195ce08bb",
-      "size": 2224
+      "sha256": "50bd77a4d70224e77bdc03a24e04b238fe35216feafa33cee1274744fa47aeb3",
+      "size": 2739
     },
     {
       "path": "agents/cux_v3_astra_max_release_worker.toml",
-      "sha256": "f8adc72fbd9d88ea3dcca9e66ebcd2e05a46efc2a7dd3be497f80393a4878614",
-      "size": 3037
+      "sha256": "73bd4a6424ab093ce1d61f72d9611aee16bd7a2174bbaf8b5a75e81dd9f40988",
+      "size": 3552
     },
     {
       "path": "agents/cux_v3_astra_max_review.toml",
-      "sha256": "a4358e667f082f1a9d7e050629fd1079b529428086997d48dbae8ab3c86e362a",
-      "size": 1339
+      "sha256": "831b8d81953a1e4f42aa14458bf8775405079b64e0b75455a0c773f20fb018a6",
+      "size": 1854
     },
     {
       "path": "agents/cux_v3_astra_medium_capability_worker.toml",
-      "sha256": "ba5710a77052c32695c532fc65629012acf80a6b64a89faa787bd525c4e89f82",
-      "size": 1437
+      "sha256": "091ed4d548abd6ee9951bbd98ab766e26d15616f28cf327eb4ecd92da17e7290",
+      "size": 1952
     },
     {
       "path": "agents/cux_v3_astra_medium_coordinator.toml",
-      "sha256": "7263126ae051b958323833504f8d0ab639579c8c2ba79cdf92566e1ea515e5fd",
-      "size": 1597
+      "sha256": "1e7e1430e1e3bed78d343874698cc6bbe93cea1c72f843bee72fe7184d008b47",
+      "size": 2112
     },
     {
       "path": "agents/cux_v3_astra_persistent_capability_worker.toml",
-      "sha256": "257baf095c67e6e4df5bab974eed20f221c0cdea69d08ad046433bb038647093",
-      "size": 1308
+      "sha256": "ad936ab4096bb94307b1d33287166f12f6e79b4c701fc302ca2ce95bd95cefb1",
+      "size": 1823
     },
     {
       "path": "agents/cux_v3_astra_persistent_coordinator.toml",
-      "sha256": "383f95941b1189b491cb2a1ff1f6d20a04fb827a8feea0807e18b6891430abe7",
-      "size": 1474
+      "sha256": "e280132514cbe06179f83f0cc097292bd0bf05124615a68cae588ad6543d359d",
+      "size": 1989
     },
     {
       "path": "agents/cux_v3_astra_xhigh_capability_worker.toml",
-      "sha256": "d9e35ca2ba252ea5218d525484fb979c9921f78b60dea3980f0c271abfb76bfa",
-      "size": 2639
+      "sha256": "1e410c1c3ec48c69ee6bc99a71ea1d616487f54a01f051b37daa3b6f2ae02d76",
+      "size": 3154
     },
     {
       "path": "agents/cux_v3_astra_xhigh_coordinator.toml",
-      "sha256": "009135daa06eb7a9c18fa02b30531aa94c1a26402445dc776377f266bad3a6fc",
-      "size": 2510
+      "sha256": "bd07ed8ee1606af29316ad214cf7f5b01057da661d9a8d905b7de213a4f56596",
+      "size": 3025
     },
     {
       "path": "agents/cux_v3_astra_xhigh_release_review.toml",
-      "sha256": "8fc7359941a7bd20f43d249f8e15c2d1c6703fe91da74b3e8c7df35597492c31",
-      "size": 4492
+      "sha256": "aed811692fad02c2fddf5cedb8c32c0e23c59571e970a65eb582220c0b49b0a6",
+      "size": 5007
     },
     {
       "path": "agents/cux_v3_luna_high_code_worker.toml",
-      "sha256": "56fda70e67bbc0b68483d942e3117b3f17c59c83e2b62e2ce95d5ca7a0493a42",
-      "size": 1660
+      "sha256": "6b7448a01439f71fbd9450946d450d4d6543e617286620319f65ebadd1aa58d3",
+      "size": 2175
     },
     {
       "path": "agents/cux_v3_luna_max_code_worker.toml",
-      "sha256": "f00a4d888db3b37f64531a0fd39a4783763800bb33f71f38ecb0e9a8a89a649b",
-      "size": 1646
+      "sha256": "e4d3f2afd4c000c6bff9d940a4d5c954651759f78911b9a86e799058bb5bea3d",
+      "size": 2161
     },
     {
       "path": "agents/cux_v3_luna_medium_worker.toml",
-      "sha256": "a358431c6dbf4d238e45bc8a0395219810065c888b90721860746b57b5839ec8",
-      "size": 1549
+      "sha256": "f76cee3de4463d99f0a1363af9115097dee23b91fb061c68a99537db2aba627d",
+      "size": 2064
     },
     {
       "path": "agents/cux_v3_luna_xhigh_code_worker.toml",
-      "sha256": "ca809bf1fd8ae752323ac8f5814af9ccca6ff307631204dee0ff9bb9bcd0bc5e",
-      "size": 1657
+      "sha256": "632816a9ef8b4a46302a6d699922cd2808cb8d09f329b0221b7e0cfd6b8babd3",
+      "size": 2172
     },
     {
       "path": "agents/cux_v3_sol_high_coordinator.toml",
-      "sha256": "588c4218c8bbb31d07845e62ae1dc56cad20dd2f52fea6f0d86cb061a4182df2",
-      "size": 4497
+      "sha256": "3134a542d6362c6ba9fc74c0e270334429718449c1310b66894b577394bdc5d8",
+      "size": 5012
     },
     {
       "path": "agents/cux_v3_sol_high_worker.toml",
-      "sha256": "777d8ab05c8d7255b0e2b1d336b048dbe5761c48becfc6d8374c6ac29e2b4276",
-      "size": 2865
+      "sha256": "331ab51aefa42a3ab02cda6adaaf9bd16a51782a86dd5e1306d5756b01064d46",
+      "size": 3380
     },
     {
       "path": "agents/cux_v3_sol_max_coordinator.toml",
-      "sha256": "720ff46dd7207b90619867e5db89eef827037e3f9ef859bb4dcbb909ac5ea630",
-      "size": 1700
+      "sha256": "e9e78cbdbc51334517384b0133bcca501fe75f5d2cdf50fbe90b6cd4206d2739",
+      "size": 2215
     },
     {
       "path": "agents/cux_v3_sol_max_release_worker.toml",
-      "sha256": "d63326182a8a39f7a4e96d4db682e398e3e4324b49b9075b324f92e0587d4c74",
-      "size": 3186
+      "sha256": "81025410299ac163de9e8c314b994fd82b08c2c59bd09a1faacbf1aa2ca91c37",
+      "size": 3701
     },
     {
       "path": "agents/cux_v3_sol_medium_coordinator.toml",
-      "sha256": "fa36a26d81353e3a72034acbeb7963968b99eef4e2de5b1d14dc0ea71d126a23",
-      "size": 2110
+      "sha256": "d2a08dec04f68ac1d7b88dcdf4d74be9d7030ce7dd8519280517c60e64a97054",
+      "size": 2625
     },
     {
       "path": "agents/cux_v3_sol_xhigh_coordinator.toml",
-      "sha256": "701afc2b536d4a209f87d319fe106194693219fc9ed7273b09b470b654c94992",
-      "size": 4500
+      "sha256": "1078213edfb38965bb6eb11276ec25eb9c466d9530d12f5b2d476ea7e8ec96dd",
+      "size": 5015
     },
     {
       "path": "agents/cux_v3_terra_high_worker.toml",
-      "sha256": "7dbfa58d257155a6bc17ecdb9d11af68f9c9168d07f6c7234131491872774bb8",
-      "size": 3061
+      "sha256": "97a60ab0622534d47ea5f3a5a2ee61475572d99450cfedcc2b6cb51df2866f31",
+      "size": 3576
     },
     {
       "path": "agents/cux_v3_terra_medium_worker.toml",
-      "sha256": "4fd4cf0d1905bcdd55ef80b365ac5c00ece3d05295f787fd38495617d5d957d1",
-      "size": 2087
+      "sha256": "64dc479ba5f0f47440c6aaed5e9e91918e06c35231ea694da38c18bc9340297f",
+      "size": 2602
     },
     {
       "path": "agents/cux_v3_terra_xhigh_worker.toml",
-      "sha256": "b252cda5320d9f6af87a72e6ff3299f16566e9a1411c32de129f2b887c79a740",
-      "size": 3038
+      "sha256": "cc4ce1d611c9f52488815d666c6550c9271645c7a552b0380f68032d23264adc",
+      "size": 3553
     },
     {
       "path": "cux-v3/policies/ADAPTIVE_ROUTING.md",
@@ -186,8 +186,8 @@
     },
     {
       "path": "cux-v3/policies/AUDITS.md",
-      "sha256": "af3e539b261c462cc6dc3b5b87771f6fa10065c851913c008f21d6c1b45e2efb",
-      "size": 8358
+      "sha256": "9294729b802baa411810934dd1156b2efec43d26e5fc5b0e9b5b621e104a5030",
+      "size": 10111
     },
     {
       "path": "cux-v3/policies/BLOCKERS_AND_ESCALATION.md",
@@ -196,8 +196,8 @@
     },
     {
       "path": "cux-v3/policies/CHECKPOINT.md",
-      "sha256": "80811d285ffae3ca4d5c103597d8f7b7e755117cc14a014d054c685defe35c52",
-      "size": 20531
+      "sha256": "737ea6e7283e035750266a2982b2535ceec8f8075234217c6b2e13e02175cdc0",
+      "size": 21091
     },
     {
       "path": "cux-v3/policies/DAILY_REVIEW.md",
@@ -221,8 +221,8 @@
     },
     {
       "path": "cux-v3/policies/GITHUB_RELEASE.md",
-      "sha256": "d9cb12644926ce3896c7032443bc855521131ec7f77d40a56b05b37d46d02cb8",
-      "size": 21357
+      "sha256": "c78af60b72e10c8cd63183fd93b36d0c8912ef75a2b1504339daafe80e3b06ec",
+      "size": 23994
     },
     {
       "path": "cux-v3/policies/MEDIA_AND_BLENDER.md",
@@ -246,13 +246,18 @@
     },
     {
       "path": "cux-v3/policies/ROUTING.md",
-      "sha256": "d454059f9d9683317bed063a711edf2d5b86fa3c1fa32e71724bd0eb0f7d8563",
-      "size": 59448
+      "sha256": "5bf32a81c090a618f1f4f8f7c49e2badeeb76b33ed2ac38141d6f6b6fb99a1a4",
+      "size": 62631
+    },
+    {
+      "path": "cux-v3/policies/TASK_SEPARATION.md",
+      "sha256": "f3bfa48d9353fa1036bf827ccbda896b81363f7f10827115a516ef6f7d25e137",
+      "size": 9827
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
-      "sha256": "fdf98460f96cd82854a8aad6de861b081544e802139b31339e44b6fb4d73b7cf",
-      "size": 10944
+      "sha256": "5bc0096ea17b270bf89412aa2b2f41421bd7ac34445ff80d3c5ac1a08701aec6",
+      "size": 12355
     },
     {
       "path": "cux-v3/policies/VECTOR_PDF_QA.md",
@@ -306,8 +311,13 @@
     },
     {
       "path": "cux-v3/templates/CHECKPOINT.md",
-      "sha256": "05603a603b976a8a56ef70d6609678363619f87770c8dcfdc81213326bc8a182",
-      "size": 3295
+      "sha256": "0fe3262c9e4ee00ead023324e7467dc9bd382db3600ececcbe3063b2f2707284",
+      "size": 4008
+    },
+    {
+      "path": "cux-v3/templates/FEATURE_FLAGS_AND_SHADOW.md",
+      "sha256": "f389b4ea1c7a09a817189846ff97081aea0d9bb6965195cbe956d1b6b233ae66",
+      "size": 735
     },
     {
       "path": "cux-v3/templates/INBOX.md",
@@ -320,14 +330,19 @@
       "size": 1372
     },
     {
+      "path": "cux-v3/templates/TASK_CARD.md",
+      "sha256": "4c70a04b556d6a882a43baa5c81d9261ab9ce61fdae05cf6bf034c5f0892d253",
+      "size": 4064
+    },
+    {
       "path": "cux-v3/tools/Cux.Common.ps1",
       "sha256": "3d16ea2bd47d32328e6d9f5d261413ea58659d4e9f7150e9c35c7fcf6f9a52a6",
       "size": 22913
     },
     {
       "path": "cux-v3/tools/Cux.ProviderScheduler.psm1",
-      "sha256": "506724da4bcb211d3b348cc47a4fb7c70186f236526270233c51480142c0cdf2",
-      "size": 15680
+      "sha256": "0fff3e03cfee1ebd5ad166996bb744d508b4d739146b48b6e0bf49fbec30d050",
+      "size": 19203
     },
     {
       "path": "cux-v3/tools/cux_artifacts.py",
@@ -375,6 +390,11 @@
       "size": 40789
     },
     {
+      "path": "cux-v3/tools/cux_stream_guard.py",
+      "sha256": "596d2355ba456475a8282f10a87400eb596ccd1564122a8e1fcb6eec3861079f",
+      "size": 13567
+    },
+    {
       "path": "cux-v3/tools/cux_successor_observer.mjs",
       "sha256": "bea531fbc625a0215f051d79d2e16fd5a2039e5a142cbedc9c045bdbeb7e80c6",
       "size": 22179
@@ -411,8 +431,8 @@
     },
     {
       "path": "developer-instructions.txt",
-      "sha256": "308d5b49f0948134f8b3324a016adc08a96984be9585f899322d1cfb016154dd",
-      "size": 7211
+      "sha256": "6ee068b636d54456ea58cc3550060eb72a5e1007c95bb610022a8ef921ee18c4",
+      "size": 7726
     },
     {
       "path": "portable-skills/antigravity-route/SKILL.md",
@@ -445,14 +465,19 @@
       "size": 42829
     },
     {
+      "path": "scripts/build-distributions.py",
+      "sha256": "63273b11becf53bd44b891a1c769175bdbaaae5a641e6e8772d47b5edd48b446",
+      "size": 5340
+    },
+    {
       "path": "scripts/build-manifest.ps1",
       "sha256": "e513ea4300d0d327ed1583fdc60398642a9de6eee887ded5f393f493f45f6a28",
       "size": 844
     },
     {
       "path": "scripts/build-public-export.py",
-      "sha256": "afb5e4a7c744e6eb9b91268ce32261ebc2611cdaf79b51824e51825abd27fc17",
-      "size": 22032
+      "sha256": "29b091fee769b082b9f27fce8d7b04c01d32bbc3d5f2547bedf69e73592e8c6a",
+      "size": 22486
     },
     {
       "path": "scripts/daily-learning-review.ps1",
@@ -461,13 +486,13 @@
     },
     {
       "path": "scripts/install-macos.py",
-      "sha256": "1e4c419fbc8a2ca06bf8eb2ada85500df98f46377e81bb3db0e0d80229e2ebe0",
-      "size": 48115
+      "sha256": "5bff7471471d2bf141fd7b3a1f6c38c859ecff415293657250008b60a50ff4f6",
+      "size": 48301
     },
     {
       "path": "scripts/install.ps1",
-      "sha256": "bc77b0f4267f92747fdac53f240737da67c76c1428f3edf7124e106f1a717148",
-      "size": 15203
+      "sha256": "2da3d22cf7d31904e414e287f0f85ee353b23b4b354c026626a810e2b676fbe3",
+      "size": 15742
     },
     {
       "path": "scripts/prepare-install.ps1",
@@ -541,8 +566,8 @@
     },
     {
       "path": "tests/check-routing-v2.py",
-      "sha256": "3306ed3af5043c5cc1ccb57a4bba45114b6feb9d69b336a72eac5ded69aa27f4",
-      "size": 40766
+      "sha256": "4f6142dec0231099b9a2fa44a5a8604a3970dce97192f8073518c3a628ef86c2",
+      "size": 42092
     },
     {
       "path": "tests/fixtures/AGENTS.md",
@@ -606,8 +631,8 @@
     },
     {
       "path": "tests/run-e2e.ps1",
-      "sha256": "3aea11fe3350b6ae754e380cf4e503b37664ff206c54bb9b7473e0dd1eacdcb1",
-      "size": 104332
+      "sha256": "fbe91db420a37c4f2b9a75e63b1fc163eb267e8ee4101da2ce4ebd09570f0685",
+      "size": 106456
     },
     {
       "path": "tests/run-process-lifecycle-tests.ps1",
@@ -616,8 +641,8 @@
     },
     {
       "path": "tests/run-provider-scheduler-tests.ps1",
-      "sha256": "2532d3de875e22624593c3784fea96861b27c6e034e9cda54cd881b218a2d3fb",
-      "size": 5272
+      "sha256": "3728cb167af4414a8f70b5eb0fb4a7584c425917d2e98680e6f4019b08a969b9",
+      "size": 8177
     },
     {
       "path": "tests/run-routing-v2-tests.ps1",
@@ -670,9 +695,19 @@
       "size": 25899
     },
     {
+      "path": "tests/test_cux_stream_guard.py",
+      "sha256": "8b26634b86f0277c8fe599e3f748e05fb154a4e4b8a4f8bf9c38b7fd6f07dd19",
+      "size": 11071
+    },
+    {
       "path": "tests/test_cux_successor_observer.mjs",
       "sha256": "3bd0d339007cd59eb45b33b3fecb3d7edf7b29df7a7410b5a567d048ce9c3801",
       "size": 30750
+    },
+    {
+      "path": "tests/test_distributions.py",
+      "sha256": "fd8b317d936162034ef05946a7744176899b677825fc821adb070eb4b0e018bb",
+      "size": 4179
     },
     {
       "path": "tests/test_install_macos.py",

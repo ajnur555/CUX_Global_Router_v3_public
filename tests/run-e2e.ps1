@@ -367,7 +367,8 @@ if ([string]$runtimeRegistry.browser_execution.execution_owner -ne 'current_task
 if ([string]$runtimeRegistry.browser_execution.strategy_owner -ne 'current_task_main') { throw 'Browser strategy owner is not current_task_main' }
 if ($runtimeRegistry.browser_execution.subagent_browser_calls_allowed -ne $false) { throw 'Subagent browser calls are not disabled' }
 if ($runtimeRegistry.PSObject.Properties['browser_operator'] -or $runtimeRegistry.profiles.PSObject.Properties['cux_v3_terra_medium_browser_operator']) { throw 'Deprecated browser operator/relay registry remains' }
-if ([string]$runtimeRegistry.adaptive_routing.internal_default -ne 'cux_v3_sol_medium_coordinator' -or [string]$runtimeRegistry.adaptive_routing.coding_fallback -ne 'cux_v3_luna_max_code_worker') { throw 'GPT-6 defaults are invalid' }
+if ([string]$runtimeRegistry.adaptive_routing.internal_default -ne 'cux_v3_astra_xhigh_coordinator' -or [string]$runtimeRegistry.adaptive_routing.coding_fallback -ne 'cux_v3_luna_max_code_worker') { throw 'GPT-6 defaults are invalid' }
+if ([string]$runtimeRegistry.routing_policy.coordination_default -ne 'gpt-6.3-astra' -or [string]$runtimeRegistry.routing_policy.coordination_default_effort -ne 'xhigh' -or [string]$runtimeRegistry.routing_policy.coordination_default_profile -ne 'cux_v3_astra_xhigh_coordinator' -or [string]$runtimeRegistry.routing_policy.coordinator_model_fallback -ne 'gpt-6.2-sol' -or [string]$runtimeRegistry.routing_policy.coordinator_fallback_profile -ne 'cux_v3_sol_xhigh_coordinator') { throw 'Coordinator default or fallback is invalid' }
 $runtimeRegistrySourceText = Get-CuxUtf8Text $runtimeRegistryPath
 $runtimeRegistrySourceHash = Get-CuxSha256 $runtimeRegistryPath
 $foreignEnabledRoutes = @($runtimeRegistry.external_routes.PSObject.Properties | Where-Object { $_.Value.enabled -eq $true -and [string]$_.Value.verified_machine_id -ne $testMachineId })
@@ -408,6 +409,18 @@ try {
     if (@($preparedPlan.retired_assets).Count -ne 6 -or [string]$preparedPlan.retired_assets[0].relative -ne 'agents/cux_v3_terra_medium_browser_operator.toml' -or [string]$preparedPlan.retired_assets[0].before_sha256 -ne $legacyHashes.retired_profile -or $null -ne $preparedPlan.retired_assets[0].after_sha256) { throw 'Retired asset was not hash-bound in the install preview' }
     $registryPlanAsset = @($preparedPlan.assets | Where-Object { $_.source -eq 'cux-v3/registry.json' })
     if ($registryPlanAsset.Count -ne 1 -or [string]$registryPlanAsset[0].transform -ne 'machine_registry_projection_v1' -or [string]$registryPlanAsset[0].source_sha256 -ne $runtimeRegistrySourceHash -or [string]$registryPlanAsset[0].after_sha256 -eq $runtimeRegistrySourceHash) { throw 'Machine registry projection was not independently hash-bound in the install preview' }
+    $newRuntimeAssets = @(
+        'cux-v3/policies/TASK_SEPARATION.md',
+        'cux-v3/templates/TASK_CARD.md',
+        'cux-v3/templates/FEATURE_FLAGS_AND_SHADOW.md',
+        'cux-v3/tools/cux_stream_guard.py'
+    )
+    foreach ($relative in $newRuntimeAssets) {
+        $asset = @($preparedPlan.assets | Where-Object { $_.source -eq $relative })
+        $target = Join-Path $testHome $relative
+        $expectedHash = Get-CuxSha256 (Join-Path $runtimeProjectRoot $relative)
+        if ($asset.Count -ne 1 -or $asset[0].transform -ne 'copy' -or [IO.Path]::GetFullPath($asset[0].target) -ne [IO.Path]::GetFullPath($target) -or $asset[0].source_sha256 -ne $expectedHash -or $asset[0].after_sha256 -ne $expectedHash) { throw "New runtime asset missing or incorrectly planned: $relative" }
+    }
     $portableAgyWrapperAsset = @($preparedPlan.assets | Where-Object { $_.source -eq 'portable-skills/antigravity-route/scripts/invoke-antigravity.ps1' })
     if ($portableAgyWrapperAsset.Count -ne 1 -or [string]$portableAgyWrapperAsset[0].target -ne (Join-Path $testHome 'skills\antigravity-route\scripts\invoke-antigravity.ps1')) { throw 'Portable Antigravity wrapper is not included in the install preview' }
 
@@ -441,6 +454,11 @@ try {
     $installOutput = & (Join-Path $runtimeProjectRoot 'scripts\install.ps1') -Plan $planPath -ApprovedPlanSha256 $prepareOutput.plan_sha256 | ConvertFrom-Json
     $verifyOutput = & (Join-Path $runtimeProjectRoot 'scripts\verify.ps1') | ConvertFrom-Json
     if ($verifyOutput.status -ne 'PASS') { throw ('Verify failed after install: ' + ($verifyOutput.errors -join '; ')) }
+    foreach ($relative in $newRuntimeAssets) {
+        $installedTarget = Join-Path $testHome $relative
+        if (-not (Test-Path -LiteralPath $installedTarget -PathType Leaf) -or (Get-CuxSha256 $installedTarget) -ne (Get-CuxSha256 (Join-Path $runtimeProjectRoot $relative))) { throw "New runtime asset was not installed byte-exact: $relative" }
+    }
+    if ((Get-CuxSha256 (Join-Path $testHome 'rules\existing.rules')) -ne $legacyHashes.rule) { throw 'Existing rule bytes changed during installation' }
     $installedRegistry = Get-CuxUtf8Text (Join-Path $testHome 'cux-v3\registry.json') | ConvertFrom-Json
     foreach ($routeProperty in $foreignEnabledRoutes) {
         $installedRoute = $installedRegistry.external_routes.PSObject.Properties[$routeProperty.Name].Value
@@ -511,9 +529,16 @@ try {
     if ('cux_v3_astra_xhigh_coordinator' -notin @(Get-CuxAllowedCoordinatorProfiles standard @())) { throw 'Astra XHigh must be an eligible standard coordinator without flags' }
     if ('cux_v3_sol_xhigh_coordinator' -notin @(Get-CuxAllowedCoordinatorProfiles simple @())) { throw 'Sol coordinator fallback must remain eligible for simple tasks' }
     if ('adequate_current_main' -notin @(Get-CuxAllowedCoordinatorProfiles standard @('bulk'))) { throw 'Bulk-only standard must remain with main' }
-    if ('cux_v3_sol_medium_coordinator' -notin @(Get-CuxAllowedCoordinatorProfiles standard @('long'))) { throw 'Long standard routing precedence failed' }
-    if ('cux_v3_sol_medium_coordinator' -notin @(Get-CuxAllowedCoordinatorProfiles complex @('long'))) { throw 'Complex routing must retain Sol Medium fallback' }
-    if ('cux_v3_sol_medium_coordinator' -notin @(Get-CuxAllowedCoordinatorProfiles standard @('ambiguous'))) { throw 'Ambiguity must not force Astra' }
+    foreach ($case in @(
+        @{base='standard'; flags=@('long')},
+        @{base='complex'; flags=@('long')},
+        @{base='standard'; flags=@('ambiguous')}
+    )) {
+        $eligible = @(Get-CuxAllowedCoordinatorProfiles $case.base $case.flags)
+        foreach ($profile in @('cux_v3_sol_medium_coordinator','cux_v3_sol_xhigh_coordinator','cux_v3_astra_xhigh_coordinator','cux_v3_astra_high_coordinator')) {
+            if ($profile -notin $eligible) { throw "Coordinator missing for $($case.base) [$($case.flags -join ',')]: $profile" }
+        }
+    }
     if ('cux_v3_astra_max_review' -in @(Get-CuxAllowedCoordinatorProfiles critical @())) { throw 'Astra Max review must not be a coordinator candidate' }
     $maxReviewWithoutApprovalRefused = $false
     try { Assert-CuxAstraApproval 'cux_v3_astra_max_review' 'critical' @() | Out-Null } catch { $maxReviewWithoutApprovalRefused = $true }
@@ -530,7 +555,7 @@ try {
 
     $firstRouting = $null
     for ($i = 0; $i -lt 10; $i++) {
-        $record = & $routingScript -TaskSignature 'e2e.compare' -BaseClass complex -CoordinatorProfile cux_v3_sol_medium_coordinator -Outcome success -Attempts 1 -TestsPassed:$true -ReworkCount 0 -RegressionCount 0 -QualityScore 3 | ConvertFrom-Json
+        $record = & $routingScript -TaskSignature 'e2e.compare' -BaseClass complex -CoordinatorProfile cux_v3_astra_xhigh_coordinator -Outcome success -Attempts 1 -TestsPassed:$true -ReworkCount 0 -RegressionCount 0 -QualityScore 3 | ConvertFrom-Json
         if (-not $firstRouting) { $firstRouting = $record }
     }
     for ($i = 0; $i -lt 9; $i++) {
@@ -556,7 +581,8 @@ try {
     $globalPolicy = Get-CuxUtf8Text (Join-Path $runtimeProjectRoot 'AGENTS.md')
     $developerPolicy = Get-CuxUtf8Text (Join-Path $runtimeProjectRoot 'developer-instructions.txt')
     $routingPolicy = Get-CuxUtf8Text (Join-Path $runtimeProjectRoot 'cux-v3\policies\ROUTING.md')
-    $githubWorkflow = Get-CuxUtf8Text (Join-Path $runtimeProjectRoot 'GITHUB_WORKFLOW_RU.md')
+    $githubRelease = Get-CuxUtf8Text (Join-Path $runtimeProjectRoot 'cux-v3\policies\GITHUB_RELEASE.md')
+    if ($githubRelease -notmatch 'Tech DoD — TECH_DEPLOYED' -or $githubRelease -notmatch 'Business DoD — LIVE_VERIFIED') { throw 'Release policy must retain both technical and business DoD' }
     $blockerPolicy = Get-CuxUtf8Text (Join-Path $runtimeProjectRoot 'cux-v3\policies\BLOCKERS_AND_ESCALATION.md')
     $browserPolicy = Get-CuxUtf8Text (Join-Path $runtimeProjectRoot 'cux-v3\policies\EXTERNAL_BROWSER.md')
     if ($developerPolicy -match 'credential collection are forbidden|never request passwords' -or $developerPolicy -notmatch 'deterministic local helper' -or $developerPolicy -notmatch 'send it to external AI') { throw 'Developer policy still blocks user-authorized local credentials or permits external-AI disclosure' }
@@ -1237,7 +1263,7 @@ if ($prompt -notmatch 'Final-output repair' -or $prompt -notmatch 'Read-only acc
         transient_native_pipe_value_normalized_only_in_exact_section=$true
         foreign_machine_routes_projected_disabled=$true; matching_machine_routes_preserved=$true
         routing_thresholds_9_10_and_29_30=$true; daily_review_quiet_or_exact_diff_only=$true
-        gpt6_sol_luna_defaults_verified=$true; browser_main_only_no_legacy_operator=$true
+        gpt6_defaults_verified=$true; browser_main_only_no_legacy_operator=$true
         provider_overload_wait_without_automatic_fallback=$true
         antigravity_overload_wait_without_automatic_fallback=$true
         antigravity_fresh_catalog_with_separate_smoke_evidence=$true

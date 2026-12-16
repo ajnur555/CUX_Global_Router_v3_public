@@ -506,4 +506,24 @@ for policy_name, policy_text, requirements in (
     ):
         assert requirement in section, (policy_name, requirement)
 
+# Cross-platform delivery and mandatory review criteria.
+assert 'TASK_SEPARATION.md' in global_core
+for relative in ('cux-v3/tools/cux_stream_guard.py', 'cux-v3/templates/TASK_CARD.md',
+                 'cux-v3/templates/FEATURE_FLAGS_AND_SHADOW.md', 'scripts/build-distributions.py'):
+    assert (root / relative).is_file(), relative
+separation = (root / 'cux-v3/policies/TASK_SEPARATION.md').read_text(encoding='utf-8')
+for marker in ('CB-1', 'CB-2', 'CB-3', 'CB-4', 'G1', 'G2', 'G3', 'G4', 'STALE_WIP', 'PARKED'):
+    assert marker in separation, marker
+for source in ['developer-instructions.txt', *(p.relative_to(root) for p in profiles)]:
+    contract = (root / source).read_text(encoding='utf-8-sig')
+    assert all(term in contract for term in ('TASK_SEPARATION.md', 'G1–G4', 'blocking major', 'even if omitted')), source
+for policy, terms in {
+    'AUDITS': ('G1–G4', 'major', 'Anti-Bloat'),
+    'ROUTING': ('Atomic Dual-Close', 'G1–G4', 'STALE_WIP', 'LIVE_VERIFIED'),
+    'GITHUB_RELEASE': ('TECH_DEPLOYED', 'LIVE_VERIFIED', 'FEATURE_FLAGS_AND_SHADOW.md', 'SEV-1/P0'),
+    'TEST_EXECUTION': ('post-start soak', '2.5 × T_max_worker', 'cux_stream_guard.py'),
+}.items():
+    content = (root / f'cux-v3/policies/{policy}.md').read_text(encoding='utf-8')
+    assert all(term in content for term in terms), policy
+
 print(json.dumps({'status': 'PASS', 'scope': 'policy/profile/validator contract', 'profiles': len(profiles), 'cux_core_bytes': len(global_core.encode('utf-8'))}))

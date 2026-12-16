@@ -569,7 +569,11 @@ def _patch_hooks(current_bytes: bytes | None, command: str) -> bytes:
 
 def _selected_assets(kit_root: Path, indexed: dict[str, dict], code_home: Path, machine_id: str) -> list[dict]:
     profiles = _managed_profiles(kit_root, indexed)
-    required = {"AGENTS.md", "developer-instructions.txt", "cux-v3/registry.json", f"cux-v3/tools/{HOOK_NAME}"}
+    required = {
+        "AGENTS.md", "developer-instructions.txt", "cux-v3/registry.json", f"cux-v3/tools/{HOOK_NAME}",
+        "cux-v3/policies/TASK_SEPARATION.md", "cux-v3/templates/TASK_CARD.md",
+        "cux-v3/templates/FEATURE_FLAGS_AND_SHADOW.md", "cux-v3/tools/cux_stream_guard.py",
+    }
     absent = sorted(required - set(indexed))
     if absent:
         raise InstallError("Required CUX assets are absent from manifest: " + ", ".join(absent))
