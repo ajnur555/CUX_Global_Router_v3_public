@@ -18,6 +18,142 @@ SPEC.loader.exec_module(guard)
 
 
 class StreamGuardTests(unittest.TestCase):
+    def test_closed_inventory_cli_all_stages_and_refusals(self):
+        spec = importlib.util.spec_from_file_location("cux_inventory", Path(guard.__file__).with_name("cux_inventory.py"))
+        inv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(inv)
+        root = self.tasks
+        registry = root / "registry"
+        registry.mkdir()
+        before, after = root / "base", root / "target"
+        before.mkdir()
+        after.mkdir()
+        (before / "x.py").write_bytes(b"old\r\n")
+        (after / "x.py").write_bytes(b"new\r\n")
+        for directory, name, data in ((before, "removed", b"old\n"), (before, "removed-empty", b""),
+                                      (after, "added", b"new\n"), (after, "added-empty", b"")):
+            (directory / name).write_bytes(data)
+        manifests = []
+        for directory in (before, after):
+            path = root / (directory.name + ".json")
+            path.write_text(json.dumps({"project": "p", "component": "c", "files":
+                            {p: inv.digest(data) for p, data in inv.snapshot(directory).items()}}), encoding="utf-8")
+            manifests.append(path)
+        base_sha, target_sha = (inv.digest(p.read_bytes()) for p in manifests)
+        now = datetime.now(timezone.utc).isoformat()
+        config = {"project": "p", "component": "c", "no_clean_git_base": True,
+                  "base_root": str(before), "target_root": str(after),
+                  "base_manifest": str(manifests[0]), "target_manifest": str(manifests[1]),
+                  "consent": {"approved": True, "project": "p", "component": "c", "base_sha256": base_sha},
+                  "wip": {"owner": "owner", "version": "v1", "reference": target_sha, "updated_at": now}}
+        card = {**self.card, "module": "c", "base": base_sha, "runtime_sha": base_sha,
+                "main_sha": base_sha, "updated_at": now,
+                "changed_files": ["x.py", "removed", "removed-empty", "added", "added-empty"], "closed_inventory": config}
+        card_path, diff_path = root / "card.json", root / "change.diff"
+        subprocess.run([sys.executable, "-I", "-B", str(Path(inv.__file__)), "diff", str(before),
+                        str(after), "--output", str(diff_path)], check=True, capture_output=True)
+        self.assertEqual(diff_path.read_bytes(), inv.full_diff(inv.snapshot(before), inv.snapshot(after)).encode())
+        def run(stage, candidate, diff=True):
+            card_path.write_text(json.dumps(candidate), encoding="utf-8")
+            cmd = [sys.executable, "-I", "-B", str(Path(guard.__file__)), "--stage", stage,
+                   "--tasks-dir", str(registry), "--card", str(card_path)]
+            if diff:
+                cmd += ["--diff", str(diff_path)]
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertNotIn("Traceback", result.stderr)
+            return result.returncode, json.loads(result.stdout)
+        for stage in ("wip", "plan", "pre-install", "release"):
+            code, result = run(stage, card)
+            self.assertEqual(code, 0, result)
+            self.assertIn("duplicate_pairs", result["tangle"]["delta"])
+        self.assertFalse(guard.check(card, registry, "plan", now=datetime.now(timezone.utc))["ok"])
+        for change in ({"changed_files": []}, {"changed_files": ["x.py", "x.py"]},
+                       {"module": "other"}, {"project": "other"}, {"closed_inventory": []}, {"runtime_sha": "a" * 40}):
+            code, _ = run("release", {**card, **change})
+            self.assertNotEqual(code, 0, change)
+        diff_path.write_bytes(b"incomplete")
+        self.assertNotEqual(run("release", card)[0], 0)
+        self.assertNotEqual(run("wip", card)[0], 0)
+        diff_path.write_bytes(inv.full_diff(inv.snapshot(before), inv.snapshot(after)).encode())
+        duplicate = {**config, "consent": {**config["consent"], "approved": False}}
+        self.assertNotEqual(run("plan", {**card, "closed_inventory": duplicate})[0], 0)
+        for field, value in (("project", "other"), ("component", "other"), ("base_sha256", "0" * 64)):
+            bad = {**config, "consent": {**config["consent"], field: value}}
+            self.assertNotEqual(run("plan", {**card, "closed_inventory": bad})[0], 0)
+        stale = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+        old_config = {**config, "wip": {**config["wip"], "updated_at": stale}}
+        self.assertNotEqual(run("wip", {**card, "updated_at": stale, "closed_inventory": old_config})[0], 0)
+        self.assertEqual(run("release", {**card, "updated_at": stale, "closed_inventory": old_config})[0], 0)
+        (after / "x.py").write_bytes(b"changed without updating manifest\n")
+        self.assertNotEqual(run("plan", card)[0], 0)
+        (after / "x.py").write_bytes(b"new\r\n")
+        manifests[0].write_text('{"project":"p","project":"p","component":"c","files":{}}', encoding="utf-8")
+        self.assertNotEqual(run("plan", card)[0], 0)
+        manifests[0].write_text(json.dumps({"project": "p", "component": "c", "files":
+            {p: inv.digest(data) for p, data in inv.snapshot(before).items()}}), encoding="utf-8")
+        (after / "extra.txt").write_text("extra", encoding="utf-8")
+        self.assertNotEqual(run("plan", card, False)[0], 0)
+
+    def test_closed_inventory_real_files(self):
+        spec = importlib.util.spec_from_file_location(
+            "cux_inventory", Path(__file__).resolve().parents[1] / "cux-v3/tools/cux_inventory.py")
+        inv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(inv)
+        root = self.tasks
+        before, after = root / "before", root / "after"
+        before.mkdir()
+        after.mkdir()
+        (before / "x.py").write_text("a\n", encoding="utf-8")
+        (after / "x.py").write_text("b\n", encoding="utf-8")
+        manifests = []
+        for directory in (before, after):
+            manifest = root / (directory.name + ".json")
+            manifest.write_text(json.dumps({"project": "p", "component": "c",
+                "files": {"x.py": inv.digest((directory / "x.py").read_bytes())}}), encoding="utf-8")
+            manifests.append(manifest)
+        config = {"project": "p", "component": "c", "no_clean_git_base": True,
+            "base_root": str(before), "target_root": str(after),
+            "base_manifest": str(manifests[0]), "target_manifest": str(manifests[1]),
+            "consent": {"approved": True, "project": "p", "component": "c",
+                        "base_sha256": inv.digest(manifests[0].read_bytes())},
+            "wip": {"owner": "o", "version": "v", "reference": inv.digest(manifests[1].read_bytes()),
+                    "updated_at": self.now.isoformat()}}
+        diff = inv.full_diff(inv.snapshot(before), inv.snapshot(after))
+        for stage in ("wip", "plan", "pre-install", "release"):
+            inv.verify(config, stage, diff)
+        with self.assertRaises(ValueError):
+            inv.verify(config, "release", diff.replace("+b", "+c"))
+        (after / "extra").write_text("unexpected", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            inv.verify(config, "plan", None)
+
+    def test_inventory_add_delete_empty_and_output_safety(self):
+        spec = importlib.util.spec_from_file_location("cux_inventory", Path(guard.__file__).with_name("cux_inventory.py"))
+        inv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(inv)
+        before, after = self.tasks / "before", self.tasks / "after"
+        before.mkdir()
+        after.mkdir()
+        for name, data in (("removed", b"old\n"), ("removed-empty", b"")):
+            (before / name).write_bytes(data)
+        for name, data in (("added", b"new\n"), ("added-empty", b"")):
+            (after / name).write_bytes(data)
+        diff = inv.full_diff(inv.snapshot(before), inv.snapshot(after))
+        for name in ("removed", "removed-empty", "added", "added-empty"):
+            self.assertIn(f"diff --git a/{name} b/{name}\n", diff)
+        script = str(Path(inv.__file__))
+        existing = self.tasks / "existing"
+        existing.write_bytes(b"preserve")
+        for output in (existing, before / "new", before / "removed"):
+            result = subprocess.run([sys.executable, "-I", "-B", script, "diff", str(before), str(after),
+                                     "--output", str(output)], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(existing.read_bytes(), b"preserve")
+        self.assertEqual((before / "removed").read_bytes(), b"old\n")
+        for name in ("x.", "x ", "CON.txt", "dir/Lpt¹.log", "bad?.txt"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                inv.relative(name)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -196,6 +332,34 @@ class StreamGuardTests(unittest.TestCase):
 
 
 class TangleTests(unittest.TestCase):
+    def test_missing_git_blob_size(self):
+        for case, name in (("unchanged_data", "missing.dat"), ("changed_data", "missing.dat"),
+                           ("unchanged_script", "missing.py"), ("unchanged_script", "worker.PS1")):
+            with self.subTest(case=case, name=name), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                def git(*args):
+                    return subprocess.run(["git", "-C", tmp, "-c", "core.hooksPath=" + str(repo / "no-hooks"),
+                        "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                        capture_output=True, text=True, check=True).stdout.strip()
+                git("init")
+                (repo / name).write_text("base content\n", encoding="utf-8")
+                git("add", ".")
+                git("commit", "-m", "base")
+                base = git("rev-parse", "HEAD")
+                oid = git("rev-parse", "HEAD:" + name)
+                if case == "changed_data":
+                    (repo / name).write_text("changed content\n", encoding="utf-8")
+                (repo / "other.py").write_text("pass\n", encoding="utf-8")
+                git("add", ".")
+                git("commit", "-m", "target")
+                target = git("rev-parse", "HEAD")
+                (repo / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
+                if case == "unchanged_data":
+                    self.assertTrue(guard.tangle_report(repo, base, target)["ok"])
+                else:
+                    with self.assertRaisesRegex(ValueError, "BAD"):
+                        guard.tangle_report(repo, base, target)
+
     def test_revision_delta_with_unchanged_cycle_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

@@ -43,3 +43,27 @@ python -I -B cux-v3/tools/cux_stream_guard.py --tangle-report --base BASE_SHA --
 В JSON `loc` содержит добавленные и удалённые строки и их баланс. `delta` показывает изменение числа файлов свыше 800 строк, локальных импортов, рёбер в циклах и пар дублирующихся скриптов. `growing_files_over_800` перечисляет выросшие файлы свыше порога, `new_imports` и `new_cyclic_edges` содержат пары путей от импортирующего файла к зависимости. Циклы вычисляются для обеих ревизий с учётом неизменённых файлов. `new_duplicate_groups` показывает группы с новыми совпадениями полного содержимого скриптов после нормализации переводов строк.
 
 Проверка распознаёт статические импорты Python и относительные импорты JS/TS. Динамические импорты, псевдонимы, нестандартные пути и конфигурация сборщика могут остаться неучтёнными. Файлы свыше 2 МиБ и источники не в UTF-8 могут быть пропущены. `gaps` содержит обнаруженные пробелы, `limitations` описывает границы метода. Сверь изменения и пробелы с картой архитектуры перед решением Архитектора. Вектор `delta` помогает оценить связность и сам по себе не выдаёт `ARCH_APPROVED`.
+
+## Закрытая опись Q76.4-1
+
+Режим разрешён при отсутствии подтверждённой чистой Git-базы компонента и отдельном согласии на проект, компонент и полный SHA-256 исходной описи. Git-режим сохраняется. Описи и исходники остаются в закрытом контуре. Опись UTF-8 JSON содержит project, component и files (относительный путь → SHA-256). Карточка содержит closed_inventory с project, component, no_clean_git_base=true, consent (approved=true, project, component, base_sha256), base_root, target_root, base_manifest, target_manifest и wip (owner, version, reference, updated_at). reference равен SHA-256 файла целевой описи, target_manifest указывает на сохранённую опись, target_root — на сохранённое состояние; module равен component. base карточки равен SHA-256 исходной описи, updated_at совпадает с временем содержательного изменения WIP. changed_files перечисляет все изменения ровно один раз. Для CB-1 в потоках C/D runtime_sha и main_sha — подтверждённые полные SHA-256 описей фактического runtime и основного состояния, оба равны base; rollback=false. Сохраняй обычные поля карточки и проверки CB, G и TTL. Ссылки и неоднозначные пути запрещены.
+
+Проверка версии и стадии из корня комплекта
+
+```text
+python -I -B cux-v3/tools/cux_stream_guard.py --version
+python -I -B cux-v3/tools/cux_stream_guard.py --stage wip --card CARD --tasks-dir REGISTRY --diff CHANGE.diff
+python -I -B cux-v3/tools/cux_stream_guard.py --stage plan --card CARD --tasks-dir REGISTRY --diff CHANGE.diff
+python -I -B cux-v3/tools/cux_stream_guard.py --stage pre-install --card CARD --tasks-dir REGISTRY --diff CHANGE.diff
+python -I -B cux-v3/tools/cux_stream_guard.py --stage release --card CARD --tasks-dir REGISTRY --diff CHANGE.diff
+```
+
+Создай описи и полный diff внутри закрытого контура (файлы вывода размещай вне обоих корней):
+
+```text
+python -I -B cux-v3/tools/cux_inventory.py manifest BASE_ROOT PROJECT COMPONENT --output BASE.json
+python -I -B cux-v3/tools/cux_inventory.py manifest TARGET_ROOT PROJECT COMPONENT --output TARGET.json
+python -I -B cux-v3/tools/cux_inventory.py diff BASE_ROOT TARGET_ROOT --output CHANGE.diff
+```
+
+Отдельное согласие фиксирует SHA-256 точных байтов BASE.json. Guard проверяет полный UTF-8 diff и неизменность входов; вывод `ok=false` и ненулевой код означают отказ с причиной. Изменённые бинарные файлы этим форматом не поддерживаются. Отчёт Tangle показывает метрики и пробелы статического анализа; решение Архитектора и остальные обязательные проверки сохраняются. Git SHA другого компонента не используй.

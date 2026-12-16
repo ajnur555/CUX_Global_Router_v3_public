@@ -2,8 +2,10 @@
 
 import argparse
 import ast
+import difflib
 import fnmatch
 import hashlib
+import importlib.util
 import json
 import os
 import posixpath
@@ -32,9 +34,15 @@ def uses_child_process(text):
     )
 
 
-def read_json(path):
-    with path.open(encoding="utf-8-sig") as f:
-        value = json.load(f)
+def read_json(path, raw=None):
+    def unique(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key: {key}")
+            obj[key] = value
+        return obj
+    value = json.loads((path.read_bytes() if raw is None else raw).decode("utf-8-sig"), object_pairs_hook=unique)
     if not isinstance(value, dict):
         raise ValueError(f"{path.name}: expected JSON object")
     return value
@@ -167,13 +175,19 @@ def classify(path, overrides):
     return "application"
 
 
-def check(card, tasks_dir, stage, diff=None, now=None):
+_VERIFIED_INVENTORY = object()
+
+
+def check(card, tasks_dir, stage, diff=None, now=None, *, inventory_verification=None):
     now = now or datetime.now(timezone.utc)
     errors, warnings, findings = [], [], []
     def deny(code, message):
         errors.append({"code": code, "message": message})
 
     stream = card.get("stream")
+    closed = "closed_inventory" in card
+    if closed and inventory_verification is not _VERIFIED_INVENTORY:
+        deny("INVENTORY", "closed inventory requires verified CLI inputs")
     if stage != "wip":
         for key in ("id", "module", "stream", "status", "base"):
             if not isinstance(card.get(key), str) or not card[key].strip():
@@ -183,11 +197,11 @@ def check(card, tasks_dir, stage, diff=None, now=None):
         if not isinstance(card.get("status"), str) or card["status"] not in STATUSES:
             deny("CARD", "invalid status")
         base = card.get("base")
-        if not isinstance(base, str) or not (base == "origin/main" or (
+        if card.get("closed_inventory") is None and (not isinstance(base, str) or not (base == "origin/main" or (
                 re.fullmatch(r"origin/release/[^\s~^:?*\[\\]+", base)
                 and all(part not in ("", ".", "..") and not part.startswith(".")
                         and not part.endswith((".", ".lock")) for part in base.split("/"))
-                and ".." not in base and "@{" not in base)):
+                and ".." not in base and "@{" not in base))):
             deny("BASE", "base must be origin/main or origin/release/...")
         try:
             updated = timestamp(card.get("updated_at"))
@@ -230,9 +244,11 @@ def check(card, tasks_dir, stage, diff=None, now=None):
         if stage in ("pre-install", "release"):
             if stream in ("C", "D"):
                 runtime, main = card.get("runtime_sha"), card.get("main_sha")
+                pattern = re.compile(r"[0-9a-f]{64}\Z") if closed else FULL_SHA
                 if (card.get("rollback") is not False or not isinstance(runtime, str)
-                        or not isinstance(main, str) or not FULL_SHA.fullmatch(runtime)
-                        or not FULL_SHA.fullmatch(main) or runtime.lower() != main.lower()):
+                        or not isinstance(main, str) or not pattern.fullmatch(runtime)
+                        or not pattern.fullmatch(main) or runtime.lower() != main.lower()
+                        or (closed and main != card.get("base"))):
                     deny("CB-1", "rollback must be clear and runtime SHA must match main SHA")
             if not isinstance(card.get("migrations"), bool):
                 deny("CB-3", "migrations must be boolean")
@@ -246,7 +262,7 @@ def check(card, tasks_dir, stage, diff=None, now=None):
                 declared = card.get("changed_files")
                 if not isinstance(declared, list) or not all(isinstance(p, str) for p in declared):
                     deny("DIFF", "changed_files must list every changed path")
-                elif {clean_path(p) for p in declared} != changed:
+                elif len(set(declared)) != len(declared) or {clean_path(p) for p in declared} != changed:
                     deny("DIFF", "changed_files differs from diff")
                 overrides = card.get("paths", {})
                 if not isinstance(overrides, dict):
@@ -353,12 +369,14 @@ def git_tree(repo, sha):
         meta, name = entry.split(b"\t", 1)
         mode, kind, oid, size = meta.split()
         if kind == b"blob" and mode in (b"100644", b"100755"):
-            tree[name.decode("utf-8", "surrogateescape")] = (oid.decode(), int(size))
+            tree[name.decode("utf-8", "surrogateescape")] = (oid.decode(), None if size == b"BAD" else int(size), mode.decode())
     return tree
 
 
 def git_blobs(repo, trees, paths):
-    sizes = {oid: size for tree in trees for path, (oid, size) in tree.items() if path in paths}
+    sizes = {entry[0]: entry[1] for tree in trees for path, entry in tree.items() if path in paths}
+    if any(size is None for size in sizes.values()):
+        raise ValueError("required Git blob has unavailable size (BAD)")
     if not sizes:
         return {}
     ids = sorted(sizes)
@@ -484,14 +502,18 @@ def tangle_report(repo, base, target):
     paths = set().union(*(set(tree) for tree in trees))
     # Bound analysis of individual files; Git's numstat still supplies the LOC balance.
     limit = 2 * 1024 * 1024
-    relevant = {p for p in paths if p.endswith(SCRIPT_EXT) or trees[0].get(p) != trees[1].get(p)}
+    relevant = {p for p in paths if p.lower().endswith(SCRIPT_EXT) or trees[0].get(p) != trees[1].get(p)}
+    for path in relevant:
+        for tree in trees:
+            if path in tree and tree[path][1] is None:
+                raise ValueError(f"{path}: required Git blob has unavailable size (BAD)")
     eligible = {p for p in relevant if all(tree.get(p, ("", 0))[1] <= limit for tree in trees)}
     blobs = git_blobs(repo, trees, eligible)
     gaps = []
     sources, duplicates = [], []
     for revision, tree in zip(("base", "target"), trees):
         contents, groups = {}, {}
-        for path, (oid, _) in sorted(tree.items()):
+        for path, (oid, _, _) in sorted(tree.items()):
             if path not in relevant:
                 continue
             if path not in eligible:
@@ -556,6 +578,61 @@ def tangle_report(repo, base, target):
     }
 
 
+def inventory_tangle(states):
+    """Report the same bounded static metrics as the Git revision report."""
+    gaps, graphs, sources, duplicates = [], [], [], []
+    relevant = {p for p in states[0].keys() | states[1].keys()
+                if p.endswith(SCRIPT_EXT) or states[0].get(p) != states[1].get(p)}
+    for revision, files in zip(("base", "target"), states):
+        contents, groups = {}, {}
+        for path, data in sorted(files.items()):
+            if path not in relevant:
+                continue
+            if len(data) > 2 * 1024 * 1024:
+                gaps.append({"revision": revision, "path": path, "reason": "file_over_2_mib"})
+                continue
+            if b"\0" in data:
+                continue
+            try:
+                contents[path] = data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                if path.endswith(SCRIPT_EXT):
+                    gaps.append({"revision": revision, "path": path, "reason": "non_utf8"})
+                continue
+            if path.endswith(SCRIPT_EXT) and contents[path].strip():
+                sha = hashlib.sha256(contents[path].replace("\r\n", "\n").encode()).hexdigest()
+                groups.setdefault(sha, []).append(path)
+        graphs.append(dependency_graph(files, contents, gaps, revision))
+        sources.append(contents)
+        duplicates.append([group for group in groups.values() if len(group) > 1])
+    edges = [{(p, q) for p, targets in graph.items() for q in targets} for graph in graphs]
+    cycles = [cyclic_edges(graph) for graph in graphs]
+    sizes = [{"path": p, "base_lines": len(sources[0].get(p, "").splitlines()),
+              "target_lines": len(s.splitlines())} for p, s in sorted(sources[1].items())
+             if len(s.splitlines()) > 800 and len(s.splitlines()) > len(sources[0].get(p, "").splitlines())]
+    pairs = [sum(len(g) * (len(g) - 1) // 2 for g in groups) for groups in duplicates]
+    large = sum(int(len(sources[1].get(p, "").splitlines()) > 800)
+                - int(len(sources[0].get(p, "").splitlines()) > 800) for p in relevant)
+    added = removed = 0
+    for path in relevant:
+        old, new = states[0].get(path, b""), states[1].get(path, b"")
+        if old == new or b"\0" in old + new:
+            continue
+        for op, a, b, c, d in difflib.SequenceMatcher(None, old.splitlines(), new.splitlines(), autojunk=False).get_opcodes():
+            if op != "equal":
+                removed += b - a
+                added += d - c
+    return {"ok": True, "loc": {"added": added, "removed": removed, "net": added - removed},
+            "delta": {"files_over_800": large, "imports": len(edges[1]) - len(edges[0]),
+                      "cyclic_edges": len(cycles[1]) - len(cycles[0]), "duplicate_pairs": pairs[1] - pairs[0]},
+            "growing_files_over_800": sizes, "new_imports": sorted(edges[1] - edges[0]),
+            "new_cyclic_edges": sorted(cycles[1] - cycles[0]),
+            "new_duplicate_groups": sorted(g for g in duplicates[1] if not any(set(g) <= set(old) for old in duplicates[0])),
+            "gaps": sorted(gaps, key=lambda gap: json.dumps(gap, sort_keys=True)),
+            "limitations": ["Static Python and relative JS/TS imports only; dynamic imports and aliases may be missed.",
+                            "Files over 2 MiB and non-UTF-8 sources may be omitted from analysis."]}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", choices=("plan", "pre-install", "release", "wip"))
@@ -566,6 +643,7 @@ def main(argv=None):
     parser.add_argument("--base")
     parser.add_argument("--target")
     parser.add_argument("--repo", type=Path)
+    parser.add_argument("--version", action="version", version="CUX guard Q76.4-1")
     args = parser.parse_args(argv)
     try:
         if args.tangle_report:
@@ -578,9 +656,49 @@ def main(argv=None):
             raise ValueError("--stage and --tasks-dir are required for stage checks")
         if args.stage != "wip" and args.card is None:
             raise ValueError("--card is required for this stage")
-        card = read_json(args.card) if args.card else {}
-        diff = args.diff.read_text(encoding="utf-8-sig") if args.diff else None
-        result = check(card, args.tasks_dir, args.stage, diff)
+        card_bytes = args.card.read_bytes() if args.card else None
+        card = read_json(args.card, card_bytes) if args.card else {}
+        diff_bytes = args.diff.read_bytes() if args.diff else None
+        diff = diff_bytes.decode("utf-8-sig") if diff_bytes is not None else None
+        if "closed_inventory" in card:
+            spec = importlib.util.spec_from_file_location("cux_inventory", Path(__file__).with_name("cux_inventory.py"))
+            inventory = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(inventory)
+            config = card["closed_inventory"]
+            states, manifests = inventory.verify(config, args.stage, diff)
+            if card.get("module") != config["component"]:
+                raise ValueError("card module differs from inventory component")
+            if "project" in card and card["project"] != config["project"]:
+                raise ValueError("card project differs from inventory project")
+            if card.get("status") not in STATUSES or not isinstance(card.get("id"), str) or not card["id"].strip():
+                raise ValueError("closed card requires valid id and status")
+            if card.get("updated_at") != config["wip"]["updated_at"]:
+                raise ValueError("card and versioned WIP timestamps differ")
+            timestamp(config["wip"]["updated_at"])
+            age = (datetime.now(timezone.utc) - timestamp(config["wip"]["updated_at"])).total_seconds() / 3600
+            if age < 0 or (args.stage == "wip" and (card.get("status") == "STALE_WIP" or (card.get("status") == "WIP" and age > 24))):
+                raise ValueError("closed WIP timestamp is future or stale")
+            if not isinstance(card.get("base"), str) or card["base"] != manifests[0][0]:
+                raise ValueError("closed base must match approved inventory SHA-256")
+            if args.stage in ("pre-install", "release") and not diff:
+                raise ValueError("full content diff required")
+            changed = {p for p in states[0].keys() | states[1].keys()
+                       if states[0].get(p) != states[1].get(p)}
+            declared = card.get("changed_files")
+            if (not isinstance(declared, list) or not all(isinstance(p, str) for p in declared)
+                    or len(declared) != len(set(declared)) or set(declared) != changed):
+                raise ValueError("changed_files differs from actual inventory changes")
+        result = check(card, args.tasks_dir, args.stage, diff,
+                       inventory_verification=_VERIFIED_INVENTORY if "closed_inventory" in card else None)
+        if "closed_inventory" in card:
+            result["tangle"] = inventory_tangle(states)
+            if result["tangle"]["new_cyclic_edges"]:
+                result["errors"].append({"code": "TANGLE", "message": "new cyclic dependencies"})
+                result["ok"] = False
+            if (args.card.read_bytes() != card_bytes
+                    or (args.diff and args.diff.read_bytes() != diff_bytes)
+                    or inventory.verify(config, args.stage, diff) != (states, manifests)):
+                raise ValueError("closed inventory inputs changed during stage check")
     except (OSError, ValueError, TypeError) as exc:
         result = {"ok": False, "stage": args.stage, "errors": [{"code": "INPUT", "message": str(exc)}], "warnings": [], "findings": []}
     print(json.dumps(result, ensure_ascii=True))
