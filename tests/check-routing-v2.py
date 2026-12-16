@@ -441,6 +441,30 @@ for requirement in (
     'в приватные `HANDOFF.md` и `CHECKPOINT.md` преемника',
 ):
     assert requirement in process, requirement
+for policy_name, policy_text, marker, requirements in (
+    ('PROCESS_LIFECYCLE.md', process, '**Штатная ротация `v1.N → v1.N+1`.**', (
+        '10.11.2026', '16.12.2026', 'прежнего профиля (`author`, `coordinator`',
+        'том же проекте с тем же scope', 'без расширения прав и без новых ролей',
+        'Координатора проекта к действующему Координатору центра разработки',
+        '`INBOX.md` и однострочный пинг', 'сверки состояния операции',
+        '`owner-stage`', 'независимым чтением результата',
+        'Запрещено останавливать ротацию и запрашивать отдельное разрешение',
+        'изменении прав или scope', 'создании новой роли', 'неразрешимом конфликте',
+    )),
+    ('ROUTING.md', routing, '**`owner-stage` при штатной ротации `v1.N → v1.N+1`.**', (
+        '10.11.2026', '16.12.2026', 'прежнего профиля (`author`, `coordinator`',
+        'том же проекте с тем же scope', 'без расширения прав и без новых ролей',
+        'Координатор проекта обращается к действующему Координатору центра разработки',
+        '`INBOX.md` и однострочный пинг', 'сверяет состояние той же операции',
+        'штатный `owner-stage`', 'независимым чтением',
+        'Запрещено останавливать ротацию и запрашивать отдельное разрешение',
+        'изменении прав или scope', 'создании новой роли', 'неразрешимом конфликте',
+    )),
+):
+    paragraphs = [line for line in policy_text.splitlines() if line.startswith(marker)]
+    assert len(paragraphs) == 1, policy_name
+    for requirement in requirements:
+        assert requirement in paragraphs[0], (policy_name, requirement)
 rotation = process.split('## Автоматическая ротация длинного main', 1)[1]
 selection = next(line for line in rotation.splitlines() if line.startswith('5. После drain'))
 assert '`gpt-6.3-astra`/`xhigh` по умолчанию' in selection
