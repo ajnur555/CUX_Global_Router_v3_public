@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-17T01:20:41+03:00",
+  "generated_at": "2026-12-17T09:33:17+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -186,8 +186,8 @@
     },
     {
       "path": "cux-v3/policies/AUDITS.md",
-      "sha256": "8dfc9ee5e368eb1a35fdf2b340fb1b1c96e4300bef5dd1eaa43d75b40171d295",
-      "size": 10886
+      "sha256": "6ad3ef0c2cf4367effecd4813fc197b7e61686bca700eb1de1c999801fa3f24f",
+      "size": 14640
     },
     {
       "path": "cux-v3/policies/BLOCKERS_AND_ESCALATION.md",
@@ -251,13 +251,13 @@
     },
     {
       "path": "cux-v3/policies/TASK_SEPARATION.md",
-      "sha256": "c88c2988047f762b0230bbd3c3b4e7d6beef951f109ab5e54075b8717c0346de",
-      "size": 22304
+      "sha256": "eb3fe426190ddcadd8e84631e6011db2a35171a81b2bf15d500d1c02384d2647",
+      "size": 25912
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
-      "sha256": "5bc0096ea17b270bf89412aa2b2f41421bd7ac34445ff80d3c5ac1a08701aec6",
-      "size": 12355
+      "sha256": "2940be33fd01d16458827d13b11c7a36d9f5230f1b45b2690fecd5bfec4b1b21",
+      "size": 18928
     },
     {
       "path": "cux-v3/policies/VECTOR_PDF_QA.md",
@@ -331,8 +331,8 @@
     },
     {
       "path": "cux-v3/templates/TASK_CARD.md",
-      "sha256": "adbedef00516f9c90650385a6e6d766bc098f74be8ec1257fe59d83e4bae3383",
-      "size": 13142
+      "sha256": "a854db6c550c42ffe03de6c0c7035f6200cf8265cd340f0f5be6d5895873b324",
+      "size": 14415
     },
     {
       "path": "cux-v3/tools/Cux.Common.ps1",
@@ -396,8 +396,8 @@
     },
     {
       "path": "cux-v3/tools/cux_stream_guard.py",
-      "sha256": "e768c4040a14b28e8ce6837ea6265bd6d232bbe9f243cdf79124c385e984f35e",
-      "size": 36009
+      "sha256": "eb4ff79581fb1eaf0afdc0077ca3f3b782d325ab77ebf528abcbd4686d3cdf9f",
+      "size": 36685
     },
     {
       "path": "cux-v3/tools/cux_successor_observer.mjs",
@@ -706,8 +706,8 @@
     },
     {
       "path": "tests/test_cux_stream_guard.py",
-      "sha256": "afcde20c514da8a8f2f12d5bac898eef0cd5c73419a9a3fef173acf83ec15d6e",
-      "size": 32071
+      "sha256": "27576880e88ca689ce8ecf3985ecb98eec851096a453f2ff7e7816bdf7ec74af",
+      "size": 37516
     },
     {
       "path": "tests/test_cux_successor_observer.mjs",

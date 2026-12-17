@@ -237,10 +237,18 @@ def check(card, tasks_dir, stage, diff=None, now=None, *, inventory_verification
 
     if stage != "wip":
         # Facts are supplied by the caller. Missing facts are never green.
-        if (stream != "E" or stage in ("pre-install", "release")) and card.get("tracking_parity") is not True:
-            deny("CB-4", "tracking parity must be confirmed; reconcile in E")
+        if card.get("tracking_parity") is not True:
+            if stage == "plan" and stream in ("A", "B", "C") and card.get("base") == "origin/main":
+                warnings.append({"code": "CB-4_DEV_PREP_ONLY", "message": "DEV preparation only; pre-install and release remain blocked by CB-4 until tracking_parity is true"})
+            elif not (stage == "plan" and stream == "E"):
+                deny("CB-4", "tracking parity must be confirmed; reconcile in E")
         if stream == "D" and card.get("resource_incident") is not False:
             deny("CB-2", "resource incident status must be clear")
+        if stage == "plan" and stream == "D":
+            runtime, main = card.get("runtime_sha"), card.get("main_sha")
+            if card.get("rollback") is True or (isinstance(runtime, str) and isinstance(main, str)
+                                                and runtime.lower() != main.lower()):
+                deny("CB-1", "rollback must be clear and runtime SHA must match main SHA")
         if stage in ("pre-install", "release"):
             if stream in ("C", "D"):
                 runtime, main = card.get("runtime_sha"), card.get("main_sha")

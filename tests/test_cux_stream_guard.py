@@ -282,7 +282,8 @@ class StreamGuardTests(unittest.TestCase):
 
     def test_tracking_and_base(self):
         self.card["tracking_parity"] = False
-        self.assertIn("CB-4", self.codes(self.check("plan")))
+        self.assertNotIn("CB-4", self.codes(self.check("plan")))
+        self.assertEqual(self.check("plan")["warnings"][0]["code"], "CB-4_DEV_PREP_ONLY")
         self.card["stream"] = "E"
         self.assertTrue(self.check("plan")["ok"])
         self.card["base"] = "origin/develop"
@@ -304,15 +305,102 @@ class StreamGuardTests(unittest.TestCase):
         self.card["changed_files"].append("src/orders.py")
         self.assertIn("SCOPE", self.codes(self.check(diff=diff + self.diff)))
 
-    def test_tracking_parity_all_stages(self):
+    def cli_check(self, card, stage):
+        card_path, diff_path = self.tasks / "card.txt", self.tasks / "change.diff"
+        card_path.write_text(json.dumps({**card, "updated_at": datetime.now(timezone.utc).isoformat()}), encoding="utf-8")
+        diff_path.write_text(self.diff, encoding="utf-8")
+        result = subprocess.run([sys.executable, "-I", "-B", str(Path(guard.__file__)),
+                                 "--stage", stage, "--tasks-dir", str(self.tasks),
+                                 "--card", str(card_path), "--diff", str(diff_path)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.stderr, "")
+        return result.returncode, json.loads(result.stdout)
+
+    def test_tracking_parity_all_stages_cli(self):
         for stream in ("A", "B", "C", "D", "E"):
-            self.card["stream"] = stream
             for stage in ("plan", "pre-install", "release"):
-                for parity in (True, False, None):
+                for parity in (True, False, None, "missing"):
                     with self.subTest(stream=stream, stage=stage, parity=parity):
-                        self.card["tracking_parity"] = parity
-                        blocked = "CB-4" in self.codes(self.check(stage))
-                        self.assertEqual(blocked, parity is not True and not (stream == "E" and stage == "plan"))
+                        card = {**self.card, "stream": stream}
+                        if parity == "missing":
+                            card.pop("tracking_parity")
+                        else:
+                            card["tracking_parity"] = parity
+                        code, result = self.cli_check(card, stage)
+                        prep = stage == "plan" and stream in ("A", "B", "C") and parity is not True
+                        blocked = parity is not True and not (stage == "plan" and stream in ("A", "B", "C", "E"))
+                        self.assertEqual(code, int(blocked))
+                        self.assertEqual(result["ok"], not blocked)
+                        self.assertEqual("CB-4" in self.codes(result), blocked)
+                        warnings = [w for w in result["warnings"] if w["code"] == "CB-4_DEV_PREP_ONLY"]
+                        self.assertEqual(warnings, [{"code": "CB-4_DEV_PREP_ONLY", "message": "DEV preparation only; pre-install and release remain blocked by CB-4 until tracking_parity is true"}] if prep else [])
+
+    def test_parallel_prep_incidents_and_production_gates(self):
+        for stream in ("A", "B", "C"):
+            for incident in ({"rollback": True}, {"runtime_sha": "b" * 40}):
+                with self.subTest(stream=stream, incident=incident):
+                    self.card.update(stream=stream, tracking_parity=False, **incident)
+                    result = self.check("plan")
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(self.codes(result), set())
+                    self.assertEqual([w["code"] for w in result["warnings"]], ["CB-4_DEV_PREP_ONLY"])
+                    self.card.update(rollback=False, runtime_sha=self.card["main_sha"])
+        self.card.update(tracking_parity=True)
+        for stage in ("pre-install", "release"):
+            self.card.update(migrations=False, backup_verified=True)
+            for stream in ("C", "D"):
+                for incident in ({"rollback": True}, {"runtime_sha": "b" * 40}):
+                    with self.subTest(stage=stage, stream=stream, incident=incident):
+                        self.card.update(stream=stream, **incident)
+                        self.assertIn("CB-1", self.codes(self.check(stage)))
+                        self.card.update(rollback=False, runtime_sha=self.card["main_sha"])
+            for stream in ("A", "B", "C", "D", "E"):
+                with self.subTest(stage=stage, stream=stream):
+                    self.card.update(stream=stream, migrations=True, backup_verified=False)
+                    self.assertIn("CB-3", self.codes(self.check(stage)))
+        self.card.update(stream="C", migrations=False, tracking_parity=False)
+        task = {"id": "T2", "module": self.card["module"], "status": "WIP",
+                "updated_at": (self.now - timedelta(hours=25)).isoformat()}
+        (self.tasks / "task.json").write_text(json.dumps(task), encoding="utf-8")
+        result = self.check("plan")
+        self.assertIn("WIP_TTL", self.codes(result))
+        self.assertFalse(result["ok"])
+        self.assertIn("CB-4_DEV_PREP_ONLY", {w["code"] for w in result["warnings"]})
+
+    def test_plan_prep_requires_main_cli(self):
+        for stream in ("A", "B", "C"):
+            with self.subTest(stream=stream):
+                card = {**self.card, "stream": stream, "base": "origin/release/train-1", "tracking_parity": False}
+                code, result = self.cli_check(card, "plan")
+                self.assertEqual(code, 1)
+                self.assertIn("CB-4", self.codes(result))
+                self.assertFalse(result["warnings"])
+
+    def test_feature_plan_incidents_cli(self):
+        cases = (
+            ({"rollback": True}, {"CB-1"}),
+            ({"runtime_sha": "b" * 40}, {"CB-1"}),
+            ({"runtime_sha": "A" * 40}, set()),
+            ({"resource_incident": True}, {"CB-2"}),
+            ({"resource_incident": None}, {"CB-2"}),
+            ({"tracking_parity": False, "rollback": True, "resource_incident": True}, {"CB-1", "CB-2", "CB-4"}),
+        )
+        for facts, expected in cases:
+            with self.subTest(facts=facts):
+                code, result = self.cli_check({**self.card, "stream": "D", **facts}, "plan")
+                self.assertEqual(self.codes(result), expected)
+                self.assertEqual(code, int(bool(expected)))
+        card = {**self.card, "stream": "D"}
+        for field in ("rollback", "runtime_sha", "main_sha"):
+            card.pop(field)
+        code, result = self.cli_check(card, "plan")
+        self.assertEqual(code, 0)
+        self.assertNotIn("CB-1", self.codes(result))
+        for stage in ("pre-install", "release"):
+            with self.subTest(stage=stage):
+                code, result = self.cli_check(card, stage)
+                self.assertEqual(code, 1)
+                self.assertIn("CB-1", self.codes(result))
 
     def test_deploy_sha_hex_boundaries(self):
         self.card["stream"] = "A"
