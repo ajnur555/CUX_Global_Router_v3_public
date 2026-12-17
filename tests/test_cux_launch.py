@@ -279,5 +279,97 @@ class LaunchTests(unittest.TestCase):
                             launch.validate_agent_profile(name, model, effort)
 
 
+class RouteTests(unittest.TestCase):
+    def route(self, model='gpt-6.3-astra', **fields):
+        return launch.select_route(dict(main_model=model, main_effort='xhigh', **fields))
+
+    def test_code_escalation_in_both_modes(self):
+        for model, mode, repair in (
+                ('gpt-6.2-sol', 'A', 'cux_v3_sol_high_worker'),
+                ('gpt-6.3-astra', 'B', 'cux_v3_astra_high_capability_worker')):
+            with self.subTest(model=model):
+                initial = self.route(model, task='code')
+                self.assertEqual((initial['mode'], initial['profile'], initial['model_step_cap']),
+                                 (mode, 'cux_v3_luna_max_code_worker', 60))
+                for failures in (0, 1):
+                    result = self.route(model, task='code', luna_failed=True, terra_failures=failures)
+                    self.assertEqual(result['profile'], 'cux_v3_terra_high_worker')
+                result = self.route(model, task='code', luna_failed=True, terra_failures=2)
+                self.assertEqual(result['profile'], repair)
+        self.assertEqual(self.route(task='code', luna_failed=True, terra_failures=2, fallback=True)['profile'],
+                         'cux_v3_sol_high_worker')
+        self.assertEqual(self.route(task='code', direct_entry='heavy_migration', terra_effort='xhigh',
+                                    terra_failures=1)['profile'], 'cux_v3_terra_xhigh_worker')
+        with self.assertRaises(launch.RequestError):
+            self.route(task='code', terra_failures=2)
+
+    def test_audit_and_publication_routes(self):
+        for model, ordinary, budget, publisher in (
+                ('gpt-6.2-sol', 'cux_v3_sol_high_coordinator', 12, 'cux_v3_sol_max_release_worker'),
+                ('gpt-6.3-astra', 'cux_v3_astra_high_release_review', 20, 'cux_v3_astra_max_release_worker')):
+            with self.subTest(model=model):
+                result = self.route(model, task='review', audit_kind='ordinary')
+                self.assertEqual((result['profile'], result['read_budget']), (ordinary, budget))
+                for kind in ('architectural', 'security'):
+                    result = self.route(model, task='review', audit_kind=kind)
+                    self.assertEqual((result['profile'], result['read_budget']),
+                                     ('cux_v3_astra_high_release_review', 20))
+                    with self.assertRaises(launch.RequestError):
+                        self.route(model, task='review', audit_kind=kind, complexity='xhigh')
+                    result = self.route(model, task='review', audit_kind=kind, complexity='xhigh',
+                                        architecture_xhigh_approved=True)
+                    self.assertEqual(result['profile'], 'cux_v3_astra_xhigh_release_review')
+                self.assertEqual(self.route(model, task='publisher')['profile'], publisher)
+        self.assertEqual(self.route(task='publisher', fallback=True)['profile'], 'cux_v3_sol_max_release_worker')
+        with self.assertRaises(launch.RequestError):
+            self.route('gpt-6.2-sol', task='publisher', fallback=True)
+
+    def test_approval_and_runtime_requirements(self):
+        with self.assertRaises(launch.RequestError):
+            launch.select_route(dict(main_model='unknown', main_effort='xhigh', task='publisher'))
+        with self.assertRaises(launch.RequestError):
+            self.route(task='review', audit_kind='security', complexity='max')
+        with self.assertRaises(launch.RequestError):
+            self.route(task='capability', capability_effort='high')
+        self.assertEqual(self.route(task='dev_qa', terra_effort='medium')['profile'], 'cux_v3_terra_medium_worker')
+        self.assertEqual(self.route(task='coordinator')['profile'], 'cux_v3_astra_xhigh_coordinator')
+        with self.assertRaises(launch.RequestError):
+            launch.select_route(dict(main_model='gpt-6.3-astra', main_effort='persistent', task='coordinator'))
+
+    def test_selected_profile_matches_registry(self):
+        original_read = Path.read_bytes
+        for field, replacement in ((b'model = "gpt-6.3-astra"', b'model = "gpt-6.2-sol"'),
+                                   (b'model_reasoning_effort = "xhigh"', b'model_reasoning_effort = "high"')):
+            def changed_read(path):
+                content = original_read(path)
+                if path.name == 'cux_v3_astra_xhigh_coordinator.toml':
+                    self.assertIn(field, content)
+                    return content.replace(field, replacement)
+                return content
+            with self.subTest(field=field), patch.object(Path, 'read_bytes', changed_read):
+                with self.assertRaises(launch.RequestError):
+                    self.route(task='coordinator')
+
+    def test_coordinator_architect_and_max_capability(self):
+        for model, prefix in (('gpt-6.2-sol', 'sol'), ('gpt-6.3-astra', 'astra')):
+            for task in ('coordinator', 'architect'):
+                with self.subTest(model=model, task=task):
+                    self.assertEqual(self.route(model, task=task)['profile'], f'cux_v3_{prefix}_xhigh_coordinator')
+                    request = dict(main_model=model, main_effort='max', task=task)
+                    if prefix == 'astra':
+                        for fields in ({}, {'critical_approved': True}, {'base_class': 'critical'}):
+                            with self.assertRaises(launch.RequestError):
+                                launch.select_route({**request, **fields})
+                        request.update(base_class='critical', critical_approved=True)
+                    self.assertEqual(launch.select_route(request)['profile'], f'cux_v3_{prefix}_max_coordinator')
+        for model in ('gpt-6.2-sol', 'gpt-6.3-astra'):
+            with self.subTest(model=model):
+                with self.assertRaises(launch.RequestError):
+                    self.route(model, task='capability', capability_effort='max', advantage_approved=True)
+                self.assertEqual(self.route(model, task='capability', capability_effort='max',
+                                            advantage_approved=True, base_class='critical')['profile'],
+                                 'cux_v3_astra_max_capability_worker')
+
+
 if __name__ == '__main__':
     unittest.main()

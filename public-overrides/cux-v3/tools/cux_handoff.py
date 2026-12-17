@@ -17,6 +17,7 @@ import re
 import sqlite3
 import sys
 import time
+import tomllib
 from urllib.parse import quote
 import uuid
 
@@ -31,6 +32,7 @@ _CORRELATION_OPERATION = "CUX_ROTATION_OPERATION_ID="
 _CREATE_RECONCILE_DELAY_MS = 15_000
 _CREATE_LOCK_TTL_SECONDS = 240
 _CREATE_LOCK_FIELDS = {"source_thread_id", "operation_id", "owner_thread_id", "acquired_at", "ttl_seconds"}
+_SUCCESSOR_MODELS = {"gpt-6.2-sol", "gpt-6.3-astra"}
 _SECRET_MARKERS = re.compile(
     r"(?i)(?:-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|"
     r"\b(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|token|password|passwd|secret)\s*[:=]|"
@@ -52,6 +54,7 @@ _SUCCESSOR_ACCESS_PREFLIGHT_FIELDS = {
     "continuation_evidence_ref",
 }
 _PREPARE_FIELDS = _COMMON | {
+    "successor_thinking",
     "project_id", "source_title", "goal", "status", "active_dev_assignments",
     "evidence_hashes", "next_action", "user_constraints", "non_goals",
     "exact_checkout", "changed_files", "dirty_state", "clean_checkpoint",
@@ -59,10 +62,11 @@ _PREPARE_FIELDS = _COMMON | {
     *_DRAIN_FIELDS,
     "project_connection", "canonical_direction", "project_readback_confirmed", "project_readback_ref",
 }
-_OPTIONAL_FIELDS = {"transferred_waits", "successor_access_preflight"}
+_OPTIONAL_FIELDS = {"transferred_waits", "successor_access_preflight", "successor_thinking"}
 _OPTIONAL_TRANSITION_FIELDS = {
+    "successor_profile": {"successor_thinking"},
     "accept_ownership": {"operation_id"},
-    "mark_pending_creation": {"native_identity"},
+    "mark_pending_creation": {"native_identity", "successor_profile"},
     "mark_creation_unknown": {"operation_id"},
     "record_created": {"operation_id", "reconciliation_ref"},
     "reconcile_creation": {"cwd_migration", "archived_project_proof"},
@@ -70,8 +74,9 @@ _OPTIONAL_TRANSITION_FIELDS = {
 }
 _EXTERNAL_WAIT_TARGETS = {"another chat", "server", "provider", "human"}
 _TRANSITIONS = {
+    "successor_profile": _COMMON | {"successor_thinking"},
     "refresh_checkpoint": _PREPARE_FIELDS,
-    "mark_pending_creation": _COMMON | _DRAIN_GATE_FIELDS | {"successor_access_preflight", "native_identity"},
+    "mark_pending_creation": _COMMON | _DRAIN_GATE_FIELDS | {"successor_access_preflight", "native_identity", "successor_profile"},
     "release_ownership": _COMMON | _DRAIN_GATE_FIELDS | {"checkpoint_sha256", "successor_thread_id", "project_id"},
     "accept_ownership": _COMMON | {"successor_thread_id", "project_id", "release_id", "handoff_sha256", "operation_id"},
     "mark_creation_unknown": _COMMON | {"operation_id"},
@@ -1019,6 +1024,23 @@ def _same_windows_path(left: str, right: str) -> bool:
 def _codex_data_root() -> Path:
     configured = os.environ.get("CODEX_HOME")
     return Path(configured).expanduser() if configured else Path.home() / ".codex"
+
+
+def _successor_profile(thinking: object = None) -> dict:
+    """Read only the root model settings; an explicit effort is a user selection."""
+    if thinking is not None and thinking not in ("xhigh", "max"):
+        raise HandoffError("successor_thinking must be xhigh or max")
+    try:
+        with (_codex_data_root() / "config.toml").open(encoding="utf-8-sig") as stream:
+            settings = tomllib.loads(stream.read())
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+        raise HandoffError("cannot read root model settings from config.toml") from exc
+    model = settings.get("model")
+    if not isinstance(model, str) or model not in _SUCCESSOR_MODELS:
+        raise HandoffError("config.toml must select gpt-6.2-sol or gpt-6.3-astra")
+    return {"successor_model": model, "successor_thinking": thinking or (
+        "max" if settings.get("model_reasoning_effort") == "max" else "xhigh"
+    )}
 
 
 def _scan_local_creation_evidence(
@@ -2989,6 +3011,9 @@ def _handoff_markdown(data: dict) -> str:
         section("Completed work and results", data["completed_work"]),
         section("Unstarted backlog", data["unstarted_backlog"]),
     ]
+    if data.get("successor_profile"):
+        profile = data["successor_profile"]
+        fields.append(f"## Successor model\n{profile['successor_model']} / {profile['successor_thinking']}")
     if data.get("transferred_waits"):
         waits = [
             f"item: {wait['item']} | waiting_on: {wait['waiting_on']} | evidence_ref: {wait['evidence_ref']} | next_step: {wait['next_step']}"
@@ -3178,6 +3203,10 @@ def _check_request(request: object) -> tuple[dict, str]:
         "project_readback_confirmed": readback,
         "project_readback_ref": readback_ref,
     }
+    if "successor_thinking" in request:
+        if request["successor_thinking"] not in ("xhigh", "max"):
+            raise HandoffError("successor_thinking must be xhigh or max")
+        normalized["successor_thinking"] = request["successor_thinking"]
     _validate_wait_classifications(normalized)
     _handoff_markdown(normalized)
     return normalized, action
@@ -3187,6 +3216,8 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
     """Execute one lifecycle operation. ``root_override`` is test-only."""
     data, action = _check_request(request)
     source_id = data["source_thread_id"]
+    if action == "successor_profile":
+        return _successor_profile(data.get("successor_thinking"))
     if action == "bootstrap_status":
         if _current_thread_id() != data["successor_thread_id"]:
             raise HandoffError("actual runtime thread ID does not match the requested successor")
@@ -3242,6 +3273,19 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
         if action in {"prepare", "refresh_checkpoint"}:
             if _current_thread_id() != source_id:
                 raise HandoffError("actual runtime thread ID does not match the source checkpoint")
+            existing_receipt = _read_receipt(receipt_path) if receipt_path.is_file() else None
+            previous_profile = (existing_receipt or {}).get("successor_profile")
+            override = data.get("successor_thinking", (existing_receipt or {}).get("successor_thinking_override"))
+            if existing_receipt and (existing_receipt.get("state") != "prepared" or
+                                     (existing_receipt.get("creation_attempt", 0) and previous_profile)):
+                # A started operation keeps its original pair, including legacy receipts without one.
+                if "successor_thinking" in data and data["successor_thinking"] != (previous_profile or {}).get("successor_thinking"):
+                    raise HandoffError("cannot change the successor model of a started operation")
+                profile = previous_profile
+            else:
+                profile = _successor_profile(override)
+            if profile:
+                data["successor_profile"] = profile
             body = _handoff_markdown(data)
             digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
             if action == "refresh_checkpoint":
@@ -3280,6 +3324,9 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                     drain_snapshot=_drain_snapshot(data),
                     checkpoint_revisions=revisions,
                 )
+                if profile:
+                    receipt["successor_profile"] = profile
+                    receipt["successor_thinking_override"] = override
                 if state == "prepared" and int(receipt.get("creation_attempt", 0)) == 0:
                     receipt["operation_id"] = str(uuid.uuid5(uuid.UUID(source_id), digest))
                 _atomic_json(receipt_path, receipt)
@@ -3297,6 +3344,8 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 "source_thread_id": source_id,
                 "project_id": data["project_id"],
                 "successor_title": data["successor_title"],
+                "successor_profile": profile,
+                "successor_thinking_override": override,
                 "native_identity": None,
                 "project_connection": data["project_connection"],
                 "canonical_direction": data["canonical_direction"] or None,
@@ -3351,6 +3400,13 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 raise HandoffError("actual runtime thread ID does not match the source checkpoint")
             if receipt.get("schema_version") != 2 or not isinstance(receipt.get("drain_snapshot"), dict):
                 raise HandoffError("legacy or incomplete checkpoint cannot pass the started-work drain gate")
+            profile = receipt.get("successor_profile")
+            if not isinstance(profile, dict):
+                raise HandoffError("checkpoint has no successor profile; refresh before creating")
+            if "successor_profile" in data and data["successor_profile"] != profile:
+                raise HandoffError("requested successor profile differs from the checkpoint")
+            if not receipt.get("creation_attempt") and _successor_profile(receipt.get("successor_thinking_override")) != profile:
+                raise HandoffError("config.toml successor profile changed; refresh the checkpoint before creating")
             access_preflight = None
             if receipt.get("project_connection") == "connected":
                 if "successor_access_preflight" not in data:
@@ -3460,6 +3516,7 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             attempts.append({
                 "creation_attempt": attempt_number,
                 "operation_id": operation_id,
+                "successor_profile": profile,
                 "started_at_epoch_ms": started_at,
                 "unknown_at_epoch_ms": None,
                 "result": "pending",

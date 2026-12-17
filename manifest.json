@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-17T11:54:57+03:00",
+  "generated_at": "2026-12-17T18:12:46+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -16,8 +16,8 @@
     },
     {
       "path": "AGENTS.md",
-      "sha256": "3e2fd2272f2688f4778edc92d04ce4c2f2a9652ab32b2b5fc77f9770812c9832",
-      "size": 11217
+      "sha256": "5474b791b54db8999271ff77386d566991f849c0544627e67bb7aa7c7ca3721b",
+      "size": 11435
     },
     {
       "path": "INSTALL.md",
@@ -101,8 +101,8 @@
     },
     {
       "path": "agents/cux_v3_astra_xhigh_coordinator.toml",
-      "sha256": "bd07ed8ee1606af29316ad214cf7f5b01057da661d9a8d905b7de213a4f56596",
-      "size": 3025
+      "sha256": "ec8005523ed525ca6eb1a04320ba26f6ed6563f0f75ac64f99dd4f58dd2fc123",
+      "size": 3013
     },
     {
       "path": "agents/cux_v3_astra_xhigh_release_review.toml",
@@ -131,13 +131,13 @@
     },
     {
       "path": "agents/cux_v3_sol_high_coordinator.toml",
-      "sha256": "3134a542d6362c6ba9fc74c0e270334429718449c1310b66894b577394bdc5d8",
-      "size": 5012
+      "sha256": "2cd53334939e00d6a4581a3cb9098d07b3c91c52c500bc222747460abf84ca2a",
+      "size": 4952
     },
     {
       "path": "agents/cux_v3_sol_high_worker.toml",
-      "sha256": "331ab51aefa42a3ab02cda6adaaf9bd16a51782a86dd5e1306d5756b01064d46",
-      "size": 3380
+      "sha256": "bf4d1073fa26bd2a69c645557404d8ca9321b4d0daa356553ab4a56eb8bd18a3",
+      "size": 3361
     },
     {
       "path": "agents/cux_v3_sol_max_coordinator.toml",
@@ -146,23 +146,23 @@
     },
     {
       "path": "agents/cux_v3_sol_max_release_worker.toml",
-      "sha256": "81025410299ac163de9e8c314b994fd82b08c2c59bd09a1faacbf1aa2ca91c37",
-      "size": 3701
+      "sha256": "aed95adf99b5ee71fd7d3171ee2ca0b7d2302c26f40f2518f6a49543680d0dfb",
+      "size": 3712
     },
     {
       "path": "agents/cux_v3_sol_medium_coordinator.toml",
-      "sha256": "d2a08dec04f68ac1d7b88dcdf4d74be9d7030ce7dd8519280517c60e64a97054",
-      "size": 2625
+      "sha256": "19ca1dece1b9729e089acbdb5ad9ead652278e5d89429e6ce8edffaf985a6932",
+      "size": 2503
     },
     {
       "path": "agents/cux_v3_sol_xhigh_coordinator.toml",
-      "sha256": "1078213edfb38965bb6eb11276ec25eb9c466d9530d12f5b2d476ea7e8ec96dd",
-      "size": 5015
+      "sha256": "ad61d4d6970b92a30ff23b8c731aa03bfd665a7f441d97c7f17698b5601052a5",
+      "size": 4955
     },
     {
       "path": "agents/cux_v3_terra_high_worker.toml",
-      "sha256": "97a60ab0622534d47ea5f3a5a2ee61475572d99450cfedcc2b6cb51df2866f31",
-      "size": 3576
+      "sha256": "73df7eef988680eddd14c0f98b1109699c75bedb1d221a58b0bcde450592ff12",
+      "size": 3664
     },
     {
       "path": "agents/cux_v3_terra_medium_worker.toml",
@@ -171,13 +171,13 @@
     },
     {
       "path": "agents/cux_v3_terra_xhigh_worker.toml",
-      "sha256": "cc4ce1d611c9f52488815d666c6550c9271645c7a552b0380f68032d23264adc",
-      "size": 3553
+      "sha256": "6d2f6f390e73ad6a138b81ace35f4b478899e164a0d3d798538685e5e9aea8cb",
+      "size": 3641
     },
     {
       "path": "cux-v3/policies/ADAPTIVE_ROUTING.md",
-      "sha256": "31375b050978aa7de038a8f35d13bb3308bf4172e49dffe66b9104b532c9648a",
-      "size": 4598
+      "sha256": "be7c3f5122a9bf395317644dc8134ab101e6197b260c6c818a117a1ae0555ac9",
+      "size": 4690
     },
     {
       "path": "cux-v3/policies/ANTIGRAVITY.md",
@@ -186,8 +186,8 @@
     },
     {
       "path": "cux-v3/policies/AUDITS.md",
-      "sha256": "5dc8a16f5f40b532c5188642d75332d0a2bc7614534e6bf002e9b4b23fe6965e",
-      "size": 16267
+      "sha256": "72f3a122d73dbba50ac4b06df395a525e8a5dad25a242928ff77e69702ede032",
+      "size": 16305
     },
     {
       "path": "cux-v3/policies/BLOCKERS_AND_ESCALATION.md",
@@ -206,8 +206,8 @@
     },
     {
       "path": "cux-v3/policies/EFFICIENCY.md",
-      "sha256": "ef44be6d7be1edfe542406938cd5f5d7ef510ee85bb27349c7d0a13a397bf9a5",
-      "size": 44574
+      "sha256": "fae60fc93c764f04e56b2a93c42eb9df24d0ac2ec02319382ec7d72008b212c7",
+      "size": 44706
     },
     {
       "path": "cux-v3/policies/EXECUTION_APPROVALS.md",
@@ -221,8 +221,8 @@
     },
     {
       "path": "cux-v3/policies/GITHUB_RELEASE.md",
-      "sha256": "85b70549c091a975ee3d6c46968768114cfec77182a6db886f3bb2cf0304fb00",
-      "size": 31059
+      "sha256": "a5e7be9bba5e53c22138f023be86deeee274694e29d57e50492f46fff7883388",
+      "size": 30901
     },
     {
       "path": "cux-v3/policies/MEDIA_AND_BLENDER.md",
@@ -236,8 +236,8 @@
     },
     {
       "path": "cux-v3/policies/PROCESS_LIFECYCLE.md",
-      "sha256": "8dc8710272803831a29445bf3e9b00fe5736ca0f688a73ae0cd04e282a47f142",
-      "size": 65442
+      "sha256": "3a42252c3aebb8e99c8a6dbb4f4b5eb7ef2b52274bf6d8338c5ad045a29fb194",
+      "size": 66701
     },
     {
       "path": "cux-v3/policies/QUALITY_LOG.md",
@@ -246,8 +246,8 @@
     },
     {
       "path": "cux-v3/policies/ROUTING.md",
-      "sha256": "db0b68bc1eeae6ee596397070c1cfe19338178f4afe6a75c9fe9e1aca5ee3ba1",
-      "size": 70071
+      "sha256": "700282bc5516291fa91054bb757c935361972f858710d22f8f8707beb73dcc6e",
+      "size": 72072
     },
     {
       "path": "cux-v3/policies/TASK_SEPARATION.md",
@@ -266,8 +266,8 @@
     },
     {
       "path": "cux-v3/registry.json",
-      "sha256": "149fba7dbab437b2280c5a407adeb2af8fa6008e5912d28a945ae972fb9ba6c2",
-      "size": 27820
+      "sha256": "f9a9d2399019c98e3b637d431081c8415e43da35053060214e7617c053f5d18a",
+      "size": 28821
     },
     {
       "path": "cux-v3/schemas/antigravity-route.schema.json",
@@ -351,8 +351,8 @@
     },
     {
       "path": "cux-v3/tools/cux_handoff.py",
-      "sha256": "856c12391a82cf748ec772d9d7bc814d65745b128402fc6c57c4bb1044c1fd32",
-      "size": 212631
+      "sha256": "85623953f57870e17b0af51e08a23c15c4652507f93a0ce925d58a5676ea09aa",
+      "size": 216314
     },
     {
       "path": "cux-v3/tools/cux_inventory.py",
@@ -361,8 +361,8 @@
     },
     {
       "path": "cux-v3/tools/cux_launch.py",
-      "sha256": "f4075509a2edc88a32d15f3b7c65868058ab2139f85eecb9dec31d565ea8bfb4",
-      "size": 11581
+      "sha256": "dcad6e9a3cadb065070f4c4d7990e8aa5d8023b3d975b8496c505b47d397201b",
+      "size": 19434
     },
     {
       "path": "cux-v3/tools/cux_macos_fs.py",
@@ -376,8 +376,8 @@
     },
     {
       "path": "cux-v3/tools/cux_packet.py",
-      "sha256": "a469dbcdb96303b25684f1c967755c5b3231de9efcf3702b4816e9cc94b3c193",
-      "size": 13979
+      "sha256": "7bb19d40ae4626f744d8c61d8d67ec290fc72eb979ee9c774a611cafdd482fe6",
+      "size": 14217
     },
     {
       "path": "cux-v3/tools/cux_prompt_hook.py",
@@ -441,8 +441,8 @@
     },
     {
       "path": "developer-instructions.txt",
-      "sha256": "dc61a426c39db17568d3bbd38fecf087167bd3e43e5c1c9f52938a050406863b",
-      "size": 8336
+      "sha256": "c7194c95da6cd2a739cdebe1b79321f6549933c77dde20adfd38d28461f68c41",
+      "size": 8581
     },
     {
       "path": "portable-skills/antigravity-route/SKILL.md",
@@ -546,8 +546,8 @@
     },
     {
       "path": "scripts/verify.ps1",
-      "sha256": "fdf99bd057a7c16a946fec8332c679c69ad1bf6722c31660077bb1da423fdba0",
-      "size": 31141
+      "sha256": "5ff2a3d3df7491655481cf2aa0a990ac2abf5d42f7ca474461bdc67a726cb99a",
+      "size": 31246
     },
     {
       "path": "shared-state/README.md",
@@ -576,8 +576,8 @@
     },
     {
       "path": "tests/check-routing-v2.py",
-      "sha256": "4f6142dec0231099b9a2fa44a5a8604a3970dce97192f8073518c3a628ef86c2",
-      "size": 42092
+      "sha256": "53e96544f5bd4e4e937c87b9fbf08616d60713b9a386702ef7eaaab83f3f421e",
+      "size": 42689
     },
     {
       "path": "tests/fixtures/AGENTS.md",
@@ -666,18 +666,18 @@
     },
     {
       "path": "tests/test_cux_handoff.py",
-      "sha256": "a1c533fb9eb7bab580d8ac26cbf1e94d33bf02ca3e8fa2cb2d642a0be513a04d",
-      "size": 170341
+      "sha256": "8c492917479a50ef866ae1a0ddc2538a2211901f2c30af16caf5f0202f21b9cd",
+      "size": 175417
     },
     {
       "path": "tests/test_cux_launch.py",
-      "sha256": "edd40e3332af22ba83030b7facc67d21aca055106ddc518be7b37358322e83d8",
-      "size": 17746
+      "sha256": "d438f54f2a5b7e28d81c1813f12676140932cf748a9b0a0f5ec508c1ff570c8b",
+      "size": 23999
     },
     {
       "path": "tests/test_cux_macos.py",
-      "sha256": "434db5f940737ccf994890d4bae0a9aeb9b1a4077659ff809bc54ed461977194",
-      "size": 12784
+      "sha256": "0f9229117a029283c972c217464d06c9112b3a2b55867756b23436c269dbe993",
+      "size": 12998
     },
     {
       "path": "tests/test_cux_native_epoch.py",
@@ -686,8 +686,8 @@
     },
     {
       "path": "tests/test_cux_packet.py",
-      "sha256": "d5b8fc602915d39f108028a2d2cb3b67050b2159b3a8ee5dc71b4a23fa18bff9",
-      "size": 13186
+      "sha256": "8885407faccc431809bed9b0c6b81ed51f9f962e0dd0292f6fe809d08a8142a0",
+      "size": 13520
     },
     {
       "path": "tests/test_cux_prompt_hook.py",

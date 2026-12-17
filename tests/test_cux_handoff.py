@@ -230,6 +230,11 @@ class HandoffTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.base = Path(self.temp.name)
+        profile_patch = patch.object(handoff, "_successor_profile", side_effect=lambda thinking=None: {
+            "successor_model": "gpt-6.3-astra", "successor_thinking": thinking or "xhigh",
+        })
+        profile_patch.start()
+        self.addCleanup(profile_patch.stop)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -3087,6 +3092,92 @@ class HandoffTests(unittest.TestCase):
                 successor_title=SUCCESSOR_TITLE, started_at_epoch_ms=started_at,
             )
         self.assertIn("88888888-8888-4888-8888-888888888888", ambiguous["ambiguous_thread_ids"])
+
+
+class SuccessorProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.base = Path(self.temp.name)
+        root_patch = patch.object(handoff, "_codex_data_root", return_value=self.base)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
+        self.addCleanup(self.temp.cleanup)
+        runtime = patch.dict(os.environ, {"CODEX_THREAD_ID": SOURCE})
+        runtime.start()
+        self.addCleanup(runtime.stop)
+
+    def configure(self, model, effort="xhigh"):
+        (self.base / "config.toml").write_text(
+            f'model = "{model}"\nmodel_reasoning_effort = "{effort}"\n[profiles.other]\n'
+            'model = "ignored"\n', encoding="utf-8",
+        )
+
+    def call(self, request):
+        return handoff.handle(request, root_override=self.base / "handoffs")
+
+    def test_selects_root_model_and_explicit_max_in_both_directions(self):
+        for model in ("gpt-6.2-sol", "gpt-6.3-astra"):
+            self.configure(model)
+            self.assertEqual(self.call(transition("successor_profile")), {
+                "successor_model": model, "successor_thinking": "xhigh",
+            })
+            self.assertEqual(self.call(transition("successor_profile", successor_thinking="max"))["successor_thinking"], "max")
+            self.configure(model, "max")
+            self.assertEqual(self.call(transition("successor_profile"))["successor_thinking"], "max")
+        self.configure("unsupported")
+        with self.assertRaises(handoff.HandoffError):
+            self.call(transition("successor_profile"))
+
+    def test_profile_is_read_only_and_toml_multiline_values_are_not_settings(self):
+        config = self.base / "config.toml"
+        config.write_text('note = """\nmodel = "gpt-6.2-sol"\n[not.a.table]\n"""\n'
+                          'model = "gpt-6.3-astra"\n', encoding="utf-8")
+        original = config.read_bytes()
+        self.assertEqual(self.call(transition("successor_profile", successor_thinking="max")), {
+            "successor_model": "gpt-6.3-astra", "successor_thinking": "max",
+        })
+        self.assertEqual(config.read_bytes(), original)
+        self.assertFalse((self.base / "handoffs").exists())
+        config.write_text('model = "gpt-6.2-sol"\nmodel = "gpt-6.3-astra"\n', encoding="utf-8")
+        with self.assertRaises(handoff.HandoffError):
+            self.call(transition("successor_profile"))
+
+    def test_prepare_explicit_max_is_preserved_in_pending(self):
+        self.configure("gpt-6.2-sol")
+        prepared = self.call(prepare_request(successor_thinking="max"))
+        profile = prepared["receipt"]["successor_profile"]
+        self.assertEqual(profile, {"successor_model": "gpt-6.2-sol", "successor_thinking": "max"})
+        pending = self.call(drained_transition("mark_pending_creation", successor_profile=profile))
+        self.assertEqual(pending["receipt"]["successor_profile"], profile)
+
+    def test_prepared_receipt_without_profile_can_be_refreshed(self):
+        self.configure("gpt-6.2-sol")
+        self.call(prepare_request())
+        path = self.base / "handoffs" / SOURCE / "CREATION-RECEIPT.json"
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        receipt.pop("successor_profile")
+        receipt.pop("successor_thinking_override")
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+        self.assertEqual(self.call(transition("status"))["status"], "prepared")
+        refreshed = self.call(prepare_request(action="refresh_checkpoint"))
+        self.assertEqual(refreshed["receipt"]["successor_profile"]["successor_model"], "gpt-6.2-sol")
+
+    def test_config_change_requires_refresh_and_pending_keeps_original_pair(self):
+        self.configure("gpt-6.2-sol")
+        prepared = self.call(prepare_request())
+        self.assertIn("gpt-6.2-sol / xhigh", (self.base / "handoffs" / SOURCE / "HANDOFF.md").read_text(encoding="utf-8"))
+        self.configure("gpt-6.3-astra", "max")
+        with self.assertRaisesRegex(handoff.HandoffError, "profile changed"):
+            self.call(drained_transition("mark_pending_creation"))
+        self.call(prepare_request(action="refresh_checkpoint"))
+        profile = self.call(transition("successor_profile"))
+        with self.assertRaisesRegex(handoff.HandoffError, "differs"):
+            self.call(drained_transition("mark_pending_creation", successor_profile=prepared["receipt"]["successor_profile"]))
+        pending = self.call(drained_transition("mark_pending_creation", successor_profile=profile))
+        self.configure("gpt-6.2-sol")
+        status = self.call(transition("status"))
+        self.assertEqual(status["receipt"]["successor_profile"], profile)
+        self.assertEqual(pending["receipt"]["creation_attempts"][0]["successor_profile"], profile)
 
 
 if __name__ == "__main__":

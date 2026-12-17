@@ -25,19 +25,13 @@
     "cux_v3_sol_high_coordinator": {
       "model": "gpt-6.2-sol",
       "effort": "high",
-      "capabilities": [
-        "coordination"
-      ],
+      "capabilities": ["coordination", "narrow_code_repair", "independent_audit"],
       "availability": "host_schema_confirmed"
     },
     "cux_v3_sol_xhigh_coordinator": {
       "model": "gpt-6.2-sol",
       "effort": "xhigh",
-      "capabilities": [
-        "narrow_code_repair",
-        "independent_audit",
-        "explicit_human_replacement_coordination"
-      ],
+      "capabilities": ["narrow_code_repair", "independent_audit", "explicit_human_replacement_coordination"],
       "availability": "host_schema_confirmed_pending_profile_smoke"
     },
     "cux_v3_sol_max_coordinator": {
@@ -569,6 +563,22 @@
     "conflict_action": "stop_and_manual_reconcile"
   },
   "routing_policy": {
+    "main_routes": {
+      "gpt-6.2-sol": {
+        "mode": "A",
+        "repair_high": "cux_v3_sol_high_worker", "repair_xhigh": "cux_v3_sol_xhigh_coordinator",
+        "review_ordinary_high": "cux_v3_sol_high_coordinator", "review_ordinary_xhigh": "cux_v3_sol_xhigh_coordinator",
+        "review_arch_high": "cux_v3_astra_high_release_review", "review_arch_xhigh": "cux_v3_astra_xhigh_release_review",
+        "publisher": "cux_v3_sol_max_release_worker"
+      },
+      "gpt-6.3-astra": {
+        "mode": "B",
+        "repair_high": "cux_v3_astra_high_capability_worker", "repair_xhigh": "cux_v3_astra_xhigh_capability_worker",
+        "review_ordinary_high": "cux_v3_astra_high_release_review", "review_ordinary_xhigh": "cux_v3_astra_xhigh_release_review",
+        "review_arch_high": "cux_v3_astra_high_release_review", "review_arch_xhigh": "cux_v3_astra_xhigh_release_review",
+        "publisher": "cux_v3_astra_max_release_worker", "publisher_reserve": "cux_v3_sol_max_release_worker"
+      }
+    },
     "mode": "enabled_all_projects",
     "external_route_order": [],
     "external_routes_require_current_task_authorization": true,

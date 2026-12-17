@@ -127,6 +127,16 @@ assert publisher['model'] == registry['profiles'][publisher['name']]['model'] ==
 assert publisher['model_reasoning_effort'] == registry['profiles'][publisher['name']]['effort'] == 'max'
 assert sol_publisher['model'] == registry['profiles'][sol_publisher['name']]['model'] == 'gpt-6.2-sol'
 assert sol_publisher['model_reasoning_effort'] == registry['profiles'][sol_publisher['name']]['effort'] == 'max'
+modes = registry['routing_policy']['main_routes']
+sol, astra = modes['gpt-6.2-sol'], modes['gpt-6.3-astra']
+assert sol['mode'] == 'A' and astra['mode'] == 'B'
+assert sol['publisher'] == sol_publisher['name'] and 'publisher_reserve' not in sol
+assert astra['publisher'] == publisher['name'] and astra['publisher_reserve'] == sol['publisher']
+for level in ('high', 'xhigh'):
+    assert sol['repair_' + level].startswith('cux_v3_sol_' + level)
+    assert astra['repair_' + level] == f'cux_v3_astra_{level}_capability_worker'
+    assert sol['review_ordinary_' + level] == f'cux_v3_sol_{level}_coordinator'
+    assert sol['review_arch_' + level] == astra['review_arch_' + level] == astra['review_ordinary_' + level] == f'cux_v3_astra_{level}_release_review'
 release = registry['routing_policy']['github_release']
 assert registry['routing_policy']['coordination_default'] == 'gpt-6.3-astra'
 assert registry['routing_policy']['coordination_default_effort'] == 'xhigh'
@@ -282,11 +292,11 @@ for effort in ('high', 'xhigh'):
     assert 'Ordinary local/standard code defaults to Luna Max' in instruction, name
     after_luna, direct = instruction.split('AFTER_LUNA: ', 1)[1].split('DIRECT_TERRA: ', 1)
     assert 'after a failed Luna attempt, perform the initial exact-scope implementation and one focused repair using compact diff/error/test evidence' in after_luna, name
-    assert 'Only after both failed Terra attempts may Sol High/XHigh receive the narrow unresolved nontrivial architectural/logical defect' in after_luna, name
+    assert 'Only after both failed Terra attempts may Sol High/XHigh in A or Astra High/XHigh in B (Sol reserve) receive the narrow unresolved nontrivial architectural/logical defect' in after_luna, name
     for scope in ('heavy cross-module migrations >5 related files', 'complex external API integration', 'deep contract-changing refactor'):
         assert scope in direct, (name, scope)
     assert 'A direct code route gets one initial attempt plus one same-profile repair' in direct, name
-    assert 'only the second failure may escalate the narrow nontrivial defect to Sol High/XHigh' in direct, name
+    assert 'only the second failure may escalate the narrow nontrivial defect to Sol High/XHigh in A or Astra High/XHigh in B (Sol reserve)' in direct, name
     assert 'Do not switch Terra effort to retry' in direct, name
     for stale in ('Выполняй назначенную многофайловую реализацию', 'Если первая итерация Terra', 'Исполняй только назначенную реализацию/интеграцию/миграцию/repair'):
         assert stale not in instruction, (name, stale)
@@ -307,7 +317,7 @@ for requirement in ('ready goal/changed diff/invariants/tests-readbacks packet',
 for requirement in ('explicit human replacement permission', 'complete state handoff', 'explicit prior-owner release', 'sole ownership with no overlap'):
     assert requirement in coordinator_role, requirement
 assert 'The profile name grants no coordinator ownership' in xhigh_instruction
-assert 'Ordinary main and Coordinator default to GPT-6.3 Astra XHigh' in xhigh_instruction
+assert 'Main and Coordinator follow actual runtime (A: GPT-6.2 Sol, B: GPT-6.3 Astra)' in xhigh_instruction
 assert 'Ты единственный persistent coordinator' not in xhigh_instruction
 assert registry['profiles'][sol_xhigh['name']]['capabilities'] == ['narrow_code_repair', 'independent_audit', 'explicit_human_replacement_coordination']
 for rel in ('AGENTS.md', 'AGENTS.override.md', 'developer-instructions.txt', 'cux-v3/policies/EFFICIENCY.md', 'cux-v3/policies/ROUTING.md'):
@@ -412,12 +422,12 @@ for requirements in (
 ):
     assert all(value in simplicity for value in requirements), requirements
 coordinator_route = next(line for line in coordinator.splitlines() if line.startswith('2. Для роли'))
-assert '`gpt-6.3-astra`/`xhigh` по умолчанию' in main_route
+assert 'A — `gpt-6.2-sol`' in main_route and 'B — `gpt-6.3-astra`' in main_route
 assert '`gpt-6.2-sol`/`xhigh|max`' in main_route
 assert '`gpt-6.3-astra`/`max|persistent`' in main_route
 assert 'выбранной пользователем' in main_route and 'actual runtime' in main_route
-assert '`gpt-6.3-astra`/`xhigh` — по умолчанию' in coordinator_route
-assert all(value in coordinator_route for value in ('`gpt-6.2-sol`/`xhigh|max`', '`gpt-6.3-astra`/`max|persistent`', 'Выбранную пользователем', 'runtime metadata'))
+assert 'режим A или B' in coordinator_route and 'config.toml' in coordinator_route
+assert all(value in coordinator_route for value in ('xhigh', 'max', 'Выбранную пользователем', 'runtime metadata'))
 delegation = next(line for line in routing.splitlines() if '`cux_v3_astra_persistent_coordinator`' in line)
 assert 'Отдельный субагент `cux_v3_astra_persistent_coordinator` запускается только при обоснованной длительной сложной работе и отдельном явном согласовании.' in delegation
 for field in (
@@ -467,15 +477,15 @@ for policy_name, policy_text, marker, requirements in (
         assert requirement in paragraphs[0], (policy_name, requirement)
 rotation = process.split('## Автоматическая ротация длинного main', 1)[1]
 selection = next(line for line in rotation.splitlines() if line.startswith('5. После drain'))
-assert '`gpt-6.3-astra`/`xhigh` по умолчанию' in selection
-assert all(value in selection for value in ('`gpt-6.2-sol`/`xhigh`', '`gpt-6.3-astra`/`xhigh`', '/`max`', '/`persistent`', 'прямому выбору пользователя', 'actual runtime'))
-gate = selection.split('Для `gpt-6.3-astra`/`persistent`', 1)[1].split('После проверки возможностей', 1)[0]
-assert all(value in gate for value in ('до `mark_pending_creation` и `create_thread`', 'нативную поддержку', 'top-level `thinking: "persistent"`', 'пока значения нет в enum', 'rotation_pending', 'владение у исходного чата'))
+assert all(value in selection for value in ('successor_profile', 'config.toml', 'gpt-6.2-sol', 'gpt-6.3-astra',
+    'xhigh', 'max', 'прямому выбору пользователя', 'actual runtime', 'rotation_pending', 'владение у исходного чата',
+    'Координатора', 'Архитектора', 'mark_pending_creation'))
 create = next(line for line in rotation.splitlines() if 'В `create_thread` передай' in line)
 sol, astra = create.split('либо', 1)
-assert 'точную унаследованную пару на верхнем уровне' in sol
+assert all(value in sol for value in ('successor_model', 'successor_thinking', 'на верхнем уровне'))
 assert all(value in sol for value in ('model: "gpt-6.2-sol"', 'thinking: "xhigh"', '"max"'))
-assert all(value in astra for value in ('model: "gpt-6.3-astra"', 'thinking: "xhigh"', '"max"', '"persistent"'))
+assert all(value in astra for value in ('model: "gpt-6.3-astra"', 'thinking: "xhigh"', '"max"'))
+assert '"persistent"' not in create and 'не создавай дубликат' in create
 readback = rotation.split('До durable `release_ownership`', 1)[1].splitlines()[0]
 assert all(value in readback for value in ('actual runtime metadata', '`model`/`thinking`', 'rotation_pending', 'владение у исходного чата'))
 

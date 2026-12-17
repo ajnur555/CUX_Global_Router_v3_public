@@ -30,11 +30,14 @@ def digest(path):
 
 def reviewer_budget(packet):
     """Validate a bounded human-authorized extension, not human authority itself."""
-    budget = packet.get('read_budget', 20)
+    sol_profiles = ('cux_v3_sol_high_coordinator', 'cux_v3_sol_xhigh_coordinator',
+                    'cux_v3_sol_high_worker')
+    default_cap = 12 if packet.get('reviewer_profile') in sol_profiles else 20
+    budget = packet.get('read_budget', default_cap)
     extension = packet.get('read_budget_extension')
     if extension is None:
-        if type(budget) is not int or not 1 <= budget <= 20:
-            raise PacketError('review read budget must be 1..20 without an extension')
+        if type(budget) is not int or not 1 <= budget <= default_cap:
+            raise PacketError(f'review read budget must be 1..{default_cap} without an extension')
         return budget, None
     if packet.get('role') != 'reviewer' or type(budget) is not int or budget != 21:
         raise PacketError('extension permits only reviewer read 21')

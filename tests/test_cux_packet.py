@@ -32,6 +32,14 @@ class PacketTests(unittest.TestCase):
         self.path.write_text(json.dumps(self.data))
         return p.validate_packet(self.path)
 
+    def test_sol_reviewer_budget_is_twelve(self):
+        self.data['reviewer_profile'] = 'cux_v3_sol_high_coordinator'
+        self.data.pop('read_budget')
+        self.assertEqual(p.reviewer_budget(self.data), (12, None))
+        self.data['read_budget'] = 13
+        with self.assertRaises(p.PacketError):
+            self.save()
+
     def test_valid_and_cumulative_budget(self):
         packet = self.save()
         ledger = self.root / 'ledger.json'

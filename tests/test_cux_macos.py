@@ -41,8 +41,10 @@ class DarwinStorageTests(unittest.TestCase):
             self.addCleanup(item.stop)
 
     def call(self, request, thread=SOURCE):
-        with patch.dict(os.environ, {'CODEX_THREAD_ID': thread}):
-            return handoff.handle(request)
+        with tempfile.TemporaryDirectory(dir=self.tmp.name) as codex_home:
+            (Path(codex_home) / 'config.toml').write_text('model = "gpt-6.3-astra"\n', encoding='utf-8')
+            with patch.dict(os.environ, {'CODEX_THREAD_ID': thread, 'CODEX_HOME': codex_home}):
+                return handoff.handle(request)
 
     def test_production_path_release_and_accept(self):
         self.call(prepare_request())

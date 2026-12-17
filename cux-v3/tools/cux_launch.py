@@ -184,17 +184,152 @@ def validate_agent_profile(profile, model, effort):
     return result
 
 
+def select_route(request):
+    """Select a named profile from the actual main runtime and approved task state.
+
+    The caller supplies runtime facts. Selection never starts an agent or grants
+    approval. Execution still requires the existing packet and profile gates.
+    """
+    if not isinstance(request, dict):
+        raise RequestError('route request must be an object')
+    model, effort = request.get('main_model'), request.get('main_effort')
+    allowed = {'gpt-6.2-sol': ('xhigh', 'max'),
+               'gpt-6.3-astra': ('xhigh', 'max', 'persistent')}
+    if not isinstance(model, str) or model not in allowed or effort not in allowed[model]:
+        raise RequestError('unsupported actual main model/effort')
+    registry = Path(__file__).resolve().parents[1] / 'registry.json'
+    try:
+        registry_data = json.loads(registry.read_text(encoding='utf-8-sig'))
+        routes = registry_data['routing_policy']['main_routes']
+        route = routes[model]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RequestError('main routing policy unavailable') from exc
+    task = request.get('task')
+    complexity = request.get('complexity', 'high')
+    if complexity not in ('high', 'xhigh', 'max'):
+        raise RequestError('unsupported route complexity')
+    for key in ('luna_failed', 'fallback', 'architecture_xhigh_approved',
+                'critical_approved', 'persistent_approved', 'advantage_approved'):
+        if key in request and type(request[key]) is not bool:
+            raise RequestError(key + ' must be a boolean')
+    fallback = request.get('fallback', False)
+    if fallback and route['mode'] != 'B':
+        raise RequestError('reserve route is available only in mode B')
+    if fallback and task not in ('code', 'review', 'publisher'):
+        raise RequestError('reserve is available only for repair, review or publication')
+    key = None
+    profile = None
+    step_cap = None
+    read_budget = None
+    if task == 'code':
+        failures = request.get('terra_failures', 0)
+        if type(failures) is not int or failures not in (0, 1, 2):
+            raise RequestError('terra_failures must be 0..2')
+        direct = request.get('direct_entry')
+        if direct is not None and direct not in ('heavy_migration', 'complex_external_api', 'deep_contract_refactor'):
+            raise RequestError('unsupported direct Terra entry')
+        if direct and request.get('luna_failed'):
+            raise RequestError('direct Terra entry cannot also be a Luna repair')
+        terra_effort = request.get('terra_effort', 'high')
+        if terra_effort not in ('high', 'xhigh'):
+            raise RequestError('code Terra effort must be high or xhigh')
+        if not direct and not request.get('luna_failed', False):
+            if failures or fallback:
+                raise RequestError('Terra failures require a failed Luna attempt')
+            profile, step_cap = 'cux_v3_luna_max_code_worker', 60
+        elif failures < 2:
+            if fallback:
+                raise RequestError('reserve repair requires two failed Terra attempts')
+            profile, step_cap = f'cux_v3_terra_{terra_effort}_worker', 60
+        else:
+            if complexity == 'max':
+                raise RequestError('code repair permits high or xhigh only')
+            key = 'repair_' + complexity
+            step_cap = 100 if route['mode'] == 'A' or fallback else None
+    elif task == 'review':
+        kind = request.get('audit_kind')
+        if kind not in ('ordinary', 'architectural', 'security'):
+            raise RequestError('audit_kind must be ordinary, architectural or security')
+        if complexity == 'max':
+            if fallback:
+                raise RequestError('Max review has no reserve route')
+            if not request.get('critical_approved') or request.get('base_class') != 'critical':
+                raise RequestError('Max review requires separate critical approval')
+            profile = 'cux_v3_astra_max_review'
+        else:
+            if kind != 'ordinary' and complexity == 'xhigh' and not request.get('architecture_xhigh_approved'):
+                raise RequestError('architectural/security XHigh requires a plan reason')
+            group = 'ordinary' if kind == 'ordinary' else 'arch'
+            if fallback:
+                group = 'ordinary'
+            key = 'review_' + group + '_' + complexity
+        if profile == 'cux_v3_astra_max_review' or (route['mode'] == 'B' and not fallback) or kind != 'ordinary' and not fallback:
+            step_cap, read_budget = 40, 20
+        else:
+            step_cap, read_budget = 30, 12
+    elif task == 'publisher':
+        key = 'publisher_reserve' if fallback else 'publisher'
+        read_budget = 25
+    elif task in ('coordinator', 'architect'):
+        if fallback:
+            raise RequestError('coordinator follows the selected main profile')
+        if effort == 'max' and model == 'gpt-6.3-astra' and (request.get('base_class') != 'critical' or not request.get('critical_approved')):
+            raise RequestError('Astra Max coordinator requires critical approval')
+        if effort == 'persistent' and not request.get('persistent_approved'):
+            raise RequestError('persistent coordinator requires explicit replacement approval')
+        prefix = 'astra' if model == 'gpt-6.3-astra' else 'sol'
+        profile = f'cux_v3_{prefix}_{effort}_coordinator'
+    elif task == 'capability':
+        level = request.get('capability_effort')
+        if not request.get('advantage_approved') or level not in ('low', 'medium', 'high', 'xhigh', 'persistent', 'max'):
+            raise RequestError('capability route requires confirmed Astra advantage and a supported effort')
+        if level == 'max' and request.get('base_class') != 'critical':
+            raise RequestError('Astra Max capability requires a critical task')
+        profile = f'cux_v3_astra_{level}_capability_worker'
+    elif task in ('dev_qa', 'safe_analysis'):
+        level = request.get('terra_effort', 'medium')
+        if level not in (('medium', 'high') if task == 'dev_qa' else ('medium',)):
+            raise RequestError('unsupported Terra effort for this task')
+        profile = f'cux_v3_terra_{level}_worker'
+        step_cap = 60
+    else:
+        raise RequestError('unknown route task')
+    if key:
+        # Mode B reserve uses the Sol routes declared for mode A.
+        selected = routes['gpt-6.2-sol'] if fallback and key != 'publisher_reserve' else route
+        profile = selected.get(key)
+        if not profile:
+            raise RequestError('route profile unavailable: ' + key)
+    try:
+        expected = registry_data['profiles'][profile]
+        verified = validate_agent_profile(profile, expected['model'], expected['effort'])
+    except (KeyError, TypeError) as exc:
+        raise RequestError('route profile unavailable or invalid') from exc
+    return {'status': 'selected', 'mode': route['mode'], 'profile': verified['profile'],
+            'model': verified['model'], 'effort': verified['effort'],
+            'model_step_cap': step_cap, 'read_budget': read_budget}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--request-file')
     parser.add_argument('--final-release', action='store_true',
                         help='force a fresh execution without reading or writing the reuse cache')
     parser.add_argument('--validate-agent-file', metavar='PROFILE')
+    parser.add_argument('--select-route', metavar='JSON_FILE_OR_DASH',
+                        help='select a profile from actual main runtime and task state; - reads stdin')
     parser.add_argument('--model')
     parser.add_argument('--effort')
     args = parser.parse_args(argv)
     request = {}
     try:
+        if getattr(args, 'select_route', None):
+            if args.validate_agent_file or args.request_file or args.final_release or args.model or args.effort:
+                raise RequestError('--select-route cannot be combined with execution or profile validation options')
+            raw = sys.stdin.read() if args.select_route == '-' else Path(args.select_route).read_text(encoding='utf-8-sig')
+            result = select_route(json.loads(raw))
+            print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
+            return 0
         if args.validate_agent_file:
             if not args.model or not args.effort or args.request_file:
                 raise RequestError('--validate-agent-file requires --model and --effort, and cannot execute a request')
