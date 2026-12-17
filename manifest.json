@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-17T10:23:35+03:00",
+  "generated_at": "2026-12-17T11:54:57+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -186,8 +186,8 @@
     },
     {
       "path": "cux-v3/policies/AUDITS.md",
-      "sha256": "6ad3ef0c2cf4367effecd4813fc197b7e61686bca700eb1de1c999801fa3f24f",
-      "size": 14640
+      "sha256": "5dc8a16f5f40b532c5188642d75332d0a2bc7614534e6bf002e9b4b23fe6965e",
+      "size": 16267
     },
     {
       "path": "cux-v3/policies/BLOCKERS_AND_ESCALATION.md",
@@ -221,8 +221,8 @@
     },
     {
       "path": "cux-v3/policies/GITHUB_RELEASE.md",
-      "sha256": "5073d8168fdc0fc21e6b3a2f397ab081bbb30826575deb75ec4b0ef2518cc900",
-      "size": 29046
+      "sha256": "85b70549c091a975ee3d6c46968768114cfec77182a6db886f3bb2cf0304fb00",
+      "size": 31059
     },
     {
       "path": "cux-v3/policies/MEDIA_AND_BLENDER.md",
@@ -251,8 +251,8 @@
     },
     {
       "path": "cux-v3/policies/TASK_SEPARATION.md",
-      "sha256": "4183cb90eee0e5deea5d01bad641aeae7d16db6843e1a4cee35a76cab2b0a2b4",
-      "size": 28977
+      "sha256": "711048563ee07b59487a3274ced76695fdf8efe65b0932fae188df3cc357a612",
+      "size": 31111
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
@@ -331,8 +331,8 @@
     },
     {
       "path": "cux-v3/templates/TASK_CARD.md",
-      "sha256": "a854db6c550c42ffe03de6c0c7035f6200cf8265cd340f0f5be6d5895873b324",
-      "size": 14415
+      "sha256": "e3ee8aca982343c41a1d2dd65864e52b860cacbb4c7881ee0c78d4c0c58a462e",
+      "size": 17273
     },
     {
       "path": "cux-v3/tools/Cux.Common.ps1",
@@ -396,8 +396,8 @@
     },
     {
       "path": "cux-v3/tools/cux_stream_guard.py",
-      "sha256": "eb4ff79581fb1eaf0afdc0077ca3f3b782d325ab77ebf528abcbd4686d3cdf9f",
-      "size": 36685
+      "sha256": "5c61769b2ca2bff4a982758968cfb20e5fa735fbdd4fa9db6b56172c007c4bdc",
+      "size": 42869
     },
     {
       "path": "cux-v3/tools/cux_successor_observer.mjs",
@@ -706,8 +706,8 @@
     },
     {
       "path": "tests/test_cux_stream_guard.py",
-      "sha256": "27576880e88ca689ce8ecf3985ecb98eec851096a453f2ff7e7816bdf7ec74af",
-      "size": 37516
+      "sha256": "5571a1dc4fab04a33f96cdd2b50d653e7c4449848ff86a636586c58c63067104",
+      "size": 47485
     },
     {
       "path": "tests/test_cux_successor_observer.mjs",

@@ -294,6 +294,158 @@ class StreamGuardTests(unittest.TestCase):
         self.card["base"] = "origin/release/train-1"
         self.assertNotIn("BASE", self.codes(self.check("plan")))
 
+    def overlay_diff(self, files):
+        self.card["changed_files"] = list(files)
+        return "".join(
+            f"diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n"
+            f"@@ -0,0 +1,{len(lines)} @@\n" + "".join("+" + line + "\n" for line in lines)
+            for path, lines in files.items()
+        )
+
+    def test_g3_layered_release_sources(self):
+        unit = "etc/systemd/system/app.service"
+        drop = "etc/systemd/system/app.service.d/zz-overlay.conf"
+        cases = [
+            {unit: ['BindReadOnlyPaths="/srv/app/releases/v1/a:/etc/a" "/srv/app/releases/v2/b:/etc/b"']},
+            {unit: ["BindPaths=/srv/app/versions/abc1234/a \\", "  /srv/app/versions/def5678/b"]},
+            {unit: ["BindPaths=/srv/app/releases/v1/a"], drop: ["BindReadOnlyPaths=/srv/app/releases/v2/b"]},
+            {"overlay/zz-app.conf": ["BindReadOnlyPaths=/srv/app/releases/v1/config:/etc/a",
+                                     "BindReadOnlyPaths=/srv/app/releases/v2/config:/etc/b"]},
+            {"overlay/zz-files.conf": ["/srv/app/releases/v1/config", "/srv/app/releases/v2/config"]},
+            {"overlay/zz-overlay.conf": ["BindReadOnlyPaths=/hotfix/a:/opt/app/a /hotfix/b:/opt/app/b"]},
+            {drop: ["BindReadOnlyPaths=/patch/a:/usr/lib/app/a /patch/b:/usr/lib/app/b"]},
+            {"etc/systemd/system/app.service.d/90-overlay.conf": ["BindPaths=/patch/a:/custom/runtime/a /patch/b:/custom/runtime/b"]},
+            {"etc/systemd/system/app.service.d/90-overlay.conf": ["BindPaths=/hotfix/a:/opt/app/a /hotfix/b:/opt/app/b"]},
+            {"etc/systemd/system/app.service.d/zz-patch.conf": ["BindPaths=/hotfix/a:/opt/app/a /hotfix/b:/opt/app/b"]},
+            {"etc/systemd/system/app.service.d/10-custom.conf": ["BindPaths=/hotfix/a:/opt/app/a /hotfix/b:/opt/app/b"]},
+            {"etc/systemd/system/app.service.d/10-custom.conf": ["BindPaths=/srv/app/releases/v1/a /srv/app/releases/v2/b"]},
+        ]
+        for files in cases:
+            diff = self.overlay_diff(files)
+            for stage in ("pre-install", "release"):
+                with self.subTest(files=files, stage=stage):
+                    self.assertIn("G3", self.codes(self.check(stage, diff)))
+            self.assertNotIn("G3", self.codes(self.check("plan", diff)))
+
+    def test_g3_single_release_destinations_and_independent_units(self):
+        files = {
+            "etc/systemd/system/app.service": [
+                "BindReadOnlyPaths=/srv/app/releases/v1/a:/srv/app/releases/v2/a",
+                'BindPaths="/srv/app/releases/v1/b:/etc/b"',
+                "BindPaths=/etc/ordinary:/etc/target",
+            ],
+            "etc/systemd/system/other.service": ["BindPaths=/srv/app/releases/v2/c:/etc/c"],
+            "etc/systemd/system/app.service.d/zz-single.conf": ["BindPaths=/srv/app/releases/v1/d"],
+            "etc/systemd/system/app.service.d/90-single-version.conf": ["BindPaths=/srv/app/releases/v1/a /srv/app/releases/v1/b"],
+            "overlay/zz-overlay.conf": ["BindPaths=/srv/v1/app/releases/r1/a:/etc/a /srv/v1/app/releases/r1/b:/etc/b"],
+            "docs/example.md": ["BindPaths=/srv/releases/v1/a /srv/releases/v2/b"],
+            "etc/systemd/system/mounts.service": ["BindPaths=/etc/a:/etc/b /etc/c:/etc/d"],
+        }
+        self.assertNotIn("G3", self.codes(self.check(diff=self.overlay_diff(files))))
+
+    def test_g3_neutral_data_dropin(self):
+        diff = self.overlay_diff({"etc/systemd/system/app.service.d/10-custom.conf": [
+            "BindPaths=/data/a:/custom/runtime/a /data/b:/custom/runtime/b",
+        ]})
+        for stage in ("pre-install", "release"):
+            self.assertNotIn("G3", self.codes(self.check(stage, diff)))
+        for name in ("10-data.conf", "zz-data.conf", "90-overlay.conf"):
+            path = f"etc/systemd/system/app.service.d/{name}"
+            for line in ("BindPaths=/var/lib/app /var/log/app",
+                         "BindPaths=/data/a:/var/lib/app /data/b:/var/log/app",
+                         "BindPaths=/data/a:/var/lib/app/cache /data/b:/var/log/app/archive",
+                         "BindReadOnlyPaths=/opt/app/a:/opt/app/a /opt/app/b:/opt/app/b"):
+                diff = self.overlay_diff({path: [line]})
+                for stage in ("pre-install", "release"):
+                    with self.subTest(name=name, line=line, stage=stage):
+                        self.assertNotIn("G3", self.codes(self.check(stage, diff)))
+
+    def test_g3_deploy_generator_bare_directives(self):
+        self.card["stream"] = "A"
+        for command in ("echo", "printf '%s\\n'"):
+            for directive in ("BindPaths", "BindReadOnlyPaths"):
+                diff = self.overlay_diff({"deploy/generate.sh": [
+                    f"{command} {directive}=/srv/releases/v1/a:/opt/app/a >> app.service",
+                    f"{command} {directive}=/srv/releases/v2/b:/opt/app/b >> app.service",
+                ]})
+                for stage in ("pre-install", "release"):
+                    with self.subTest(command=command, directive=directive, stage=stage):
+                        self.assertIn("G3", self.codes(self.check(stage, diff)))
+
+    def test_g3_deploy_generator_directives(self):
+        self.card["stream"] = "A"
+        diff = self.overlay_diff({"deploy/generate.sh": [
+            "echo 'BindReadOnlyPaths=/srv/releases/v1/a:/etc/a' >> app.service",
+            "echo 'BindPaths=/srv/releases/v2/b:/etc/b' >> app.service",
+        ]})
+        self.assertIn("G3", self.codes(self.check(diff=diff)))
+
+    def test_g3_deploy_generator_quoted_directives_and_comments(self):
+        self.card["stream"] = "A"
+        cases = [
+            ["echo BindPaths=/srv/releases/v1/a /srv/releases/v2/b >> app.service"],
+            ["printf '%s\\n' BindPaths=/srv/releases/v1/a BindReadOnlyPaths=/srv/releases/v2/b"],
+            ["printf '%s\\n' 'BindPaths=/srv/releases/v1/a /srv/releases/v2/b'"],
+            ["directives = ['BindPaths=/srv/releases/v1/a', 'BindPaths=/srv/releases/v2/b']"],
+        ]
+        for lines in cases:
+            diff = self.overlay_diff({"deploy/generate.sh": lines})
+            for stage in ("pre-install", "release"):
+                with self.subTest(lines=lines, stage=stage):
+                    self.assertIn("G3", self.codes(self.check(stage, diff)))
+        diff = self.overlay_diff({"deploy/generate.sh": [
+            "# printf '%s\\n' 'BindPaths=/srv/releases/v1/a /srv/releases/v2/b'",
+            "echo 'BindPaths=/srv/releases/v1/a' # 'BindPaths=/srv/releases/v2/b'",
+            "echo BindPaths=/srv/releases/v1/a # echo BindPaths=/srv/releases/v2/b",
+            "printf '%s\\n' BindPaths=/srv/releases/v1/a >> /srv/releases/v2/app.service",
+        ]})
+        for stage in ("pre-install", "release"):
+            self.assertNotIn("G3", self.codes(self.check(stage, diff)))
+
+    def test_g3_ignores_removed_and_context_lines(self):
+        self.card["changed_files"] = ["app.service"]
+        diff = ("diff --git a/app.service b/app.service\n--- a/app.service\n+++ b/app.service\n"
+                "@@ -1,2 +1,2 @@\n BindPaths=/srv/releases/v1/a\n"
+                "-BindPaths=/srv/releases/v2/b\n+BindPaths=/srv/releases/v1/b\n")
+        self.assertNotIn("G3", self.codes(self.check(diff=diff)))
+
+    def test_g3_emergency_exception_requires_unique_open_stream_a_task(self):
+        diff = self.overlay_diff({"app.service": ["BindPaths=/srv/releases/v1/a /srv/releases/v2/b"]})
+        task = {"id": "CONSOLIDATE", "module": "app", "stream": "A", "status": "PLANNED",
+                "updated_at": self.now.isoformat()}
+        path = self.tasks / "consolidate.json"
+        path.write_text(json.dumps(task), encoding="utf-8")
+        for reason in ("SEV-1", "P0", "approved_urgent_window"):
+            self.card["emergency_overlay_exception"] = {
+                "reason": reason, "consolidation_task_id": "CONSOLIDATE", "approval_ref": "decision-1"}
+            result = self.check(diff=diff)
+            self.assertTrue(result["ok"], result)
+            self.assertIn("G3", {item["code"] for item in result["warnings"]})
+        for exception in ({}, None, {"reason": "other", "consolidation_task_id": "CONSOLIDATE"},
+                          {"reason": "P0", "consolidation_task_id": "T1"},
+                          {"reason": "P0", "consolidation_task_id": "missing"},
+                          {"reason": "approved_urgent_window", "consolidation_task_id": "CONSOLIDATE"}):
+            self.card["emergency_overlay_exception"] = exception
+            self.assertIn("G3", self.codes(self.check(diff=diff)))
+        self.card["emergency_overlay_exception"] = {"reason": "P0", "consolidation_task_id": "CONSOLIDATE"}
+        for changes in ({"status": "DONE"}, {"status": "PARKED"}, {"stream": "B"}):
+            path.write_text(json.dumps({**task, **changes}), encoding="utf-8")
+            self.assertIn("G3", self.codes(self.check(diff=diff)))
+        path.write_text(json.dumps({**task, "status": "WIP"}), encoding="utf-8")
+        self.assertTrue(self.check(diff=diff)["ok"])
+        (self.tasks / "duplicate.json").write_text(json.dumps(task), encoding="utf-8")
+        self.assertIn("G3", self.codes(self.check(diff=diff)))
+
+    def test_g3_exception_does_not_allow_hardcoded_sha(self):
+        diff = self.overlay_diff({"deploy/app.service": ["BindPaths=/srv/releases/v1/a /srv/releases/v2/b",
+                                                       "# " + "a" * 40]})
+        (self.tasks / "open.json").write_text(json.dumps({"id": "A1", "module": "app", "stream": "A",
+            "status": "PLANNED", "updated_at": self.now.isoformat()}), encoding="utf-8")
+        self.card.update(stream="A", emergency_overlay_exception={"reason": "P0", "consolidation_task_id": "A1"})
+        result = self.check(diff=diff)
+        self.assertTrue(any("hardcoded SHA" in item["message"] for item in result["errors"]))
+        self.assertIn("G3", {item["code"] for item in result["warnings"]})
+
     def test_deploy_scope_and_added_sha(self):
         self.card["changed_files"] = ["deploy/app.sh"]
         diff = "diff --git a/deploy/app.sh b/deploy/app.sh\n--- a/deploy/app.sh\n+++ b/deploy/app.sh\n@@ -1 +1 @@\n-" + "a" * 40 + "\n+safe\n"

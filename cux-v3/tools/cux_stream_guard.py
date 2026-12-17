@@ -10,6 +10,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -178,9 +179,122 @@ def classify(path, overrides):
 _VERIFIED_INVENTORY = object()
 
 
+def release_directory(source):
+    """Return the release root of an absolute bind source, if recognizable."""
+    source = source.lstrip("-+")
+    if not source.startswith("/"):
+        return None
+    parts = PurePosixPath(source).parts
+    for i, part in enumerate(parts[1:], 1):
+        if part.lower() in ("release", "releases", "versions") and i + 1 < len(parts):
+            return str(PurePosixPath(*parts[:i + 2]))
+    for i, part in enumerate(parts[1:], 1):
+        if re.fullmatch(r"(?:v\d+(?:\.\d+)*|\d+\.\d+(?:\.\d+)*)(?:[-+][\w.-]+)?|[0-9a-fA-F]{7,64}", part):
+            return str(PurePosixPath(*parts[:i + 1]))
+    return None
+
+
+def overlay_sources(path, lines, new_file, deploy):
+    """Read added bind sources, excluding destination paths and options."""
+    logical = []
+    pending = ""
+    for line in lines:
+        pending += line.strip()
+        if pending.endswith("\\"):
+            pending = pending[:-1] + " "
+        else:
+            logical.append(pending)
+            pending = ""
+    if pending:
+        logical.append(pending)
+    name = PurePosixPath(path).name
+    overlay = (new_file and name.lower().endswith(".conf") and
+               (name.lower().startswith("zz-") or "overlay" in path.lower()))
+    service = next((part[:-len(".service.d")] for part in PurePosixPath(path).parts
+                    if part.lower().endswith(".service.d")), None) if new_file else None
+    roots = set()
+    files = set()
+    for line in logical:
+        if line.lstrip().startswith("#"):
+            continue
+        match = re.match(r"^\s*Bind(?:ReadOnly)?Paths\s*=\s*(.*)$", line, re.I)
+        if match:
+            values = [match.group(1)]
+        elif deploy:
+            # Keep quoted templates intact and read bare generator arguments up to redirection.
+            values = []
+            for piece in re.findall(r"'[^']*'|\"[^\"]*\"|#[^\n]*|[^'\"#]+", line):
+                if piece.startswith("#"):
+                    break
+                if piece.startswith(("'", '"')):
+                    values.extend(re.findall(r"^\s*Bind(?:ReadOnly)?Paths\s*=(.*)", piece[1:-1], re.I))
+                else:
+                    values.extend(re.findall(
+                        r"(?<!\S)Bind(?:ReadOnly)?Paths=([^\s<>|;&]+(?:\s+[-+]?/[^\s<>|;&]*)*)", piece, re.I))
+            if not values and overlay and line.startswith(("/", "'", '"')):
+                values = [line]
+        elif overlay and line.startswith(("/", "'", '"')):
+            values = [line]
+        else:
+            continue
+        for value in values:
+            try:
+                words = shlex.split(value, comments=True)
+            except ValueError:
+                # A partial diff may contain only part of a quoted directive.
+                words = value.replace('"', "").replace("'", "").split()
+            for word in words:
+                parts = word.split(":")
+                source = parts[0].lstrip("-+")
+                root = release_directory(source)
+                if root:
+                    roots.add(root)
+                if (service or overlay) and len(parts) > 1 and source.startswith("/"):
+                    destination = parts[1]
+                    if not destination.startswith("/") or destination == source:
+                        continue
+                    if service and any(PurePosixPath(destination).is_relative_to(base) for base in
+                                       (f"/var/lib/{service}", f"/var/log/{service}")):
+                        continue
+                    if overlay or any(destination.startswith(f"{base}/{service}/") for base in
+                                      ("/opt", "/srv", "/usr/local/lib", "/usr/share")):
+                        files.add((source, root))
+    # A new overlay with multiple unversioned file sources also layers files.
+    unversioned_overlay = len(files) > 1 and any(root is None for _, root in files)
+    return roots, unversioned_overlay
+
+
+def overlay_service(path):
+    """Associate a service unit and its drop-ins without merging other units."""
+    parts = PurePosixPath(path).parts
+    for i, part in enumerate(parts):
+        if part.endswith(".service.d"):
+            return str(PurePosixPath(*parts[:i], part[:-2]))
+    return path
+
+
+def valid_overlay_exception(card, registry):
+    exception = card.get("emergency_overlay_exception")
+    if not isinstance(exception, dict) or exception.get("reason") not in (
+            "SEV-1", "P0", "approved_urgent_window"):
+        return None
+    if exception["reason"] == "approved_urgent_window":
+        ref = exception.get("approval_ref")
+        if not isinstance(ref, str) or not ref.strip():
+            return None
+    target = exception.get("consolidation_task_id")
+    matches = [task for task in registry if task["id"] == target]
+    if (isinstance(target, str) and target.strip() and target != card.get("id")
+            and len(matches) == 1 and matches[0].get("stream") == "A"
+            and matches[0]["status"] in ("PLANNED", "WIP")):
+        return target
+    return None
+
+
 def check(card, tasks_dir, stage, diff=None, now=None, *, inventory_verification=None):
     now = now or datetime.now(timezone.utc)
     errors, warnings, findings = [], [], []
+    registry = []
     def deny(code, message):
         errors.append({"code": code, "message": message})
 
@@ -221,6 +335,7 @@ def check(card, tasks_dir, stage, diff=None, now=None, *, inventory_verification
                         raise ValueError(f"invalid {key}")
                 if task["status"] not in STATUSES:
                     raise ValueError("invalid status")
+                registry.append(task)
                 age = (now - timestamp(task.get("updated_at"))).total_seconds() / 3600
                 if age < 0:
                     raise ValueError("updated_at is in the future")
@@ -280,14 +395,30 @@ def check(card, tasks_dir, stage, diff=None, now=None, *, inventory_verification
                     deny("SCOPE", "deploy or infrastructure changes require stream A")
                 if stream == "A" and "deploy" in kinds and len(kinds) > 1:
                     deny("SCOPE", "stream A cannot mix application and deploy changes")
+                overlays, file_overlays = {}, set()
                 for f in files:
                     path = f["new"] or f["old"]
                     kind = classify(path, overrides)
                     added = "\n".join(f["added"])
                     if kind == "deploy" and SHA.search(added):
                         deny("G3", f"{path}: added hardcoded SHA")
+                    if (kind == "deploy" and not path.lower().endswith((".md", ".rst"))
+                            or path.lower().endswith((".conf", ".service"))):
+                        roots, file_overlay = overlay_sources(path, f["added"], f["old"] is None, kind == "deploy")
+                        if roots:
+                            overlays.setdefault(overlay_service(path), set()).update(roots)
+                        if file_overlay:
+                            file_overlays.add(overlay_service(path))
                     if stream != "A" and kind == "runtime" and uses_child_process(added):
                         deny("G2", f"{path}: added child process use outside stream A")
+                layered = sorted(file_overlays | {path for path, roots in overlays.items() if len(roots) > 1})
+                if layered:
+                    target = valid_overlay_exception(card, registry)
+                    message = ", ".join(layered) + ": layered release sources"
+                    if target:
+                        warnings.append({"code": "G3", "message": message + "; emergency consolidation: " + target})
+                    else:
+                        deny("G3", message)
     return {"ok": not errors, "stage": stage, "errors": errors, "warnings": warnings, "findings": findings}
 
 
