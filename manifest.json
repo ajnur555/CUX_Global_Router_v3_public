@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-17T20:47:48+03:00",
+  "generated_at": "2026-12-17T22:22:09+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -416,8 +416,8 @@
     },
     {
       "path": "cux-v3/tools/cux_zones.py",
-      "sha256": "247994d9a14463a241db14b2c88c60d2cf7cad6c3bc399381ead4126da786a04",
-      "size": 11344
+      "sha256": "d79de2c372d877c1151c6bf19cf8b7c7d579b4b2c53c16d3073e87d39b34defd",
+      "size": 11342
     },
     {
       "path": "cux-v3/tools/invoke-antigravity.ps1",
@@ -721,8 +721,8 @@
     },
     {
       "path": "tests/test_cux_stream_guard_zones.py",
-      "sha256": "172791119dd12bda81cbb93d9cb0f8c6aa924716af6605b9c70959433f5c1813",
-      "size": 16300
+      "sha256": "15a35a1bbc5d0babc2ee0ac5f62344a406d985c89731d69c28c7af4e2c675755",
+      "size": 21645
     },
     {
       "path": "tests/test_cux_successor_observer.mjs",

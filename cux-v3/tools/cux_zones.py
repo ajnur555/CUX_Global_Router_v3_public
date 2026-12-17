@@ -12,7 +12,7 @@ def path_parts(value, glob=False):
     if (not isinstance(value, str) or not value or "\\" in value or ":" in value
             or value.startswith("/") or str(PurePosixPath(value)) != value
             or any(p in ("", ".", "..") for p in value.split("/"))
-            or (not glob and any(c in value for c in "*?[]"))):
+            or (not glob and any(c in value for c in "*?"))):
         raise ValueError(f"invalid zone path: {value!r}")
     return value.split("/")
 

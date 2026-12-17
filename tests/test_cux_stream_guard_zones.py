@@ -220,6 +220,95 @@ class ZoneTests(unittest.TestCase):
             self.assertEqual(code, 1, result)
             self.assertIn("ZONES_FILE_PROTECTED", self.codes(result))
 
+    def test_dynamic_paths_git_cli(self):
+        routes = [f"app/shop/{segment}/advertising/products/page.js"
+                  for segment in ("[slug]", "[...slug]", "[[...slug]]")]
+        directory = routes[0].rsplit("/", 1)[0]
+        local = directory + "/Local.js"
+        other = directory + "/ProductAdvertisingProducts.js"
+        for mode in ("warn", "enforce"):
+            with self.subTest(mode=mode):
+                repo = self.root / mode
+                repo.mkdir()
+                tasks = self.root / (mode + "-tasks")
+                tasks.mkdir()
+
+                def git(*args):
+                    return subprocess.run(
+                        ["git", "-C", str(repo), "-c", "core.hooksPath=" + str(self.root / "no-hooks"),
+                         "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                        check=True, capture_output=True, text=True).stdout.strip()
+
+                def write(path, data):
+                    file = repo / path
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_bytes(data)
+
+                policy = {"mode": mode, "zones": {
+                    "orders": {"clean_zone": ["app/shop/**/page.js", "app/shop/**/Local.js"],
+                               "legacy_freeze": [], "streams": ["C"]},
+                    "billing": {"clean_zone": ["app/shop/**/ProductAdvertisingProducts.js"],
+                                "legacy_freeze": []}}}
+                base = {"cux-zones.json": json.dumps(policy).encode(),
+                        **{path: b"export default 1;\n" for path in routes},
+                        local: b"export default 1;\n", other: b"export default 1;\n"}
+                git("init")
+                for path, data in base.items():
+                    write(path, data)
+                git("add", ".")
+                git("commit", "-m", "base")
+                git("update-ref", "refs/remotes/origin/main", "HEAD")
+                card = self.root / (mode + "-card.json")
+                diff = self.root / (mode + "-change.diff")
+
+                def run(target, *args):
+                    changed = sorted(p for p in base.keys() | target.keys() if base.get(p) != target.get(p))
+                    card.write_text(json.dumps({**self.card, "changed_files": changed}), encoding="utf-8")
+                    diff.write_bytes(self.inventory.full_diff(base, target).encode())
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-B", str(Path(guard.__file__)), "--stage", "release",
+                         "--card", str(card), "--tasks-dir", str(tasks), "--diff", str(diff),
+                         "--repo", str(repo), *args], cwd=repo, capture_output=True, text=True)
+                    self.assertNotIn("Traceback", result.stderr)
+                    return result.returncode, json.loads(result.stdout)
+
+                target = dict(base)
+                target[routes[0]] = b'import Local from "./Local.js";\n'
+                for path in routes:
+                    target[path] = b"export default 2;\n" if path != routes[0] else target[path]
+                    write(path, target[path])
+                code, result = run(target)
+                self.assertEqual(code, 0, result)
+                self.assertNotIn("CLEAN_ZONE_ISOLATION", self.codes(result, "warnings"))
+                target[routes[0]] += b'import Product from "./ProductAdvertisingProducts.js";\n'
+                write(routes[0], target[routes[0]])
+                for committed in (False, True):
+                    if committed:
+                        git("add", ".")
+                        git("commit", "-m", "target")
+                    code, result = run(target, *(("--target", git("rev-parse", "HEAD")) if committed else ()))
+                    self.assertEqual(code, 0 if mode == "warn" else 1, result)
+                    field = "warnings" if mode == "warn" else "errors"
+                    self.assertIn({"code": "CLEAN_ZONE_ISOLATION", "message": f"{routes[0]} -> {other}"},
+                                  result[field])
+                    self.assertNotIn("INPUT", self.codes(result))
+
+    def test_literal_brackets_and_path_patterns(self):
+        for segment in ("[slug]", "[...slug]", "[[...slug]]"):
+            path = f"app/{segment}/page.js"
+            self.assertEqual(self.zones.path_parts(path), ["app", segment, "page.js"])
+            target = {**self.base, path: b"pass\n"}
+            self.assertFalse(self.codes(self.check_zones(target, extra_allowed_paths=[path])))
+            self.assertIn("UNMAPPED_PATH", self.codes(self.check_zones(
+                target, extra_allowed_paths=["app/[other]/page.js"])))
+        self.assertTrue(self.zones.matches("app/s/page.js", "app/[slug]/page.js"))
+        self.assertFalse(self.zones.matches("app/[slug]/page.js", "app/[slug]/page.js"))
+        self.assertTrue(self.zones.matches("app/[slug]/page.js", "app/[[]slug[]]/page.js"))
+        for path in ("../[slug]", "/[slug]", "app/../[slug]", "app//[slug]", r"app\[slug]",
+                     "C:/[slug]", "app/*", "app/?"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.zones.path_parts(path)
+
     def test_inventory_cli_uses_base_policy(self):
         target = {**self.base, "orders/a.py": b"import billing.b\n"}
         roots, manifests = [], []
