@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-17T09:33:17+03:00",
+  "generated_at": "2026-12-17T10:23:35+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -221,8 +221,8 @@
     },
     {
       "path": "cux-v3/policies/GITHUB_RELEASE.md",
-      "sha256": "783d790c8d42eff712a5fa2d0868aab38296c0a04b695639dab97dd1881fe42d",
-      "size": 26886
+      "sha256": "5073d8168fdc0fc21e6b3a2f397ab081bbb30826575deb75ec4b0ef2518cc900",
+      "size": 29046
     },
     {
       "path": "cux-v3/policies/MEDIA_AND_BLENDER.md",
@@ -246,18 +246,18 @@
     },
     {
       "path": "cux-v3/policies/ROUTING.md",
-      "sha256": "81eaa6c6b71de32d8e63eeefe21a3cde2126a24ed1b639cb495e13c0a83d01c2",
-      "size": 68028
+      "sha256": "db0b68bc1eeae6ee596397070c1cfe19338178f4afe6a75c9fe9e1aca5ee3ba1",
+      "size": 70071
     },
     {
       "path": "cux-v3/policies/TASK_SEPARATION.md",
-      "sha256": "eb3fe426190ddcadd8e84631e6011db2a35171a81b2bf15d500d1c02384d2647",
-      "size": 25912
+      "sha256": "4183cb90eee0e5deea5d01bad641aeae7d16db6843e1a4cee35a76cab2b0a2b4",
+      "size": 28977
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
-      "sha256": "2940be33fd01d16458827d13b11c7a36d9f5230f1b45b2690fecd5bfec4b1b21",
-      "size": 18928
+      "sha256": "c3ec77ba3ff2211b027afc42ad089d0fa66979d3ab903e31bcba279390345d5d",
+      "size": 21729
     },
     {
       "path": "cux-v3/policies/VECTOR_PDF_QA.md",
