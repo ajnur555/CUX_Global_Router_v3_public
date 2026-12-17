@@ -291,7 +291,22 @@ def valid_overlay_exception(card, registry):
     return None
 
 
-def check(card, tasks_dir, stage, diff=None, now=None, *, inventory_verification=None):
+def sibling_module(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def valid_git_base(base):
+    return isinstance(base, str) and (base == "origin/main" or (
+        re.fullmatch(r"origin/release/[^\s~^:?*\[\\]+", base) is not None
+        and all(part not in ("", ".", "..") and not part.startswith(".")
+                and not part.endswith((".", ".lock")) for part in base.split("/"))
+        and ".." not in base and "@{" not in base))
+
+
+def check(card, tasks_dir, stage, diff=None, now=None, *, inventory_verification=None, zone_data=None):
     now = now or datetime.now(timezone.utc)
     errors, warnings, findings = [], [], []
     registry = []
@@ -310,12 +325,7 @@ def check(card, tasks_dir, stage, diff=None, now=None, *, inventory_verification
             deny("CARD", "stream must be A–E")
         if not isinstance(card.get("status"), str) or card["status"] not in STATUSES:
             deny("CARD", "invalid status")
-        base = card.get("base")
-        if card.get("closed_inventory") is None and (not isinstance(base, str) or not (base == "origin/main" or (
-                re.fullmatch(r"origin/release/[^\s~^:?*\[\\]+", base)
-                and all(part not in ("", ".", "..") and not part.startswith(".")
-                        and not part.endswith((".", ".lock")) for part in base.split("/"))
-                and ".." not in base and "@{" not in base))):
+        if card.get("closed_inventory") is None and not valid_git_base(card.get("base")):
             deny("BASE", "base must be origin/main or origin/release/...")
         try:
             updated = timestamp(card.get("updated_at"))
@@ -419,7 +429,16 @@ def check(card, tasks_dir, stage, diff=None, now=None, *, inventory_verification
                         warnings.append({"code": "G3", "message": message + "; emergency consolidation: " + target})
                     else:
                         deny("G3", message)
-    return {"ok": not errors, "stage": stage, "errors": errors, "warnings": warnings, "findings": findings}
+    result = {"ok": not errors, "stage": stage, "errors": errors, "warnings": warnings, "findings": findings}
+    if zone_data is not None and stage != "wip":
+        zones = sibling_module("cux_zones")
+        files = parse_diff(diff) if diff and stage in ("pre-install", "release") else []
+        scope, issues = zones.check_zones(card, stage, *zone_data, files, dependency_graph)
+        if scope is not None:
+            result["zone_scope"] = scope
+            (warnings if scope["mode"] == "warn" else errors).extend(issues)
+            result["ok"] = not errors
+    return result
 
 
 PY_EXT = (".py",)
@@ -792,17 +811,22 @@ def main(argv=None):
             result = tangle_report(args.repo or Path.cwd(), args.base, args.target)
             print(json.dumps(result, ensure_ascii=True, sort_keys=True))
             return 0
-        if not args.stage or args.tasks_dir is None or any((args.base, args.target, args.repo)):
+        if not args.stage or args.tasks_dir is None or args.base:
             raise ValueError("--stage and --tasks-dir are required for stage checks")
         if args.stage != "wip" and args.card is None:
             raise ValueError("--card is required for this stage")
+        if args.stage == "wip" and args.target is not None:
+            raise ValueError("--target is not applicable to wip")
         card_bytes = args.card.read_bytes() if args.card else None
         card = read_json(args.card, card_bytes) if args.card else {}
+        zone_data = None
         if args.base_approval and "closed_inventory" not in card:
             raise ValueError("--base-approval requires a closed inventory")
         diff_bytes = args.diff.read_bytes() if args.diff else None
         diff = diff_bytes.decode("utf-8-sig") if diff_bytes is not None else None
         if "closed_inventory" in card:
+            if args.repo or args.target:
+                raise ValueError("closed inventory cannot be combined with --repo or --target")
             spec = importlib.util.spec_from_file_location("cux_inventory", Path(__file__).with_name("cux_inventory.py"))
             inventory = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(inventory)
@@ -813,6 +837,7 @@ def main(argv=None):
             def verify_inventory():
                 return inventory.verify(config, args.stage, diff, args.base_approval, (args.card, args.diff))
             states, manifests = verify_inventory()
+            zone_data = states
             if card.get("module") != config["component"]:
                 raise ValueError("card module differs from inventory component")
             if "project" in card and card["project"] != config["project"]:
@@ -835,7 +860,16 @@ def main(argv=None):
             if (not isinstance(declared, list) or not all(isinstance(p, str) for p in declared)
                     or len(declared) != len(set(declared)) or set(declared) != changed):
                 raise ValueError("changed_files differs from actual inventory changes")
+        elif args.stage != "wip":
+            cwd = Path.cwd().resolve()
+            if args.repo is not None or args.target is not None or any((p / ".git").exists() for p in (cwd, *cwd.parents)):
+                zones = sibling_module("cux_zones")
+                base = card.get("base")
+                zone_data, diff = zones.git_inputs(args.repo, args.target, base if valid_git_base(base) else None,
+                                                   args.stage, diff,
+                                                   git_read, git_tree, git_blobs, parse_diff)
         result = check(card, args.tasks_dir, args.stage, diff,
+                       zone_data=zone_data,
                        inventory_verification=_VERIFIED_INVENTORY if "closed_inventory" in card else None)
         if "closed_inventory" in card:
             result["tangle"] = inventory_tangle(states)

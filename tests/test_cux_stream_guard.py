@@ -666,6 +666,7 @@ class StreamGuardTests(unittest.TestCase):
         self.assertIn("SCOPE", self.codes(self.check(diff=diff)))
 
 
+# Optional zone stage cases are in test_cux_stream_guard_zones.py.
 class TangleTests(unittest.TestCase):
     def test_missing_git_blob_size(self):
         for case, name in (("unchanged_data", "missing.dat"), ("changed_data", "missing.dat"),

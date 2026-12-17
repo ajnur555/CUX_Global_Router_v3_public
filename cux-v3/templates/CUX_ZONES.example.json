@@ -1,0 +1,36 @@
+{
+  "mode": "warn",
+  "zones": {
+    "catalog": {
+      "clean_zone": [
+        "src/catalog/**"
+      ],
+      "legacy_freeze": [
+        "legacy/catalog_service.py"
+      ]
+    },
+    "reporting": {
+      "clean_zone": [
+        "src/reporting/**"
+      ],
+      "legacy_freeze": []
+    },
+    "deployment": {
+      "clean_zone": [
+        "infra/deploy/**"
+      ],
+      "legacy_freeze": [],
+      "streams": [
+        "A"
+      ]
+    },
+    "shared": {
+      "clean_zone": [
+        "src/shared/**"
+      ],
+      "legacy_freeze": [],
+      "requires_extra_approval": true,
+      "shared": true
+    }
+  }
+}

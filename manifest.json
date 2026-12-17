@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-17T18:12:46+03:00",
+  "generated_at": "2026-12-17T20:47:48+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -31,8 +31,8 @@
     },
     {
       "path": "README.md",
-      "sha256": "c49addc521a8a709ce9d627190605e4c90d26e6ee7fbb5bb37e041e6f4d4bf64",
-      "size": 6917
+      "sha256": "64f514045bd8394dd5d0ae7f460a9c3099f539ad8e07c692cffd8fe5375ce59c",
+      "size": 7508
     },
     {
       "path": "agents/cux_v3_astra_high_capability_worker.toml",
@@ -186,8 +186,8 @@
     },
     {
       "path": "cux-v3/policies/AUDITS.md",
-      "sha256": "72f3a122d73dbba50ac4b06df395a525e8a5dad25a242928ff77e69702ede032",
-      "size": 16305
+      "sha256": "84e655d9e74eb7bb51aa6b570fb500002f5bb607435ba3247bfaa6e99dc366cb",
+      "size": 18326
     },
     {
       "path": "cux-v3/policies/BLOCKERS_AND_ESCALATION.md",
@@ -246,13 +246,13 @@
     },
     {
       "path": "cux-v3/policies/ROUTING.md",
-      "sha256": "700282bc5516291fa91054bb757c935361972f858710d22f8f8707beb73dcc6e",
-      "size": 72072
+      "sha256": "ed3d5087a246e914009c3f7826d74e2bcf067b6e9c8253806174c26ef20d9642",
+      "size": 72636
     },
     {
       "path": "cux-v3/policies/TASK_SEPARATION.md",
-      "sha256": "711048563ee07b59487a3274ced76695fdf8efe65b0932fae188df3cc357a612",
-      "size": 31111
+      "sha256": "6590f4c9578db94fdfba27004c85e62bd657dcfd9926eb4d30d70f222ce23956",
+      "size": 36470
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
@@ -315,6 +315,11 @@
       "size": 4008
     },
     {
+      "path": "cux-v3/templates/CUX_ZONES.example.json",
+      "sha256": "c20934a5f8dfe56c07ecf6fc9c498cd323970d4b5348f1a05ee86725aa31239b",
+      "size": 612
+    },
+    {
       "path": "cux-v3/templates/FEATURE_FLAGS_AND_SHADOW.md",
       "sha256": "f389b4ea1c7a09a817189846ff97081aea0d9bb6965195cbe956d1b6b233ae66",
       "size": 735
@@ -331,8 +336,8 @@
     },
     {
       "path": "cux-v3/templates/TASK_CARD.md",
-      "sha256": "e3ee8aca982343c41a1d2dd65864e52b860cacbb4c7881ee0c78d4c0c58a462e",
-      "size": 17273
+      "sha256": "60f6001605b6fd2b1d29d721618a1c167f007b0b5495f79647f402255afdc0da",
+      "size": 19043
     },
     {
       "path": "cux-v3/tools/Cux.Common.ps1",
@@ -396,8 +401,8 @@
     },
     {
       "path": "cux-v3/tools/cux_stream_guard.py",
-      "sha256": "5c61769b2ca2bff4a982758968cfb20e5fa735fbdd4fa9db6b56172c007c4bdc",
-      "size": 42869
+      "sha256": "01d2b62f157e5dbbed9d8b9fdbad862afdb937e8898fbf7747742da7c25c37ad",
+      "size": 44508
     },
     {
       "path": "cux-v3/tools/cux_successor_observer.mjs",
@@ -408,6 +413,11 @@
       "path": "cux-v3/tools/cux_usage_json.py",
       "sha256": "afa90e451fdb3f3d727b6d6a862f200d49fc977ae86b549e9cfc63f573b5a075",
       "size": 5471
+    },
+    {
+      "path": "cux-v3/tools/cux_zones.py",
+      "sha256": "247994d9a14463a241db14b2c88c60d2cf7cad6c3bc399381ead4126da786a04",
+      "size": 11344
     },
     {
       "path": "cux-v3/tools/invoke-antigravity.ps1",
@@ -706,8 +716,13 @@
     },
     {
       "path": "tests/test_cux_stream_guard.py",
-      "sha256": "5571a1dc4fab04a33f96cdd2b50d653e7c4449848ff86a636586c58c63067104",
-      "size": 47485
+      "sha256": "81e217fff092131b114fd94766ac99820983d61518812fd00ced6e27ce38a7b7",
+      "size": 47552
+    },
+    {
+      "path": "tests/test_cux_stream_guard_zones.py",
+      "sha256": "172791119dd12bda81cbb93d9cb0f8c6aa924716af6605b9c70959433f5c1813",
+      "size": 16300
     },
     {
       "path": "tests/test_cux_successor_observer.mjs",
