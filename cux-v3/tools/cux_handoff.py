@@ -1141,10 +1141,73 @@ def _codex_data_root() -> Path:
     return Path(configured).expanduser() if configured else Path.home() / ".codex"
 
 
-def _successor_profile(thinking: object = None) -> dict:
-    """Read only the root model settings; an explicit effort is a user selection."""
+def _source_runtime_profile(source_id: str) -> tuple[object, object] | None:
+    """Read the latest turn context only from an identity-confirmed source rollout."""
+    if not _UUID.fullmatch(source_id):
+        return None
+    root = _codex_data_root()
+    try:
+        candidates = list(root.glob(f"sessions/*/*/*/rollout-*-{source_id}.jsonl"))
+        candidates.extend(root.glob(f"archived_sessions/rollout-*-{source_id}.jsonl"))
+        profiles = []
+        for candidate in candidates:
+            path = _confirmed_rollout_path(
+                root, str(candidate.absolute()), source_id,
+                archived=candidate.parent.name == "archived_sessions",
+            )
+            if path is None:
+                continue
+            with path.open("r", encoding="utf-8") as stream:
+                header = json.loads(stream.readline())
+                if (not isinstance(header, dict) or header.get("type") != "session_meta"
+                        or not isinstance(header.get("payload"), dict)
+                        or header["payload"].get("id") != source_id):
+                    continue
+                latest = None
+                for line in stream:
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        if not line.endswith("\n"):
+                            break
+                        return None
+                    if isinstance(record, dict) and record.get("type") == "turn_context":
+                        latest = record
+                if latest is None:
+                    continue
+                if not isinstance(latest.get("payload"), dict):
+                    return None
+                payload = latest["payload"]
+                profiles.append(((payload.get("model"), payload.get("effort", payload.get("reasoning_effort"))),
+                                 _timestamp_ms(latest.get("timestamp"))))
+        if not profiles:
+            return None
+        latest_profiles = [profile for profile, _ in profiles]
+        if all(timestamp is not None for _, timestamp in profiles):
+            newest = max(timestamp for _, timestamp in profiles)
+            latest_profiles = [profile for profile, timestamp in profiles if timestamp == newest]
+        model, effort = latest_profiles[0]
+        if any(candidate_model != model for candidate_model, _ in latest_profiles):
+            return None
+        if any(candidate_effort != effort for _, candidate_effort in latest_profiles):
+            effort = None
+        return model, effort
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+
+
+def _successor_profile(source_id: str, thinking: object = None, *, hint: bool = False) -> dict:
+    """Inherit the source runtime profile, falling back to root config if unavailable."""
     if thinking is not None and thinking not in ("xhigh", "max"):
         raise HandoffError("successor_thinking must be xhigh or max")
+    runtime = _source_runtime_profile(source_id)
+    if runtime and isinstance(runtime[0], str) and runtime[0] in _SUCCESSOR_MODELS:
+        model, effort = runtime
+        if effort in ("xhigh", "max"):
+            if not hint and thinking is not None and thinking != effort:
+                raise HandoffError("successor_thinking conflicts with the confirmed source effort")
+            return {"successor_model": model, "successor_thinking": effort}
+        return {"successor_model": model, "successor_thinking": thinking or "xhigh"}
     try:
         with (_codex_data_root() / "config.toml").open(encoding="utf-8-sig") as stream:
             settings = tomllib.loads(stream.read())
@@ -1156,7 +1219,6 @@ def _successor_profile(thinking: object = None) -> dict:
     return {"successor_model": model, "successor_thinking": thinking or (
         "max" if settings.get("model_reasoning_effort") == "max" else "xhigh"
     )}
-
 
 def _scan_local_creation_evidence(
     *, source_id: str, operation_ids: list[str], identity: dict, successor_title: str,
@@ -3413,7 +3475,7 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
     data, action = _check_request(request)
     source_id = data["source_thread_id"]
     if action == "successor_profile":
-        return _successor_profile(data.get("successor_thinking"))
+        return _successor_profile(source_id, data.get("successor_thinking"))
     if action == "bootstrap_status":
         if _current_thread_id() != data["successor_thread_id"]:
             raise HandoffError("actual runtime thread ID does not match the requested successor")
@@ -3473,13 +3535,13 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             previous_profile = (existing_receipt or {}).get("successor_profile")
             override = data.get("successor_thinking", (existing_receipt or {}).get("successor_thinking_override"))
             if existing_receipt and (existing_receipt.get("state") != "prepared" or
-                                     (existing_receipt.get("creation_attempt", 0) and previous_profile)):
+                                     existing_receipt.get("creation_attempt", 0)):
                 # A started operation keeps its original pair, including legacy receipts without one.
                 if "successor_thinking" in data and data["successor_thinking"] != (previous_profile or {}).get("successor_thinking"):
                     raise HandoffError("cannot change the successor model of a started operation")
                 profile = previous_profile
             else:
-                profile = _successor_profile(override)
+                profile = _successor_profile(source_id, override, hint="successor_thinking" not in data)
             if profile:
                 data["successor_profile"] = profile
             body = _handoff_markdown(data)
@@ -3603,8 +3665,8 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 raise HandoffError("checkpoint has no successor profile; refresh before creating")
             if "successor_profile" in data and data["successor_profile"] != profile:
                 raise HandoffError("requested successor profile differs from the checkpoint")
-            if not receipt.get("creation_attempt") and _successor_profile(receipt.get("successor_thinking_override")) != profile:
-                raise HandoffError("config.toml successor profile changed; refresh the checkpoint before creating")
+            if not receipt.get("creation_attempt") and _successor_profile(source_id, receipt.get("successor_thinking_override"), hint=True) != profile:
+                raise HandoffError("source successor profile changed; refresh the checkpoint before creating")
             access_preflight = None
             if receipt.get("project_connection") == "connected":
                 if "successor_access_preflight" not in data:

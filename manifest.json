@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-20T12:18:48+03:00",
+  "generated_at": "2026-12-20T16:24:13+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -16,8 +16,8 @@
     },
     {
       "path": "AGENTS.md",
-      "sha256": "5474b791b54db8999271ff77386d566991f849c0544627e67bb7aa7c7ca3721b",
-      "size": 11435
+      "sha256": "f6d11d9077e38ad892c6b6e23a3487454c58a221aa8bddcedf13e196850d0e83",
+      "size": 11455
     },
     {
       "path": "INSTALL.md",
@@ -236,8 +236,8 @@
     },
     {
       "path": "cux-v3/policies/PROCESS_LIFECYCLE.md",
-      "sha256": "f45bb2b812243cc787fed3ce564a256a3ebf770b976618edde2c4671272c9ff3",
-      "size": 69217
+      "sha256": "ad8d1cb297b1c8d5a8ca5c5ac148ef2bc9b3f8d88d67f2bd3899b4c4d539278b",
+      "size": 70029
     },
     {
       "path": "cux-v3/policies/QUALITY_LOG.md",
@@ -246,8 +246,8 @@
     },
     {
       "path": "cux-v3/policies/ROUTING.md",
-      "sha256": "7eee1c3cdd1f5fc44acbbafad32623973a06ae5cc2dbb371013fbc04eace7dbf",
-      "size": 73030
+      "sha256": "d1403c7786f1da62f50298c9157c2d064781d89fc43f3914e3e9dbe3d1291cff",
+      "size": 73159
     },
     {
       "path": "cux-v3/policies/TASK_SEPARATION.md",
@@ -356,8 +356,8 @@
     },
     {
       "path": "cux-v3/tools/cux_handoff.py",
-      "sha256": "766fcd2e79f4d44c5fcc1d8a8dcc0511c57a909003db273329df4d03549783a0",
-      "size": 228277
+      "sha256": "b99deaa9de6a258adefafd8051be88ff9c86e9559c50017b91d16a9efa83631d",
+      "size": 231572
     },
     {
       "path": "cux-v3/tools/cux_inventory.py",
@@ -586,8 +586,8 @@
     },
     {
       "path": "tests/check-routing-v2.py",
-      "sha256": "53e96544f5bd4e4e937c87b9fbf08616d60713b9a386702ef7eaaab83f3f421e",
-      "size": 42689
+      "sha256": "1ddaa1a0ad3812a73c202552c4da1d39cbf4d487a38b5b73e55362691730a99e",
+      "size": 43176
     },
     {
       "path": "tests/fixtures/AGENTS.md",
@@ -676,8 +676,8 @@
     },
     {
       "path": "tests/test_cux_handoff.py",
-      "sha256": "f21c6682a1b86a9e9005747172bca81279e7fe64c4d7c5921ea3d838e24ebe3b",
-      "size": 184025
+      "sha256": "8a73fd98477104f271aba102078e00846e6c93602504602af3208546c0ec8946",
+      "size": 192667
     },
     {
       "path": "tests/test_cux_launch.py",

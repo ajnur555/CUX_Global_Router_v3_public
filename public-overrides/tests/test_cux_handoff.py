@@ -231,7 +231,7 @@ class HandoffTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.base = Path(self.temp.name)
-        profile_patch = patch.object(handoff, "_successor_profile", side_effect=lambda thinking=None: {
+        profile_patch = patch.object(handoff, "_successor_profile", side_effect=lambda source_id, thinking=None, **kwargs: {
             "successor_model": "gpt-6.3-astra", "successor_thinking": thinking or "xhigh",
         })
         profile_patch.start()
@@ -3257,6 +3257,138 @@ class SuccessorProfileTests(unittest.TestCase):
 
     def call(self, request):
         return handoff.handle(request, root_override=self.base / "handoffs")
+
+    def rollout(self, thread_id, records, *, meta_id=None, archived=False):
+        directory = self.base / ("archived_sessions" if archived else "sessions/2026/12/20")
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"rollout-2026-12-20T12-00-00-{thread_id}.jsonl"
+        entries = [{"type": "session_meta", "payload": {"id": meta_id or thread_id}}]
+        entries.extend({"type": "turn_context", "payload": item} for item in records)
+        path.write_text("".join(json.dumps(item) + "\n" for item in entries), encoding="utf-8")
+        return path
+
+    def test_source_runtime_overrides_opposite_config(self):
+        for model, config, effort in (("gpt-6.3-astra", "gpt-6.2-sol", "max"),
+                                      ("gpt-6.2-sol", "gpt-6.3-astra", "xhigh")):
+            with self.subTest(model=model):
+                self.configure(config, "max" if effort == "xhigh" else "xhigh")
+                self.rollout(SOURCE, [{"model": model, "effort": effort}])
+                expected = {"successor_model": model, "successor_thinking": effort}
+                self.assertEqual(self.call(transition("successor_profile")), expected)
+                self.assertEqual(self.call(transition("successor_profile", successor_thinking=effort)), expected)
+                with self.assertRaisesRegex(handoff.HandoffError, "conflicts"):
+                    self.call(transition("successor_profile", successor_thinking="xhigh" if effort == "max" else "max"))
+
+    def test_source_latest_context_and_missing_or_unsupported_values(self):
+        self.configure("gpt-6.2-sol", "max")
+        self.rollout(OTHER, [{"model": "gpt-6.3-astra", "effort": "xhigh"}])
+        self.assertEqual(self.call(transition("successor_profile"))["successor_model"], "gpt-6.2-sol")
+        self.rollout(SOURCE, [{"model": "gpt-6.3-astra", "effort": "max"}], meta_id=OTHER)
+        self.assertEqual(self.call(transition("successor_profile"))["successor_model"], "gpt-6.2-sol")
+        path = self.rollout(SOURCE, [{"model": "gpt-6.3-astra", "effort": "max"},
+                                     {"model": "unsupported", "effort": "xhigh"}])
+        self.assertEqual(self.call(transition("successor_profile")), {
+            "successor_model": "gpt-6.2-sol", "successor_thinking": "max",
+        })
+        self.rollout(SOURCE, [{"model": "gpt-6.3-astra", "effort": "high"}])
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write('{"type":')
+        self.assertEqual(self.call(transition("successor_profile")), {
+            "successor_model": "gpt-6.3-astra", "successor_thinking": "xhigh",
+        })
+        self.assertEqual(self.call(transition("successor_profile", successor_thinking="max"))["successor_thinking"], "max")
+        self.rollout(SOURCE, [{}])
+        self.assertEqual(self.call(transition("successor_profile"))["successor_model"], "gpt-6.2-sol")
+
+    def test_duplicate_source_rollouts_and_chronological_conflicts(self):
+        self.configure("gpt-6.2-sol")
+        source = self.rollout(SOURCE, [{"model": "gpt-6.3-astra", "effort": "max"}])
+        archived = self.rollout(SOURCE, [{"model": "gpt-6.3-astra", "effort": "max"}], archived=True)
+        self.assertEqual(self.call(transition("successor_profile"))["successor_model"], "gpt-6.3-astra")
+
+        def set_context(path, model, effort, timestamp):
+            records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+            records[-1].update(timestamp=timestamp, payload={"model": model, "effort": effort})
+            path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+
+        set_context(source, "gpt-6.3-astra", "max", "2026-12-20T12:01:00Z")
+        set_context(archived, "gpt-6.2-sol", "xhigh", "2026-12-20T12:00:00Z")
+        self.assertEqual(self.call(transition("successor_profile")), {
+            "successor_model": "gpt-6.3-astra", "successor_thinking": "max",
+        })
+        set_context(archived, "gpt-6.2-sol", "xhigh", "2026-12-20T12:01:00Z")
+        self.assertEqual(self.call(transition("successor_profile"))["successor_model"], "gpt-6.2-sol")
+        set_context(archived, "gpt-6.2-sol", "xhigh", None)
+        self.assertEqual(self.call(transition("successor_profile"))["successor_model"], "gpt-6.2-sol")
+
+        self.configure("gpt-6.2-sol", "max")
+        set_context(archived, "gpt-6.3-astra", "xhigh", "2026-12-20T12:00:00Z")
+        self.assertEqual(self.call(transition("successor_profile")), {
+            "successor_model": "gpt-6.3-astra", "successor_thinking": "max",
+        })
+        set_context(archived, "unsupported", "xhigh", "2026-12-20T12:02:00Z")
+        self.assertEqual(self.call(transition("successor_profile")), {
+            "successor_model": "gpt-6.2-sol", "successor_thinking": "max",
+        })
+
+        timestamp = "2026-12-20T12:01:00Z"
+        for source_timestamp, archived_timestamp in ((timestamp, timestamp), (timestamp, None), (None, None)):
+            with self.subTest(source_timestamp=source_timestamp, archived_timestamp=archived_timestamp):
+                set_context(source, "gpt-6.3-astra", "max", source_timestamp)
+                set_context(archived, "gpt-6.3-astra", "xhigh", archived_timestamp)
+                self.assertEqual(self.call(transition("successor_profile")), {
+                    "successor_model": "gpt-6.3-astra", "successor_thinking": "xhigh",
+                })
+                self.assertEqual(self.call(transition("successor_profile", successor_thinking="max")), {
+                    "successor_model": "gpt-6.3-astra", "successor_thinking": "max",
+                })
+
+    def test_duplicate_source_rollouts_skip_copies_without_turn_context(self):
+        self.configure("gpt-6.2-sol")
+        context = [{"model": "gpt-6.3-astra", "effort": "max"}]
+        expected = {"successor_model": "gpt-6.3-astra", "successor_thinking": "max"}
+        self.rollout(SOURCE, context)
+        self.rollout(SOURCE, [], archived=True)
+        self.assertEqual(self.call(transition("successor_profile")), expected)
+
+        self.rollout(SOURCE, [])
+        self.rollout(SOURCE, context, archived=True)
+        self.assertEqual(self.call(transition("successor_profile")), expected)
+
+        self.rollout(SOURCE, [], archived=True)
+        self.assertEqual(self.call(transition("successor_profile")), {
+            "successor_model": "gpt-6.2-sol", "successor_thinking": "xhigh",
+        })
+
+    def test_legacy_prepared_override_is_hint_on_refresh_and_mark(self):
+        self.configure("gpt-6.2-sol")
+        self.call(prepare_request(successor_thinking="xhigh"))
+        self.rollout(SOURCE, [{"model": "gpt-6.3-astra", "effort": "max"}])
+        with self.assertRaisesRegex(handoff.HandoffError, "profile changed"):
+            self.call(drained_transition("mark_pending_creation"))
+        with self.assertRaisesRegex(handoff.HandoffError, "conflicts"):
+            self.call(prepare_request(action="refresh_checkpoint", successor_thinking="xhigh"))
+        refreshed = self.call(prepare_request(action="refresh_checkpoint"))
+        expected = {"successor_model": "gpt-6.3-astra", "successor_thinking": "max"}
+        self.assertEqual(refreshed["receipt"]["successor_profile"], expected)
+        self.assertEqual(self.call(drained_transition("mark_pending_creation"))["receipt"]["successor_profile"], expected)
+
+    def test_runtime_changes_refresh_prepared_but_preserve_started_profile(self):
+        self.configure("gpt-6.2-sol")
+        self.rollout(SOURCE, [{"model": "gpt-6.3-astra", "effort": "max"}])
+        prepared = self.call(prepare_request())
+        profile = prepared["receipt"]["successor_profile"]
+        self.assertEqual(profile, {"successor_model": "gpt-6.3-astra", "successor_thinking": "max"})
+        self.rollout(SOURCE, [{"model": "gpt-6.2-sol", "effort": "xhigh"}])
+        with self.assertRaisesRegex(handoff.HandoffError, "profile changed"):
+            self.call(drained_transition("mark_pending_creation"))
+        self.call(prepare_request(action="refresh_checkpoint"))
+        pending = self.call(drained_transition("mark_pending_creation"))
+        self.assertEqual(pending["receipt"]["successor_profile"]["successor_model"], "gpt-6.2-sol")
+        self.rollout(SOURCE, [{"model": "gpt-6.3-astra", "effort": "max"}])
+        with patch.object(handoff, "_source_runtime_profile", side_effect=AssertionError("started profile recalculated")):
+            self.assertEqual(self.call(transition("status"))["receipt"]["successor_profile"],
+                             pending["receipt"]["successor_profile"])
 
     def test_selects_root_model_and_explicit_max_in_both_directions(self):
         for model in ("gpt-6.2-sol", "gpt-6.3-astra"):

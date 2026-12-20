@@ -478,7 +478,9 @@ for policy_name, policy_text, marker, requirements in (
 rotation = process.split('## Автоматическая ротация длинного main', 1)[1]
 selection = next(line for line in rotation.splitlines() if line.startswith('5. После drain'))
 assert all(value in selection for value in ('successor_profile', 'config.toml', 'gpt-6.2-sol', 'gpt-6.3-astra',
-    'xhigh', 'max', 'прямому выбору пользователя', 'actual runtime', 'rotation_pending', 'владение у исходного чата',
+    'xhigh', 'max', 'по последнему `turn_context` rollout-сессии точного `source_thread_id`',
+    'используется только как fallback при недоступной или неподдерживаемой фактической модели',
+    'actual runtime', 'rotation_pending', 'владение у исходного чата',
     'Координатора', 'Архитектора', 'mark_pending_creation'))
 create = next(line for line in rotation.splitlines() if 'В `create_thread` передай' in line)
 sol, astra = create.split('либо', 1)
@@ -486,6 +488,8 @@ assert all(value in sol for value in ('successor_model', 'successor_thinking', '
 assert all(value in sol for value in ('model: "gpt-6.2-sol"', 'thinking: "xhigh"', '"max"'))
 assert all(value in astra for value in ('model: "gpt-6.3-astra"', 'thinking: "xhigh"', '"max"'))
 assert '"persistent"' not in create and 'не создавай дубликат' in create
+assert 'После начала создания сверяй сохранённую пару этой операции' in create
+assert 'Не пересчитывай её по более позднему turn_context или изменённому config.toml' in create
 readback = rotation.split('До durable `release_ownership`', 1)[1].splitlines()[0]
 assert all(value in readback for value in ('actual runtime metadata', '`model`/`thinking`', 'rotation_pending', 'владение у исходного чата'))
 
