@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-20T18:00:54+03:00",
+  "generated_at": "2026-12-20T19:29:59+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -16,8 +16,8 @@
     },
     {
       "path": "AGENTS.md",
-      "sha256": "f6d11d9077e38ad892c6b6e23a3487454c58a221aa8bddcedf13e196850d0e83",
-      "size": 11455
+      "sha256": "fa13679a0709d39b0abb59cb2a9abef681ca8d7be601af18a29b8987ce3d48d1",
+      "size": 11828
     },
     {
       "path": "INSTALL.md",
@@ -236,8 +236,8 @@
     },
     {
       "path": "cux-v3/policies/PROCESS_LIFECYCLE.md",
-      "sha256": "ad8d1cb297b1c8d5a8ca5c5ac148ef2bc9b3f8d88d67f2bd3899b4c4d539278b",
-      "size": 70029
+      "sha256": "b7278ab22f054bccc1ecbd3fda2666290a27b48e21fea77e73d96b73ac4b7852",
+      "size": 76225
     },
     {
       "path": "cux-v3/policies/QUALITY_LOG.md",
@@ -246,13 +246,13 @@
     },
     {
       "path": "cux-v3/policies/ROUTING.md",
-      "sha256": "815bc8547572635d09a17e4c3cbb58230f92342a3bdd468148e263da0f250730",
-      "size": 74921
+      "sha256": "d4aa13c786914cfeecdb91ef1451a41a616c19ce2737d42e5a9b525eb8c87571",
+      "size": 75357
     },
     {
       "path": "cux-v3/policies/TASK_SEPARATION.md",
-      "sha256": "4317b6111481c8eb8c3e5971691cb43b439853528e7ebd56d6fa20f6aa0ca155",
-      "size": 43741
+      "sha256": "d76c5a7a8821142d6b52a13e5816d9fac01a9ee87ea73f3bb34eb5b77c2fdb27",
+      "size": 45489
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
