@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -309,7 +310,7 @@ def _is_placeholder(value: str) -> bool:
     return lowered.startswith(("os.environ", "process.env", "getenv(", "env."))
 
 
-def _content_rules(line: str) -> set[str]:
+def _content_rules(line: str, runtime_values: set[int] | None = None) -> set[str]:
     rules: set[str] = set()
     if any(_valid_ipv4(match.group(0)) for match in IPV4_PATTERN.finditer(line)):
         rules.add("ipv4")
@@ -327,10 +328,121 @@ def _content_rules(line: str) -> set[str]:
         if pattern.search(line):
             rules.add("secret_value")
     for match in CREDENTIAL_ASSIGNMENT_PATTERN.finditer(line):
+        if runtime_values and match.start("value") in runtime_values and not match.group("quote"):
+            continue
         value = match.group("value")
         if not _is_placeholder(value):
             rules.add("secret_value")
     return rules
+
+
+_CREDENTIAL_NAME = re.compile(
+    r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|"
+    r"password|passphrase|secret|token)$", re.IGNORECASE
+)
+
+
+def _credential_name(name: str) -> bool:
+    return bool(_CREDENTIAL_NAME.fullmatch(name.lstrip("_")))
+
+
+def _python_credentials(content: str) -> tuple[dict[int, set[int]], set[int]]:
+    """Locate proven runtime expressions and literal credential fields in Python."""
+    tree = ast.parse(content)
+    lines = content.splitlines()
+    runtime: dict[int, set[int]] = {}
+    literals: set[int] = set()
+
+    def position(node: ast.AST) -> tuple[int, int]:
+        line = node.lineno
+        # AST columns count UTF-8 bytes; regex columns count characters.
+        column = len(lines[line - 1].encode("utf-8")[:node.col_offset].decode("utf-8"))
+        return line, column
+
+    def target_names(node: ast.AST):
+        if isinstance(node, ast.Name):
+            yield node.id
+        elif isinstance(node, ast.Attribute):
+            yield node.attr
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            for item in node.elts:
+                yield from target_names(item)
+
+    def inspect_value(value: ast.AST, parameters: set[str]):
+        def embedded_literals(node: ast.AST):
+            if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+                literal = node.value.decode("utf-8", errors="replace") if isinstance(node.value, bytes) else node.value
+                if len(literal) >= 8 and not _is_placeholder(literal):
+                    literals.add(node.lineno)
+                    return True
+                return False
+            numeric_node = node
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+                numeric_node = node.operand
+            if (isinstance(numeric_node, ast.Constant)
+                    and type(numeric_node.value) in (int, float, complex)
+                    and len(str(ast.literal_eval(node))) >= 8):
+                literals.add(node.lineno)
+                return True
+            # Lookup names are references, but defaults and other arguments are values.
+            if (isinstance(node, ast.Subscript) and ast.unparse(node.value) in ("config", "os.environ")
+                    and isinstance(node.slice, ast.Constant)):
+                children = [node.value]
+            elif isinstance(node, ast.Call) and ast.unparse(node.func) in (
+                "os.getenv", "config.get", "os.environ.get",
+            ) and node.args and isinstance(node.args[0], ast.Constant):
+                children = [node.func, *node.args[1:], *node.keywords]
+            else:
+                children = ast.iter_child_nodes(node)
+            found = False
+            for child in children:
+                found = embedded_literals(child) or found
+            return found
+
+        if embedded_literals(value) or isinstance(value, ast.Constant):
+            return
+        if isinstance(value, (ast.Call, ast.Attribute, ast.Subscript)) or (
+            isinstance(value, ast.Name) and value.id in parameters
+        ):
+            line, column = position(value)
+            runtime.setdefault(line, set()).add(column)
+
+    def visit(node: ast.AST, parameters: set[str]):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            args = node.args
+            parameters = {arg.arg for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]}
+            # A reassigned parameter is no longer evidence of a runtime input.
+            body = node.body if isinstance(node.body, list) else [node.body]
+            parameters.difference_update(
+                part.id for item in body for part in ast.walk(item)
+                if isinstance(part, ast.Name) and isinstance(part.ctx, (ast.Store, ast.Del))
+            )
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, (ast.Tuple, ast.List)) and isinstance(node.value, (ast.Tuple, ast.List)):
+                    if (len(target.elts) == len(node.value.elts)
+                            and any(_credential_name(name) for name in target_names(target))
+                            and all(isinstance(item, ast.Name) and item.id in parameters for item in node.value.elts)):
+                        line, column = position(node.value)
+                        runtime.setdefault(line, set()).add(column)
+                    pairs = zip(target.elts, node.value.elts)
+                    for left, right in pairs:
+                        if any(_credential_name(name) for name in target_names(left)):
+                            inspect_value(right, parameters)
+                elif any(_credential_name(name) for name in target_names(target)):
+                    inspect_value(node.value, parameters)
+        elif isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values):
+                if isinstance(key, ast.Constant) and isinstance(key.value, str) and _credential_name(key.value):
+                    inspect_value(value, parameters)
+        elif isinstance(node, ast.keyword) and node.arg and _credential_name(node.arg):
+            inspect_value(node.value, parameters)
+        for child in ast.iter_child_nodes(node):
+            visit(child, parameters)
+
+    visit(tree, set())
+    return runtime, literals
 
 
 def _path_rules(relative: str) -> set[str]:
@@ -361,8 +473,18 @@ def _scan_tree(root: Path) -> list[tuple[str, str, int | None]]:
             except (OSError, UnicodeDecodeError):
                 findings.append((relative, "non_utf8_or_unreadable", None))
                 continue
+            runtime: dict[int, set[int]] = {}
+            literals: set[int] = set()
+            if path.suffix.casefold() == ".py":
+                try:
+                    runtime, literals = _python_credentials(content)
+                except (SyntaxError, ValueError, RecursionError):
+                    findings.append((relative, "unparseable_python", None))
             for line_number, line in enumerate(content.splitlines(), start=1):
-                for rule in sorted(_content_rules(line)):
+                rules = _content_rules(line, runtime.get(line_number))
+                if line_number in literals:
+                    rules.add("secret_value")
+                for rule in sorted(rules):
                     findings.append((relative, rule, line_number))
     return findings
 

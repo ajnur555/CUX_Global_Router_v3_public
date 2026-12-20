@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-20T19:29:59+03:00",
+  "generated_at": "2026-12-20T23:40:05+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -395,6 +395,11 @@
       "size": 34943
     },
     {
+      "path": "cux-v3/tools/cux_routine_client.py",
+      "sha256": "c13c68f45406d4afd4064e4967453a1f94984b8f40973dcb7809e2960df472a4",
+      "size": 52826
+    },
+    {
       "path": "cux-v3/tools/cux_runner.py",
       "sha256": "3dd1e22f786d0272396d80709a3f674700f6843756dc707ada48e573ce25065d",
       "size": 40789
@@ -496,8 +501,8 @@
     },
     {
       "path": "scripts/build-public-export.py",
-      "sha256": "29b091fee769b082b9f27fce8d7b04c01d32bbc3d5f2547bedf69e73592e8c6a",
-      "size": 22486
+      "sha256": "9b4c6f75e717534fb171162f0a9784b70353ac46198d4bb94363aa31f5b1325b",
+      "size": 28678
     },
     {
       "path": "scripts/daily-learning-review.ps1",
@@ -710,6 +715,11 @@
       "size": 42620
     },
     {
+      "path": "tests/test_cux_routine_client.py",
+      "sha256": "01e90469da14c52e52c63b944720a9b23103f30d6043d64af801e5ae363e409d",
+      "size": 44486
+    },
+    {
       "path": "tests/test_cux_runner.py",
       "sha256": "7e43d5a5b55ca675702b8d628a1f2408b43d6d726a092dbb8adb9bf5653f2f06",
       "size": 25899
@@ -738,6 +748,11 @@
       "path": "tests/test_install_macos.py",
       "sha256": "a0a15ffc10cc9d353ffc6b90c88eecac2bdd1127b0d3a7b0a27f37f0b05cb47d",
       "size": 15860
+    },
+    {
+      "path": "tests/test_public_export.py",
+      "sha256": "bca6ef6cd3ada10bcb93a001777719ed531c8d999f0cc2e21542d7777ba8afaf",
+      "size": 3661
     }
   ]
 }

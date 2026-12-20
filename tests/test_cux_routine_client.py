@@ -1,0 +1,679 @@
+"""Unit coverage of local Routine primitives; no live client is installed here."""
+import sys
+import hashlib
+import json
+import tempfile
+import threading
+import unittest
+import uuid
+from contextlib import ExitStack
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import MagicMock, Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cux-v3" / "tools"))
+import cux_routine_client as routine
+
+
+def local_context(directory, role="source"):
+    source, successor, project = (str(uuid.uuid4()) for _ in range(3))
+    digest = "a" * 64
+    operation = str(uuid.uuid5(uuid.UUID(source), digest))
+    receipt = {"schema_version": 2, "state": "created", "creation_attempt": 1,
+               "operation_id": operation, "handoff_sha256": digest,
+               "source_thread_id": source, "successor_thread_id": successor,
+               "successor_title": "Task v1.2", "project_id": project,
+               "canonical_direction": "direction", "project_connection": "connected",
+               "ownership_release": None, "successor_acceptance": None,
+               "creation_attempts": [{"result": "created", "creation_attempt": 1,
+                                      "operation_id": operation, "successor_thread_id": successor}]}
+    actor = source if role == "source" else successor
+    ctx = routine.LocalContext(Path(directory), role, actor, receipt, 123)
+    expected = {key: receipt[key] for key in ("operation_id", "handoff_sha256", "creation_attempt",
+                "successor_thread_id", "successor_title")}
+    expected.update(native_project_id=project, predecessor_thread_id=source, created_epoch=123,
+                    project_id="workspace", direction_id="direction-id", subject_id="principal",
+                    device_id="device", profile="author", project_token_hash="b" * 64,
+                    api_only=True, courier_continuity=False)
+    return ctx, expected
+
+
+def proof(expected, state):
+    return dict(expected, state=state, old_credential_revoked=(state == "confirmed"))
+
+
+def identity_for(ctx, expected, *, successor=False):
+    return routine.AssignmentIdentity(expected["project_id"], expected["native_project_id"],
+        expected["successor_thread_id"] if successor else expected["predecessor_thread_id"],
+        expected["device_id"], expected["direction_id"], expected["subject_id"],
+        "independent-token", expected["profile"],
+        ctx.created_epoch if successor else ctx.created_epoch - 1, expected["api_only"],
+        expected["courier_continuity"], True, None)
+
+
+class RoutineTests(unittest.TestCase):
+    def test_two_accepted_recipient_credentials_become_own_sources_on_both_stores(self):
+        for platform in ("win32", "darwin"):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                entries, protected, receipts = {}, {}, {}
+
+                def keychain(account, *, value=None):
+                    if value is not None:
+                        entries[account] = value
+                        return None
+                    return entries.get(account)
+
+                def dpapi(value, *, protect):
+                    if protect:
+                        cipher = ("cipher-%d" % len(protected)).encode()
+                        protected[cipher] = value
+                        return cipher
+                    return protected[value]
+
+                def item_path(actor, operation):
+                    return root / (actor + "-" + operation + ".dpapi")
+
+                status = {"ownership_released": True, "successor_accepted": True}
+                current = [None]
+                previous_thread = None
+                previous_binding = None
+                with patch.object(routine.sys, "platform", platform), \
+                     patch.object(routine, "_keychain", side_effect=keychain), \
+                     patch.object(routine, "_dpapi", side_effect=dpapi), \
+                     patch.object(routine, "_recipient_path", side_effect=item_path), \
+                     patch.object(routine.handoff, "_current_thread_id", side_effect=lambda: current[0]), \
+                     patch.object(routine.handoff, "_test_root", return_value=root), \
+                     patch.object(routine.handoff, "_safe_root", return_value=root), \
+                     patch.object(routine.handoff, "_read_receipt", side_effect=lambda _: receipts[current[0]]), \
+                     patch.object(routine.handoff, "handle", side_effect=lambda _: dict(status)), \
+                     patch.object(routine, "prepared_source", return_value={"operation_id": "next"}), \
+                     patch.object(routine, "_Transport") as transport, \
+                     patch.object(routine, "_project_check"):
+                    (root / "CREATION-RECEIPT.json").write_text("{}")
+                    for turn in range(2):
+                        ctx, binding = local_context(directory, "successor")
+                        if previous_thread is not None:
+                            operation = str(uuid.uuid5(uuid.UUID(previous_thread), ctx.receipt["handoff_sha256"]))
+                            ctx.receipt.update(source_thread_id=previous_thread, operation_id=operation)
+                            ctx.receipt["project_id"] = previous_binding["native_project_id"]
+                            ctx.receipt["creation_attempts"][0]["operation_id"] = operation
+                            binding.update(predecessor_thread_id=previous_thread, operation_id=operation)
+                            for field in ("project_id", "native_project_id", "direction_id", "subject_id",
+                                          "device_id", "profile", "api_only", "courier_continuity"):
+                                binding[field] = previous_binding[field]
+                        identity = identity_for(ctx, binding, successor=True)
+                        current[0] = identity.thread_id
+                        operation = ctx.receipt["operation_id"]
+                        secret = ("x" if turn == 0 else "y") * 43
+                        binding["project_token_hash"] = hashlib.sha256(secret.encode()).hexdigest()
+                        path = None if platform == "darwin" else item_path(identity.thread_id, operation)
+                        store = routine.ProtectedStorage(identity, "recipient", operation=operation, path=path)
+                        store.create(secret.encode())
+                        journal = root / ("routine-" + operation + "-successor.json")
+                        journal.write_text(json.dumps({"role": "successor", "actor": identity.thread_id,
+                                                       "binding": binding}))
+                        journal.with_name(journal.stem + "-result.json").write_text(json.dumps(
+                            {"status": "verified", "receipt": proof(binding, "confirmed")}))
+                        receipts[identity.thread_id] = ctx.receipt
+                        source_identity = replace(identity, token_id="confirmed-token", previous_known=True,
+                            previous=routine.PreviousAssignment("id", ctx.receipt["source_thread_id"],
+                                                                "host", "old-token"))
+                        kwargs = dict(previous_source_id=ctx.receipt["source_thread_id"],
+                                      previous_operation_id=operation)
+                        routine.SourceClient(identity.thread_id, identity.native_project_id, "direction",
+                                             source_identity, **kwargs)
+                        self.assertEqual(transport.call_args.args[1], secret)
+                        status["successor_accepted"] = False
+                        with self.assertRaises(routine.RoutineError):
+                            routine.SourceClient(identity.thread_id, identity.native_project_id, "direction",
+                                                 source_identity, **kwargs)
+                        status["successor_accepted"] = True
+                        event = journal.with_name(journal.stem + "-result.json")
+                        event.write_text(json.dumps({"status": "verified", "receipt": proof(binding, "pending")}))
+                        with self.assertRaises(routine.RoutineError):
+                            routine.SourceClient(identity.thread_id, identity.native_project_id, "direction",
+                                                 source_identity, **kwargs)
+                        event.write_text(json.dumps({"status": "verified", "receipt": proof(binding, "confirmed")}))
+                        with self.assertRaises(routine.RoutineError):
+                            routine.SourceClient(identity.thread_id, identity.native_project_id, "direction",
+                                                 replace(source_identity, device_id="other"), **kwargs)
+                        with self.assertRaises(routine.RoutineError):
+                            routine.SourceClient(identity.thread_id, identity.native_project_id, "direction",
+                                                 source_identity, previous_source_id=ctx.receipt["source_thread_id"],
+                                                 previous_operation_id=str(uuid.uuid4()))
+                        previous_thread = identity.thread_id
+                        previous_binding = binding
+
+    def test_protected_storage_dpapi_binding_and_no_plaintext(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctx, expected = local_context(directory, "successor")
+            identity = identity_for(ctx, expected, successor=True)
+            path = Path(directory) / "item.dpapi"
+            def dpapi(value, *, protect):
+                return b"ciphertext" if protect else saved[0]
+            saved = []
+            def encrypt(value, *, protect):
+                if protect:
+                    saved.append(value)
+                return dpapi(value, protect=protect)
+            with patch.object(routine, "_dpapi", side_effect=encrypt):
+                store = routine.ProtectedStorage(identity, "recipient", operation=ctx.receipt["operation_id"], path=path)
+                store.create(b"x" * 43)
+                self.assertEqual(store.read(), b"x" * 43)
+                self.assertNotIn(b"x" * 43, path.read_bytes())
+                for field in ("device_id", "direction_id", "thread_id", "profile", "project_id"):
+                    changed = replace(identity, **{field: "reader" if field == "profile" else "other"})
+                    other = routine.ProtectedStorage(changed, "recipient", operation=ctx.receipt["operation_id"], path=path)
+                    with self.subTest(field=field), self.assertRaises(routine.RoutineError):
+                        other.read()
+                with self.assertRaises(routine.RoutineError):
+                    store.create(b"y" * 43)
+
+    def test_keychain_exact_account_and_failure_are_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctx, expected = local_context(directory, "successor")
+            identity = identity_for(ctx, expected, successor=True)
+            entries = {}
+            def keychain(account, *, value=None):
+                if value is not None:
+                    if account in entries:
+                        raise routine.RoutineError("duplicate")
+                    entries[account] = value
+                    return None
+                return entries.get(account)
+            with patch.object(routine.sys, "platform", "darwin"), patch.object(routine, "_keychain", side_effect=keychain):
+                store = routine.ProtectedStorage(identity, "recipient", operation=ctx.receipt["operation_id"])
+                self.assertIsNone(store.read())
+                store.create(b"z" * 43)
+                self.assertEqual(store.read(), b"z" * 43)
+                for field in ("device_id", "direction_id", "thread_id", "profile", "project_id"):
+                    changed = replace(identity, **{field: "reader" if field == "profile" else "other"})
+                    other = routine.ProtectedStorage(changed, "recipient", operation=ctx.receipt["operation_id"])
+                    with self.subTest(field=field):
+                        self.assertIsNone(other.read())
+                with self.assertRaises(routine.RoutineError):
+                    store.create(b"z" * 43)
+                source = routine.ProtectedStorage(identity, "source")
+                self.assertIsNone(source.read())
+                with self.assertRaises(routine.RoutineError):
+                    source.create(b"z" * 43)
+            self.assertNotIn("z" * 43, repr(list(entries.keys())))
+
+    def test_source_restart_uses_exact_existing_intent_for_readback_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctx, expected = local_context(directory)
+            identity = identity_for(ctx, expected)
+            storage = Mock()
+            storage.read.return_value = b"simulated-secret"
+            transport = Mock()
+            transport._request.return_value = (200, proof(expected, "pending"))
+            with patch.object(routine, "created_context", return_value=ctx), \
+                 patch.object(routine, "ProtectedStorage", return_value=storage), \
+                 patch.object(routine, "_Transport", return_value=transport), \
+                 patch.object(routine, "_project_check"), patch.object(routine, "_revalidate"), \
+                 patch.object(routine.handoff, "_current_thread_id", return_value=ctx.actor):
+                with self.assertRaises(routine.RoutineError):
+                    routine.SourceClient(ctx.actor, expected["native_project_id"], "direction", identity,
+                                         readback_only=True)
+                routine.Journal(ctx).claim(expected)
+                with self.assertRaises(routine.RoutineError):
+                    routine.SourceClient(ctx.actor, expected["native_project_id"], "direction",
+                                         replace(identity, device_id="other"), readback_only=True)
+                client = routine.SourceClient(ctx.actor, expected["native_project_id"], "direction", identity,
+                                              readback_only=True)
+                with self.assertRaises(routine.RoutineError):
+                    client.stage_once(expected)
+                self.assertEqual(client.readback(), proof(expected, "pending"))
+                self.assertEqual([call.args[0] for call in transport._request.call_args_list], ["read"])
+                self.assertNotIn("simulated-secret", json.dumps(routine.Journal(ctx).status()))
+
+    def test_transport_is_pinned_and_rejects_unknown_route(self):
+        transport = routine._Transport("project", "simulated-key")
+        response = Mock()
+        response.status = 200
+        response.read.return_value = b'{}'
+        transport._opener = MagicMock()
+        transport._opener.open.return_value.__enter__ = Mock(return_value=response)
+        transport._opener.open.return_value.__exit__ = Mock(return_value=False)
+        self.assertEqual(transport._request("context"), (200, {}))
+        request = transport._opener.open.call_args.args[0]
+        self.assertEqual(request.full_url, "https://dev.<PRIVATE_DOMAIN>/api/project")
+        with self.assertRaises(routine.RoutineError):
+            transport._request("https://other.invalid")
+        with self.assertRaises(routine.RoutineError):
+            transport._request("read", "../../other")
+
+    def test_source_preflight_and_unknown_stage_never_repeat(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctx, expected = local_context(directory)
+            identity = identity_for(ctx, expected)
+            protected = Path(directory) / "own.dpapi"
+            protected.write_bytes(b"simulated-protected")
+            prepared = {key: ctx.receipt[key] for key in ("operation_id", "handoff_sha256")}
+            transport = Mock()
+            transport._request.return_value = (None, None)
+            with patch.object(routine, "prepared_source", return_value=prepared), \
+                 patch.object(routine, "created_context", return_value=ctx), \
+                 patch.object(routine, "_dpapi", return_value=b"simulated-secret"), \
+                 patch.object(routine, "_Transport", return_value=transport), \
+                 patch.object(routine, "_project_check"), \
+                 patch.object(routine, "_revalidate"), \
+                 patch.object(routine.handoff, "_current_thread_id", return_value=ctx.actor):
+                client = routine.SourceClient(ctx.actor, expected["native_project_id"], "direction", identity, protected)
+                with self.assertRaises(routine.RoutineError):
+                    client.stage_once(expected)
+                with self.assertRaises(routine.RoutineError):
+                    client.stage_once(expected)
+                self.assertEqual(transport._request.call_count, 1)
+                status = routine.Journal(ctx).status()
+                self.assertEqual(status["result"], {"status": "unavailable"})
+                self.assertNotIn("simulated-secret", json.dumps(status))
+
+    def test_source_rejects_missing_file_and_wrong_current_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctx, expected = local_context(directory)
+            identity = identity_for(ctx, expected)
+            with patch.object(routine, "prepared_source", return_value={}), \
+                 patch.object(routine, "_dpapi") as decrypt:
+                with self.assertRaises(routine.RoutineError):
+                    routine.SourceClient(ctx.actor, expected["native_project_id"], "direction", identity,
+                                         Path(directory) / "missing.dpapi")
+                with self.assertRaises(routine.RoutineError):
+                    routine.SourceClient(ctx.actor, expected["native_project_id"], "direction",
+                                         replace(identity, thread_id="other"), Path(directory) / "missing.dpapi")
+                decrypt.assert_not_called()
+
+    def test_recipient_verifier_pending_confirm_and_own_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctx, expected = local_context(directory, role="successor")
+            secret = "x" * 43
+            expected["project_token_hash"] = hashlib.sha256(secret.encode()).hexdigest()
+            identity = identity_for(ctx, expected, successor=True)
+            transport = Mock()
+            transport._request.side_effect = [(200, proof(expected, "pending")),
+                                               (200, proof(expected, "confirmed"))]
+            store = Mock()
+            store._own_secret.return_value = secret
+            with patch.object(routine, "created_context", return_value=ctx), \
+                 patch.object(routine, "RecipientStore", return_value=store), \
+                 patch.object(routine, "_Transport", return_value=transport), \
+                 patch.object(routine, "_project_check") as context_check, \
+                 patch.object(routine, "_revalidate"), \
+                 patch.object(routine.handoff, "_current_thread_id", return_value=ctx.actor):
+                client = routine.RecipientClient(ctx.receipt["source_thread_id"], expected["native_project_id"],
+                                                 "direction", identity, expected)
+                self.assertEqual(client.confirm_once()["state"], "confirmed")
+                context_check.assert_called_once_with(transport, identity)
+                self.assertEqual([call.args[0] for call in transport._request.call_args_list], ["read", "confirm"])
+                with self.assertRaises(routine.RoutineError):
+                    routine.RecipientClient(ctx.receipt["source_thread_id"], expected["native_project_id"],
+                                            "direction", replace(identity, principal_user_id="other"), expected)
+
+    def test_recipient_epoch_mismatch_rejected_before_storage_or_transport(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctx, expected = local_context(directory, role="successor")
+            identity = identity_for(ctx, expected, successor=True)
+            secret = "x" * 43
+            expected["project_token_hash"] = hashlib.sha256(secret.encode()).hexdigest()
+            invalid_epochs = (ctx.created_epoch + 1, float(ctx.created_epoch), str(ctx.created_epoch), True)
+            with patch.object(routine, "_revalidate"), \
+                 patch.object(routine.handoff, "_current_thread_id", return_value=ctx.actor), \
+                 patch.object(routine, "_recipient_path", return_value=ctx.root / "recipient.dpapi") as path, \
+                 patch.object(routine, "ProtectedStorage") as protected:
+                for epoch in invalid_epochs:
+                    with self.subTest(epoch=epoch), self.assertRaises(routine.RoutineError):
+                        routine.RecipientStore(ctx, replace(identity, created_epoch=epoch))
+                path.assert_not_called()
+                protected.assert_not_called()
+
+            store = Mock()
+            store._own_secret.return_value = secret
+            with patch.object(routine, "created_context", return_value=ctx), \
+                 patch.object(routine, "RecipientStore", return_value=store) as recipient, \
+                 patch.object(routine, "_Transport") as transport:
+                for epoch in invalid_epochs:
+                    with self.subTest(epoch=epoch), self.assertRaises(routine.RoutineError):
+                        routine.RecipientClient(ctx.receipt["source_thread_id"], expected["native_project_id"],
+                                                "direction", replace(identity, created_epoch=epoch), expected)
+                recipient.assert_not_called()
+                store._own_secret.assert_not_called()
+                transport.assert_not_called()
+
+    def test_changed_independent_successor_epoch_never_confirms(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctx, expected = local_context(directory, role="successor")
+            secret = "x" * 43
+            expected["project_token_hash"] = hashlib.sha256(secret.encode()).hexdigest()
+            identity = identity_for(ctx, expected, successor=True)
+            store = Mock()
+            store._own_secret.return_value = secret
+            transport = Mock()
+            transport._request.side_effect = [(200, proof(expected, "pending")),
+                                              (200, proof(expected, "confirmed"))]
+            with patch.object(routine, "created_context", return_value=ctx), \
+                 patch.object(routine, "RecipientStore", return_value=store), \
+                 patch.object(routine, "_Transport", return_value=transport), \
+                 patch.object(routine, "_revalidate"), \
+                 patch.object(routine.handoff, "_current_thread_id", return_value=ctx.actor):
+                client = routine.RecipientClient(ctx.receipt["source_thread_id"], expected["native_project_id"],
+                                                "direction", identity, expected)
+                for epoch in (ctx.created_epoch + 1, float(ctx.created_epoch)):
+                    with self.subTest(epoch=epoch), patch.object(client, "_identity", replace(identity, created_epoch=epoch)):
+                        with self.assertRaises(routine.RoutineError):
+                            client.confirm_once()
+                # Even the initial pending read is forbidden, so no POST confirm can follow.
+                transport._request.assert_not_called()
+
+    def test_denied_pending_read_does_not_confirm(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctx, expected = local_context(directory, role="successor")
+            secret = "x" * 43
+            expected["project_token_hash"] = hashlib.sha256(secret.encode()).hexdigest()
+            transport = Mock()
+            transport._request.return_value = (403, None)
+            store = Mock()
+            store._own_secret.return_value = secret
+            with patch.object(routine, "created_context", return_value=ctx), \
+                 patch.object(routine, "RecipientStore", return_value=store), \
+                 patch.object(routine, "_Transport", return_value=transport), \
+                 patch.object(routine, "_revalidate"):
+                client = routine.RecipientClient(ctx.receipt["source_thread_id"], expected["native_project_id"],
+                    "direction", identity_for(ctx, expected, successor=True), expected)
+                with self.assertRaises(routine.RoutineError):
+                    client.confirm_once()
+                self.assertEqual(transport._request.call_count, 1)
+                self.assertEqual(transport._request.call_args.args[0], "read")
+    def test_project_context_compares_independent_registration(self):
+        prior = routine.PreviousAssignment("receipt", "old-thread", "old-host", "old-token")
+        identity = routine.AssignmentIdentity("workspace", "native", "thread", "host", "direction",
+                                             "principal", "token", "author", 123, True, False, True, prior)
+        binding = dict(native_project_id="native", thread_id="thread", device_id="host",
+                       direction_id="direction", token_id="token", created_epoch=123,
+                       api_only=True, courier_continuity=False, current=1, confirmed=1)
+        receipt = dict(version=1, id="receipt", project_id="workspace", native_project_id="native",
+                       direction_id="direction", principal_user_id="principal", profile="author",
+                       predecessor_thread="old-thread", source_host="old-host", predecessor_token_id="old-token",
+                       successor_thread="thread", target_host="host", successor_token_id="token",
+                       created_epoch=123, state="confirmed", principal_preserved=True, history_rewritten=False,
+                       old_credential_revoked=True, api_only=True, courier_continuity=False)
+        response = dict(project_id="workspace", author_thread="thread", profile="author", native_binding=binding,
+                        routing=dict(host_id="host", thread_id="thread", api_only=True, courier_continuity=False),
+                        access_succession=receipt)
+        routine.compare_project_context(response, identity)
+        for key in receipt:
+            bad = dict(response, access_succession=dict(receipt))
+            del bad["access_succession"][key]
+            with self.subTest(missing_receipt=key), self.assertRaises(routine.RoutineError):
+                routine.compare_project_context(bad, identity)
+        for key in ("id", "project_id", "native_project_id", "direction_id", "principal_user_id", "profile",
+                    "predecessor_thread", "source_host", "predecessor_token_id", "successor_thread", "target_host",
+                    "successor_token_id", "created_epoch", "state", "principal_preserved", "history_rewritten",
+                    "old_credential_revoked", "api_only", "courier_continuity", "version"):
+            bad = dict(response, access_succession=dict(receipt, **{key: None}))
+            with self.subTest(mismatch_receipt=key), self.assertRaises(routine.RoutineError):
+                routine.compare_project_context(bad, identity)
+        for field in ("project_id", "native_project_id", "thread_id", "device_id", "direction_id",
+                      "principal_user_id", "token_id", "profile", "created_epoch"):
+            with self.subTest(mismatch_identity=field), self.assertRaises(routine.RoutineError):
+                routine.compare_project_context(response, replace(identity, **{field: 124 if field == "created_epoch" else "other"}))
+        for key in binding:
+            bad = dict(response, native_binding=dict(binding))
+            del bad["native_binding"][key]
+            with self.subTest(missing_binding=key), self.assertRaises(routine.RoutineError):
+                routine.compare_project_context(bad, identity)
+        for key in response["routing"]:
+            bad = dict(response, routing=dict(response["routing"]))
+            del bad["routing"][key]
+            with self.subTest(missing_routing=key), self.assertRaises(routine.RoutineError):
+                routine.compare_project_context(bad, identity)
+
+    def test_project_context_requires_known_previous_and_ordinary_profile(self):
+        identity = routine.AssignmentIdentity("workspace", "native", "thread", "host", "direction",
+                                             "principal", "token", "reader", 123, True, False, True, None)
+        binding = dict(native_project_id="native", thread_id="thread", device_id="host",
+                       direction_id="direction", token_id="token", created_epoch=123,
+                       api_only=True, courier_continuity=False, current=1, confirmed=1)
+        response = dict(project_id="workspace", author_thread="thread", profile="reader", native_binding=binding,
+                        routing=dict(host_id="host", thread_id="thread", api_only=True, courier_continuity=False),
+                        access_succession=None)
+        routine.compare_project_context(response, identity)
+        missing = dict(response)
+        del missing["access_succession"]
+        for candidate, facts in ((missing, identity), (response, replace(identity, previous_known=False)),
+                                 (response, replace(identity, profile="designer")),
+                                 (response, replace(identity, principal_user_id="")),
+                                 (response, replace(identity, previous=routine.PreviousAssignment("id", "t", "h", "k"))),
+                                 (dict(response, issuer_grant_id="special"), identity)):
+            with self.subTest(facts=facts), self.assertRaises(routine.RoutineError):
+                routine.compare_project_context(candidate, facts)
+        with self.assertRaises(routine.AuthorityUnavailable):
+            routine.source_authority()
+
+    def test_project_context_requires_independent_matching_ordinary_grant(self):
+        identity = routine.AssignmentIdentity("workspace", "native", "thread", "host", "direction",
+                                             "principal", "token", "author", 123, True, False, True, None,
+                                             issuer_grant_id="grant")
+        binding = dict(native_project_id="native", thread_id="thread", device_id="host",
+                       direction_id="direction", token_id="token", created_epoch=123,
+                       api_only=True, courier_continuity=False, current=1, confirmed=1,
+                       issuer_grant_id="grant")
+        response = dict(project_id="workspace", author_thread="thread", profile="author", native_binding=binding,
+                        routing=dict(host_id="host"), issuer_grant_id="grant")
+        routine.compare_project_context(response, identity)
+        cases = [
+            (response, replace(identity, issuer_grant_id=None)),
+            (response, replace(identity, issuer_grant_id="other")),
+            (response, replace(identity, issuer_grant_id="")),
+            (response, replace(identity, previous_known=False)),
+            (response, replace(identity, profile="designer")),
+            (response, replace(identity, previous=routine.PreviousAssignment("id", "t", "h", "k"))),
+            (dict(response, issuer_grant_id="other"), identity),
+            (dict(response, issuer_grant_id=None), identity),
+            (dict(response, native_binding=dict(binding, issuer_grant_id="other")), identity),
+            (dict(response, native_binding=dict(binding, direction_id="other")), identity),
+            (dict(response, profile="reader"), identity),
+            (dict(response, access_succession=None), identity),
+            (dict(response, scopes=[]), identity),
+            (dict(response, routing=dict(host_id="host", api_only=True)), identity),
+        ]
+        missing_top = dict(response)
+        del missing_top["issuer_grant_id"]
+        missing_binding = dict(binding)
+        del missing_binding["issuer_grant_id"]
+        cases.extend(((missing_top, identity), (dict(response, native_binding=missing_binding), identity)))
+        for candidate, facts in cases:
+            with self.subTest(candidate=candidate, facts=facts), self.assertRaises(routine.RoutineError):
+                routine.compare_project_context(candidate, facts)
+        with self.assertRaises(routine.AuthorityUnavailable):
+            routine.source_authority()
+
+    def test_receipt_requires_all_fields_exactly_and_revocation(self):
+        expected = {key: key for key in routine.BINDING}
+        expected.update(creation_attempt=1, api_only=True, courier_continuity=False)
+        receipt = dict(expected, state="pending", old_credential_revoked=False)
+        self.assertIs(routine.checked_receipt(receipt, expected, "pending"), receipt)
+        for key in routine.BINDING:
+            bad = dict(receipt)
+            bad.pop(key)
+            with self.subTest(key=key), self.assertRaises(routine.RoutineError):
+                routine.checked_receipt(bad, expected, "pending")
+        for key, value in (("creation_attempt", True), ("api_only", 1),
+                           ("old_credential_revoked", True)):
+            bad = dict(receipt, **{key: value})
+            with self.subTest(key=key), self.assertRaises(routine.RoutineError):
+                routine.checked_receipt(bad, expected, "pending")
+
+    def test_concurrent_intent_claim_has_one_winner_and_no_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctx, expected = local_context(directory)
+            results = []
+            barrier = threading.Barrier(8)
+
+            def claim():
+                barrier.wait()
+                try:
+                    routine.Journal(ctx).claim(expected)
+                    results.append("created")
+                except routine.RoutineError:
+                    results.append("blocked")
+
+            with patch.object(routine.handoff, "_current_thread_id", return_value=ctx.actor), \
+                    patch.object(routine, "_revalidate"):
+                threads = [threading.Thread(target=claim) for _ in range(8)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+                with self.assertRaises(routine.RoutineError):
+                    routine.Journal(ctx).claim(expected)
+            self.assertEqual(results.count("created"), 1)
+            self.assertEqual(results.count("blocked"), 7)
+            content = next(Path(directory).iterdir()).read_text(encoding="utf-8")
+            self.assertNotIn("secret", content)
+
+    def test_release_and_acceptance_markers_block_existing_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctx, expected = local_context(directory)
+            (ctx.root / "CREATION-RECEIPT.json").touch()
+            (ctx.root / "HANDOFF.md").touch()
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(routine.handoff, "_current_thread_id", return_value=ctx.actor))
+                stack.enter_context(patch.object(routine.handoff, "_test_root", return_value=ctx.root))
+                stack.enter_context(patch.object(routine.handoff, "_safe_root", return_value=ctx.root))
+                stack.enter_context(patch.object(routine.handoff, "_read_receipt", return_value=ctx.receipt))
+                stack.enter_context(patch.object(routine.handoff, "_validate_checkpoint"))
+                stack.enter_context(patch.object(routine, "_native_epoch", return_value=ctx.created_epoch))
+                journal = routine.Journal(ctx)
+                for marker in ("ownership_release", "successor_acceptance"):
+                    ctx.receipt[marker] = {"marker": "recorded"}
+                    with self.subTest(marker=marker), self.assertRaises(routine.RoutineError):
+                        journal.claim(expected)
+                    ctx.receipt[marker] = None
+                self.assertFalse(list(ctx.root.glob("routine-*.json")))
+                with patch.object(routine.handoff, "_current_thread_id", return_value=ctx.receipt["successor_thread_id"]):
+                    with self.assertRaises(routine.RoutineError):
+                        journal.claim(expected)
+
+    def test_successor_bootstrap_release_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctx, _ = local_context(directory, "successor")
+            (ctx.root / "CREATION-RECEIPT.json").touch()
+            (ctx.root / "HANDOFF.md").touch()
+            status = {"status": "created", "ownership_released": True, "successor_accepted": False,
+                      "handoff_sha256": ctx.receipt["handoff_sha256"]}
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(routine.handoff, "_current_thread_id", return_value=ctx.actor))
+                stack.enter_context(patch.object(routine.handoff, "_test_root", return_value=ctx.root))
+                stack.enter_context(patch.object(routine.handoff, "_safe_root", return_value=ctx.root))
+                stack.enter_context(patch.object(routine.handoff, "_read_receipt", return_value=ctx.receipt))
+                stack.enter_context(patch.object(routine.handoff, "_validate_checkpoint"))
+                stack.enter_context(patch.object(routine.handoff, "handle", return_value=status))
+                with self.assertRaises(routine.RoutineError):
+                    routine.created_context(ctx.receipt["source_thread_id"], ctx.receipt["project_id"],
+                                            ctx.receipt["canonical_direction"], "successor")
+
+    def test_unknown_write_and_403_readback_survive_restart(self):
+        for response_status in (None, 403):
+            with self.subTest(response_status=response_status), tempfile.TemporaryDirectory() as directory:
+                ctx, expected = local_context(directory)
+                with patch.object(routine.handoff, "_current_thread_id", return_value=ctx.actor), \
+                        patch.object(routine, "_revalidate"):
+                    routine.Journal(ctx).claim(expected)
+                    self.assertEqual(routine.Journal(ctx).status()["result"]["status"], "unknown")
+                    with self.assertRaises(routine.RoutineError):
+                        routine.Journal(ctx).record_result(response_status)
+                    with self.assertRaises(routine.RoutineError):
+                        routine.Journal(ctx).record_readback(403, proof(expected, "pending"))
+                    restarted = routine.Journal(ctx)
+                    self.assertEqual(restarted.status()["result"]["status"], "unavailable")
+                    self.assertEqual(restarted.status()["readback-unavailable"]["status"], "unavailable")
+                    with self.assertRaises(routine.RoutineError):
+                        restarted.claim(expected)
+                    with self.assertRaises(routine.RoutineError):
+                        restarted.record_result(201, proof(expected, "pending"))
+                    other = dict(expected, subject_id="unrelated")
+                    with self.assertRaises(routine.RoutineError):
+                        restarted.record_readback(200, proof(other, "pending"))
+                    self.assertEqual(restarted.record_readback(200, proof(expected, "pending")),
+                                     proof(expected, "pending"))
+                    self.assertEqual(routine.Journal(ctx).status()["readback-pending"]["receipt"],
+                                     proof(expected, "pending"))
+
+    def test_successor_requires_pending_then_independent_confirmed_readback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctx, expected = local_context(directory, "successor")
+            with patch.object(routine.handoff, "_current_thread_id", return_value=ctx.actor), \
+                    patch.object(routine, "_revalidate"):
+                journal = routine.Journal(ctx)
+                with self.assertRaises(routine.RoutineError):
+                    journal.claim(expected)
+                with self.assertRaises(routine.RoutineError):
+                    journal.claim(expected, pending=proof(dict(expected, device_id="other"), "pending"))
+                journal.claim(expected, pending=proof(expected, "pending"))
+                confirmed = proof(expected, "confirmed")
+                journal.record_result(200, confirmed)
+                self.assertNotIn("readback-confirmed", routine.Journal(ctx).status())
+                with self.assertRaises(routine.RoutineError):
+                    journal.record_readback(200, proof(expected, "pending"))
+                journal.record_readback(200, confirmed)
+                routine.Journal(ctx).record_readback(200, confirmed)
+                self.assertEqual(routine.Journal(ctx).status()["readback-confirmed"]["receipt"], confirmed)
+
+    def test_role_path_and_unrelated_expected_binding_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctx, expected = local_context(directory)
+            with patch.object(routine.handoff, "_current_thread_id", return_value=ctx.actor), \
+                    patch.object(routine, "_revalidate"):
+                bad = routine.LocalContext(ctx.root, "../other", ctx.actor, ctx.receipt, ctx.created_epoch)
+                with self.assertRaises(routine.RoutineError):
+                    routine.Journal(bad)
+                with self.assertRaises(routine.RoutineError):
+                    routine.Journal(ctx).claim(dict(expected, native_project_id="unrelated"))
+                self.assertFalse(list(Path(directory).iterdir()))
+
+    def test_release_while_acquiring_handoff_lock_leaves_no_intent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctx, expected = local_context(directory)
+            with patch.object(routine.handoff, "_current_thread_id", return_value=ctx.actor), \
+                    patch.object(routine, "_revalidate", side_effect=[None, None, routine.RoutineError("released")]):
+                journal = routine.Journal(ctx)
+                with self.assertRaises(routine.RoutineError):
+                    journal.claim(expected)
+                self.assertFalse(list(Path(directory).iterdir()))
+
+    def test_path_guard_rejects_replaced_parent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            child, target = root / "child", root / "target"
+            child.mkdir()
+            target.mkdir()
+            self.assertFalse(routine._guard_path(child / "operation.dpapi", missing=True))
+            child.rmdir()
+            try:
+                child.symlink_to(target, target_is_directory=True)
+            except OSError:
+                self.skipTest("symlink creation unavailable")
+            with self.assertRaises(routine.RoutineError):
+                routine._guard_path(child / "operation.dpapi", missing=True)
+
+    def test_actor_mismatch_and_unavailable_authority_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctx = routine.LocalContext(Path(directory), "source", str(uuid.uuid4()),
+                                       {"operation_id": str(uuid.uuid4()), "handoff_sha256": "b" * 64}, 1)
+            with patch.object(routine.handoff, "_current_thread_id", return_value=str(uuid.uuid4())):
+                with self.assertRaises(routine.RoutineError):
+                    routine.Journal(ctx)
+            self.assertFalse(list(Path(directory).iterdir()))
+        with self.assertRaises(routine.AuthorityUnavailable):
+            routine.source_authority()
+
+    def test_prepared_source_rejects_another_actual_actor(self):
+        source = str(uuid.uuid4())
+        with patch.object(routine.handoff, "_current_thread_id", return_value=str(uuid.uuid4())):
+            with self.assertRaises(routine.RoutineError):
+                routine.prepared_source(source, "native-project", "direction")
+
+
+if __name__ == "__main__":
+    unittest.main()
