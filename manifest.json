@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-20T16:24:13+03:00",
+  "generated_at": "2026-12-20T18:00:54+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -186,8 +186,8 @@
     },
     {
       "path": "cux-v3/policies/AUDITS.md",
-      "sha256": "6b4e81c41e3686b877fba21ef41f845313ee57e7063a8ae712ee379c73d6c349",
-      "size": 20681
+      "sha256": "3378aa7063a56bbc8c542a2ef49f341e27271c89b13f941e9b123e8c397d6f19",
+      "size": 22018
     },
     {
       "path": "cux-v3/policies/BLOCKERS_AND_ESCALATION.md",
@@ -246,8 +246,8 @@
     },
     {
       "path": "cux-v3/policies/ROUTING.md",
-      "sha256": "d1403c7786f1da62f50298c9157c2d064781d89fc43f3914e3e9dbe3d1291cff",
-      "size": 73159
+      "sha256": "815bc8547572635d09a17e4c3cbb58230f92342a3bdd468148e263da0f250730",
+      "size": 74921
     },
     {
       "path": "cux-v3/policies/TASK_SEPARATION.md",
