@@ -1,4 +1,5 @@
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -247,6 +248,148 @@ class HandoffTests(unittest.TestCase):
     def checkpoint_hash(self):
         receipt = json.loads((self.base / SOURCE / "CREATION-RECEIPT.json").read_text(encoding="utf-8"))
         return receipt["handoff_sha256"]
+
+    def correction_request(self, receipt):
+        now = time.time_ns() // 1_000_000
+        current = "project-current"
+        identity = {"host_id": "local", "project_id": current, "cwd": "F:\\GPT"}
+        scopes = [{"role": "author", "principal": "author-thread", "scope": "direction/write"},
+                  {"role": "reader", "principal": "reader-thread", "scope": "direction/read"}]
+        if receipt["project_connection"] != "connected":
+            scopes = []
+        proof = {
+            "old_project_id": receipt["project_id"], "current_project_id": current,
+            "source_readback": {
+                **identity, "thread_id": SOURCE, "observed_at_epoch_ms": now,
+                "tool_ref": "native:read_thread:source",
+            },
+            "native_projects": {
+                "host_id": "local", "observed_at_epoch_ms": now, "complete": True,
+                "tool_ref": "native:list_projects:current",
+                "projects": [{"project_id": current, "cwd": "F:\\GPT"}],
+            },
+            "owner_readback": {
+                "previous_identity": dict(NATIVE_IDENTITY), "current_identity": identity,
+                "source_thread_id": SOURCE, "operation_id": receipt["operation_id"],
+                "handoff_sha256": receipt["handoff_sha256"],
+                "project_connection": receipt["project_connection"],
+                "canonical_direction": receipt["canonical_direction"] or "",
+                "previous_project_readback_ref": receipt["project_readback_ref"] or "",
+                "project_readback_ref": "current-owner-readback" if receipt["project_connection"] == "connected" else "",
+                "observed_at_epoch_ms": now, "tool_ref": "owner:continuity-readback",
+                "complete": True, "previous_scopes": scopes, "current_scopes": copy.deepcopy(scopes),
+            },
+        }
+        return transition("correct_prepared_project", operation_id=receipt["operation_id"],
+                          handoff_sha256=receipt["handoff_sha256"], project_correction=proof)
+
+    def test_correct_prepared_project_preserves_history_and_creation_gates(self):
+        prepared = self.call(prepare_request(
+            project_connection="connected", canonical_direction="main -> project",
+            project_readback_confirmed=True, project_readback_ref="old-owner-readback",
+        ))["receipt"]
+        path = self.base / SOURCE / "HANDOFF.md"
+        previous = path.read_text(encoding="utf-8")
+        request = self.correction_request(prepared)
+        corrected = self.call(request)["receipt"]
+        self.assertEqual(corrected["project_id"], "project-current")
+        self.assertNotEqual(corrected["operation_id"], prepared["operation_id"])
+        self.assertEqual(corrected["checkpoint_revisions"], [prepared["handoff_sha256"]])
+        history = corrected["project_corrections"][0]
+        self.assertEqual(history["old_project_id"], PROJECT)
+        self.assertEqual(history["operation_id"], prepared["operation_id"])
+        self.assertEqual(history["handoff_sha256"], prepared["handoff_sha256"])
+        self.assertEqual(history["project_readback_ref"], "old-owner-readback")
+        self.assertEqual(history["previous_handoff"], previous)
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), corrected["handoff_sha256"])
+        self.assertIn("Project: project-current", path.read_text(encoding="utf-8"))
+        with self.assertRaises(handoff.HandoffError):
+            self.call(request)
+        with self.assertRaises(handoff.HandoffError):
+            self.call(drained_transition("mark_pending_creation"))
+        pending = self.call(drained_transition(
+            "mark_pending_creation",
+            native_identity={"host_id": "local", "project_id": "project-current", "cwd": "F:\\GPT"},
+            successor_access_preflight=successor_access_preflight(project_id="project-current"),
+        ))
+        self.assertEqual(pending["status"], "pending_creation")
+
+    def test_correct_prepared_project_rejects_incomplete_conflicting_and_stale_evidence(self):
+        prepared = self.call(prepare_request())["receipt"]
+        request = self.correction_request(prepared)
+        path = self.base / SOURCE / "CREATION-RECEIPT.json"
+        original = path.read_bytes()
+        mutations = [
+            lambda r: r.update(operation_id=OTHER),
+            lambda r: r.update(handoff_sha256="b" * 64),
+            lambda r: r["project_correction"].pop("owner_readback"),
+            lambda r: r["project_correction"]["source_readback"].update(thread_id=OTHER),
+            lambda r: r["project_correction"]["source_readback"].update(host_id="other"),
+            lambda r: r["project_correction"]["source_readback"].update(observed_at_epoch_ms=1),
+            lambda r: r["project_correction"]["native_projects"].update(complete=False),
+            lambda r: r["project_correction"]["native_projects"]["projects"].append(
+                {"project_id": "another", "cwd": "F:\\GPT"}),
+            lambda r: r["project_correction"]["native_projects"]["projects"].append(
+                {"project_id": PROJECT, "cwd": "F:\\OTHER"}),
+            lambda r: r["project_correction"]["owner_readback"]["previous_identity"].update(cwd="F:\\OTHER"),
+            lambda r: r["project_correction"]["owner_readback"].update(canonical_direction="other"),
+            lambda r: r["project_correction"]["owner_readback"].update(
+                current_scopes=[{"role": "author", "principal": "thread", "scope": "admin"}]),
+            lambda r: r["project_correction"]["owner_readback"].update(operation_id=OTHER),
+        ]
+        for mutate in mutations:
+            with self.subTest(mutation=mutate):
+                bad = copy.deepcopy(request)
+                mutate(bad)
+                with self.assertRaises(handoff.HandoffError):
+                    self.call(bad)
+                self.assertEqual(path.read_bytes(), original)
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER}):
+            with self.assertRaisesRegex(handoff.HandoffError, "actual runtime"):
+                handoff.handle(request, root_override=self.base)
+        self.call(drained_transition("mark_pending_creation"))
+        with self.assertRaisesRegex(handoff.HandoffError, "prepared/0"):
+            self.call(request)
+
+    def test_project_correction_requires_connected_readback_and_scopes(self):
+        receipt = self.call(prepare_request(
+            project_connection="connected", canonical_direction="main -> project",
+            project_readback_confirmed=True, project_readback_ref="old-owner-readback",
+        ))["receipt"]
+        proof = self.correction_request(receipt)["project_correction"]
+        handoff._project_correction(proof, receipt)
+        for field, value in (("project_readback_confirmed", False), ("project_readback_ref", "")):
+            with self.subTest(field=field):
+                bad_receipt = copy.deepcopy(receipt)
+                bad_proof = copy.deepcopy(proof)
+                bad_receipt[field] = value
+                if field == "project_readback_ref":
+                    bad_proof["owner_readback"]["previous_project_readback_ref"] = value
+                with self.assertRaises(handoff.HandoffError):
+                    handoff._project_correction(bad_proof, bad_receipt)
+        for previous, current in (([], []), (proof["owner_readback"]["previous_scopes"], [])):
+            with self.subTest(previous=previous, current=current):
+                bad = copy.deepcopy(proof)
+                bad["owner_readback"].update(previous_scopes=previous, current_scopes=current)
+                with self.assertRaises(handoff.HandoffError):
+                    handoff._project_correction(bad, receipt)
+
+    def test_not_connected_project_correction_rejects_scopes_and_readback(self):
+        receipt = self.call(prepare_request())["receipt"]
+        proof = self.correction_request(receipt)["project_correction"]
+        handoff._project_correction(proof, receipt)
+        scope = [{"role": "author", "principal": "thread", "scope": "direction/write"}]
+        for changes in (
+            {"previous_scopes": scope, "current_scopes": scope},
+            {"previous_scopes": scope},
+            {"current_scopes": scope},
+            {"project_readback_ref": "claimed-readback"},
+        ):
+            with self.subTest(changes=changes):
+                bad = copy.deepcopy(proof)
+                bad["owner_readback"].update(changes)
+                with self.assertRaises(handoff.HandoffError):
+                    handoff._project_correction(bad, receipt)
 
     def prompt_stage(self):
         root = self.base / SOURCE

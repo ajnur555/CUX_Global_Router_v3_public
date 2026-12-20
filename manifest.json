@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-17T22:22:09+03:00",
+  "generated_at": "2026-12-20T12:18:48+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -186,8 +186,8 @@
     },
     {
       "path": "cux-v3/policies/AUDITS.md",
-      "sha256": "84e655d9e74eb7bb51aa6b570fb500002f5bb607435ba3247bfaa6e99dc366cb",
-      "size": 18326
+      "sha256": "6b4e81c41e3686b877fba21ef41f845313ee57e7063a8ae712ee379c73d6c349",
+      "size": 20681
     },
     {
       "path": "cux-v3/policies/BLOCKERS_AND_ESCALATION.md",
@@ -236,8 +236,8 @@
     },
     {
       "path": "cux-v3/policies/PROCESS_LIFECYCLE.md",
-      "sha256": "3a42252c3aebb8e99c8a6dbb4f4b5eb7ef2b52274bf6d8338c5ad045a29fb194",
-      "size": 66701
+      "sha256": "f45bb2b812243cc787fed3ce564a256a3ebf770b976618edde2c4671272c9ff3",
+      "size": 69217
     },
     {
       "path": "cux-v3/policies/QUALITY_LOG.md",
@@ -246,18 +246,18 @@
     },
     {
       "path": "cux-v3/policies/ROUTING.md",
-      "sha256": "ed3d5087a246e914009c3f7826d74e2bcf067b6e9c8253806174c26ef20d9642",
-      "size": 72636
+      "sha256": "7eee1c3cdd1f5fc44acbbafad32623973a06ae5cc2dbb371013fbc04eace7dbf",
+      "size": 73030
     },
     {
       "path": "cux-v3/policies/TASK_SEPARATION.md",
-      "sha256": "6590f4c9578db94fdfba27004c85e62bd657dcfd9926eb4d30d70f222ce23956",
-      "size": 36470
+      "sha256": "4317b6111481c8eb8c3e5971691cb43b439853528e7ebd56d6fa20f6aa0ca155",
+      "size": 43741
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
-      "sha256": "c3ec77ba3ff2211b027afc42ad089d0fa66979d3ab903e31bcba279390345d5d",
-      "size": 21729
+      "sha256": "71e1f284fb9a32d505875ea8b4e5bc1023bafd9cb76b163f04788fdf042d0997",
+      "size": 24403
     },
     {
       "path": "cux-v3/policies/VECTOR_PDF_QA.md",
@@ -356,8 +356,8 @@
     },
     {
       "path": "cux-v3/tools/cux_handoff.py",
-      "sha256": "85623953f57870e17b0af51e08a23c15c4652507f93a0ce925d58a5676ea09aa",
-      "size": 216314
+      "sha256": "766fcd2e79f4d44c5fcc1d8a8dcc0511c57a909003db273329df4d03549783a0",
+      "size": 228277
     },
     {
       "path": "cux-v3/tools/cux_inventory.py",
@@ -676,8 +676,8 @@
     },
     {
       "path": "tests/test_cux_handoff.py",
-      "sha256": "8c492917479a50ef866ae1a0ddc2538a2211901f2c30af16caf5f0202f21b9cd",
-      "size": 175417
+      "sha256": "f21c6682a1b86a9e9005747172bca81279e7fe64c4d7c5921ea3d838e24ebe3b",
+      "size": 184025
     },
     {
       "path": "tests/test_cux_launch.py",

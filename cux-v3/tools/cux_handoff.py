@@ -13,6 +13,7 @@ import json
 import ntpath
 import os
 from pathlib import Path
+import posixpath
 import re
 import sqlite3
 import sys
@@ -74,6 +75,7 @@ _OPTIONAL_TRANSITION_FIELDS = {
 }
 _EXTERNAL_WAIT_TARGETS = {"another chat", "server", "provider", "human"}
 _TRANSITIONS = {
+    "correct_prepared_project": _COMMON | {"operation_id", "handoff_sha256", "project_correction"},
     "successor_profile": _COMMON | {"successor_thinking"},
     "refresh_checkpoint": _PREPARE_FIELDS,
     "mark_pending_creation": _COMMON | _DRAIN_GATE_FIELDS | {"successor_access_preflight", "native_identity", "successor_profile"},
@@ -454,6 +456,119 @@ def _native_identity(value: object, project_id: str) -> dict:
     if normalized["project_id"] != project_id:
         raise HandoffError("native_identity project_id does not match the prepared project")
     return normalized
+
+
+def _project_correction(value: object, receipt: dict) -> dict:
+    """Validate caller-supplied native and owner readbacks, never infer authority.
+
+    Main/owner must verify the authenticity and completeness of the referenced
+    native responses and prior/current author/reader scopes before calling.
+    """
+    def fields(item, names, label):
+        if not isinstance(item, dict) or set(item) != set(names.split()):
+            raise HandoffError(f"{label} requires the exact evidence fields")
+        return item
+
+    def fresh(item, label):
+        observed = _epoch_ms(item["observed_at_epoch_ms"], label + ".observed_at_epoch_ms")
+        now = time.time_ns() // 1_000_000
+        if not 0 <= now - observed <= _CREATE_LOCK_TTL_SECONDS * 1000:
+            raise HandoffError(f"{label} evidence is stale or in the future")
+
+    def path_key(path):
+        if ntpath.splitdrive(path)[0] and ntpath.isabs(path):
+            return ("windows", ntpath.normcase(ntpath.normpath(path)))
+        if posixpath.isabs(path):
+            return ("posix", posixpath.normpath(path))
+        raise HandoffError("project correction cwd must be absolute")
+
+    def scopes(items):
+        if not isinstance(items, list) or len(items) > 100:
+            raise HandoffError("owner readback requires bounded author/reader scopes")
+        result = set()
+        for item in items:
+            fields(item, "role principal scope", "owner scope")
+            role = item["role"]
+            if role not in ("author", "reader"):
+                raise HandoffError("owner scope role must be author or reader")
+            entry = (role, _text(item["principal"], "principal", 256), _text(item["scope"], "scope", 512))
+            if entry in result:
+                raise HandoffError("duplicate owner scope")
+            result.add(entry)
+        return result
+
+    proof = fields(value, "old_project_id current_project_id source_readback native_projects owner_readback", "project_correction")
+    old = _text(proof["old_project_id"], "old_project_id", 256)
+    current = _text(proof["current_project_id"], "current_project_id", 256)
+    if current != proof["current_project_id"] or any(c in current for c in "\r\n"):
+        raise HandoffError("current project ID must be a single canonical line")
+    if old != receipt.get("project_id") or current == old:
+        raise HandoffError("project correction must replace the exact obsolete project ID")
+    source = fields(proof["source_readback"], "thread_id host_id project_id cwd observed_at_epoch_ms tool_ref", "source_readback")
+    identity = _native_identity({k: source[k] for k in ("host_id", "project_id", "cwd")}, current)
+    if _uuid(source["thread_id"], "source_readback.thread_id") != receipt["source_thread_id"]:
+        raise HandoffError("source readback does not match the runtime source")
+    if "read_thread" not in _text(source["tool_ref"], "source_readback.tool_ref", 512).lower():
+        raise HandoffError("source readback requires native read_thread evidence")
+    fresh(source, "source_readback")
+    cwd = path_key(identity["cwd"])
+    projects = fields(proof["native_projects"], "host_id observed_at_epoch_ms tool_ref complete projects", "native_projects")
+    if (projects["host_id"] != identity["host_id"] or projects["complete"] is not True
+            or "list_projects" not in _text(projects["tool_ref"], "native_projects.tool_ref", 512).lower()):
+        raise HandoffError("complete same-host native list_projects evidence is required")
+    fresh(projects, "native_projects")
+    rows = projects["projects"]
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 1000:
+        raise HandoffError("native_projects requires a complete bounded project list")
+    ids, matches = set(), []
+    for row in rows:
+        fields(row, "project_id cwd", "native project")
+        project = _text(row["project_id"], "native project ID", 256)
+        if project in ids:
+            raise HandoffError("duplicate native project ID")
+        ids.add(project)
+        if path_key(_text(row["cwd"], "native project cwd", 1024)) == cwd:
+            matches.append(project)
+    if old in ids or matches != [current]:
+        raise HandoffError("obsolete ID or ambiguous same-cwd native projects")
+    owner = fields(proof["owner_readback"], (
+        "previous_identity current_identity source_thread_id operation_id handoff_sha256 project_connection canonical_direction "
+        "previous_project_readback_ref project_readback_ref observed_at_epoch_ms tool_ref complete "
+        "previous_scopes current_scopes"
+    ), "owner_readback")
+    previous = _native_identity(owner["previous_identity"], old)
+    if _native_identity(owner["current_identity"], current) != identity:
+        raise HandoffError("owner readback does not match the current source identity")
+    if previous["host_id"] != identity["host_id"] or path_key(previous["cwd"]) != cwd:
+        raise HandoffError("owner readback must confirm the same prior host and cwd")
+    if (owner["complete"] is not True
+            or _uuid(owner["source_thread_id"], "owner source") != receipt["source_thread_id"]
+            or _uuid(owner["operation_id"], "owner operation") != receipt["operation_id"]
+            or owner["handoff_sha256"] != receipt["handoff_sha256"]
+            or owner["project_connection"] != receipt["project_connection"]
+            or owner["canonical_direction"] != (receipt.get("canonical_direction") or "")
+            or owner["previous_project_readback_ref"] != (receipt.get("project_readback_ref") or "")):
+        raise HandoffError("owner readback does not match the prior operation and project bindings")
+    _text(owner["tool_ref"], "owner_readback.tool_ref", 512)
+    fresh(owner, "owner_readback")
+    new_ref = _text(owner["project_readback_ref"], "project_readback_ref", 512, optional=True)
+    if new_ref != owner["project_readback_ref"] or any(c in new_ref for c in "\r\n"):
+        raise HandoffError("project readback reference must be a single canonical line")
+    previous_scopes = scopes(owner["previous_scopes"])
+    current_scopes = scopes(owner["current_scopes"])
+    if receipt["project_connection"] == "connected":
+        if receipt.get("project_readback_confirmed") is not True:
+            raise HandoffError("connected correction requires a confirmed prior project readback")
+        _text(receipt.get("project_readback_ref"), "previous project_readback_ref", 512)
+        if not new_ref or new_ref == owner["previous_project_readback_ref"]:
+            raise HandoffError("connected correction requires a current project readback")
+        if not previous_scopes:
+            raise HandoffError("connected correction requires prior author/reader scopes")
+    elif new_ref or previous_scopes or current_scopes:
+        raise HandoffError("not_connected correction cannot claim connected readback or scopes")
+    if previous_scopes != current_scopes:
+        raise HandoffError("project correction cannot change author/reader scopes")
+    return proof
 
 
 def _cwd_migration(value: object) -> dict:
@@ -2974,6 +3089,83 @@ def _validate_checkpoint(handoff_path: Path, receipt: dict, source_id: str) -> b
     return content
 
 
+def _correct_prepared_project(data: dict, receipt: dict, content: bytes,
+                              handoff_path: Path, receipt_path: Path, root_override) -> dict:
+    source_id = receipt["source_thread_id"]
+    if _current_thread_id() != source_id:
+        raise HandoffError("actual runtime thread ID does not match the source checkpoint")
+    if (receipt.get("schema_version") != 2 or receipt.get("state") != "prepared"
+            or type(receipt.get("creation_attempt")) is not int or receipt["creation_attempt"] != 0
+            or receipt.get("creation_attempts") != [] or receipt.get("superseded_operation_ids") != []
+            or receipt.get("creation_reconciliations") != [] or receipt.get("orphan_duplicates") != []
+            or any(receipt.get(key) is not None for key in (
+                "successor_thread_id", "successor_client_thread_id", "tool_ref", "native_identity",
+                "pre_creation_assertions", "first_create_started_at_epoch_ms", "ownership_release",
+                "successor_acceptance", "post_dedup", "succession_readback_ref"))
+            or receipt.get("succession_readback_confirmed") is not False):
+        raise HandoffError("project correction requires untouched prepared/0 before any create attempt")
+    old_hash = receipt["handoff_sha256"]
+    old_operation = receipt["operation_id"]
+    if (_uuid(data["operation_id"], "operation_id") != old_operation
+            or not isinstance(data["handoff_sha256"], str)
+            or data["handoff_sha256"].lower() != old_hash
+            or old_operation != str(uuid.uuid5(uuid.UUID(source_id), old_hash))):
+        raise HandoffError("project correction operation or checkpoint hash is stale")
+    revisions = receipt.get("checkpoint_revisions")
+    corrections = receipt.get("project_corrections", [])
+    if not isinstance(revisions, list) or len(revisions) >= 40 or not isinstance(corrections, list) or len(corrections) >= 40:
+        raise HandoffError("project correction history is invalid or exhausted")
+    lock_path = _create_lock_path(root_override)
+    fd = _open_create_lock_file(lock_path, create=False)
+    if fd is not None:
+        try:
+            lock = _read_create_lock(lock_path, fd)
+            if lock and lock["source_thread_id"] == source_id:
+                raise HandoffError("project correction is blocked by a source create lock")
+        finally:
+            _close_create_lock_file(fd)
+    proof = _project_correction(data["project_correction"], receipt)
+    old_project = receipt["project_id"]
+    current = proof["current_project_id"]
+    old_ref = receipt.get("project_readback_ref") or ""
+    new_ref = proof["owner_readback"]["project_readback_ref"]
+    body = content.decode("utf-8")
+    replacements = {
+        f"Project: {old_project}": f"Project: {current}",
+        f"Project readback reference: {old_ref or '(not connected)'}":
+            f"Project readback reference: {new_ref or '(not connected)'}",
+    }
+    lines = body.splitlines(keepends=True)
+    for before, after in replacements.items():
+        matching = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == before]
+        if len(matching) != 1:
+            raise HandoffError("checkpoint project fields are missing or ambiguous")
+        i = matching[0]
+        lines[i] = after + lines[i][len(before):]
+    body = "".join(lines)
+    encoded = body.encode("utf-8")
+    if len(encoded) > MAX_HANDOFF_BYTES:
+        raise HandoffError("corrected checkpoint exceeds the handoff size limit")
+    digest = hashlib.sha256(encoded).hexdigest()
+    corrections = [*corrections, {
+        "old_project_id": old_project, "operation_id": old_operation, "handoff_sha256": old_hash,
+        "project_readback_confirmed": receipt.get("project_readback_confirmed"),
+        "project_readback_ref": receipt.get("project_readback_ref"),
+        "prepared_project_readback_ref": receipt.get("prepared_project_readback_ref"),
+        "previous_handoff": content.decode("utf-8"), "evidence": proof,
+    }]
+    _atomic_text(handoff_path, body)
+    receipt.update(
+        project_id=current, handoff_sha256=digest, operation_id=str(uuid.uuid5(uuid.UUID(source_id), digest)),
+        native_identity=_native_identity(
+            {key: proof["source_readback"][key] for key in ("host_id", "project_id", "cwd")}, current),
+        project_readback_ref=new_ref or None, prepared_project_readback_ref=new_ref or None,
+        checkpoint_revisions=[*revisions, old_hash], project_corrections=corrections,
+    )
+    _atomic_json(receipt_path, receipt)
+    return {"status": "prepared", "corrected": True, "handoff_sha256": digest, "receipt": receipt}
+
+
 def _handoff_markdown(data: dict) -> str:
     def section(name: str, value: object) -> str:
         if isinstance(value, list):
@@ -3035,7 +3227,7 @@ def _check_request(request: object) -> tuple[dict, str]:
     is_checkpoint = action in {"prepare", "refresh_checkpoint"}
     fields = _PREPARE_FIELDS if is_checkpoint else _TRANSITIONS.get(action)
     if fields is None:
-        raise HandoffError("action must be prepare, refresh_checkpoint, mark_pending_creation, mark_creation_unknown, reconcile_creation, record_no_creation, record_creation_error, record_post_dedup, mark_project_connected, record_created, release_ownership, accept_ownership, record_archived, record_navigated, bootstrap_status, or status")
+        raise HandoffError("action must be a supported handoff operation")
     unknown = set(request) - fields
     missing = (fields - set(request)) - (_OPTIONAL_FIELDS & fields) - _OPTIONAL_TRANSITION_FIELDS.get(action, set())
     # Optional values in prepare remain explicit to make checkpoint shape stable.
@@ -3054,6 +3246,10 @@ def _check_request(request: object) -> tuple[dict, str]:
             _uuid(request["operation_id"], "operation_id")
         if action == "record_creation_error":
             _uuid(request["operation_id"], "operation_id")
+        if action == "correct_prepared_project":
+            _uuid(request["operation_id"], "operation_id")
+            if not isinstance(request["handoff_sha256"], str) or not _HASH.fullmatch(request["handoff_sha256"]):
+                raise HandoffError("handoff_sha256 must be a SHA-256 hex digest")
         if action == "record_created" and "reconciliation_ref" in request:
             _text(request["reconciliation_ref"], "reconciliation_ref", 512)
         if action == "record_creation_error":
@@ -3377,7 +3573,7 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
         if not receipt_path.is_file() or not handoff_path.is_file():
             raise HandoffError("checkpoint is missing; prepare it before lifecycle transitions")
         receipt = _read_receipt(receipt_path)
-        _validate_checkpoint(handoff_path, receipt, source_id)
+        content = _validate_checkpoint(handoff_path, receipt, source_id)
         state = receipt.get("state")
         if action == "status":
             return {
@@ -3389,6 +3585,8 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             }
         if receipt.get("schema_version") != 2:
             raise HandoffError("legacy receipt is read-only; no create/archive readiness is inferred")
+        if action == "correct_prepared_project":
+            return _correct_prepared_project(data, receipt, content, handoff_path, receipt_path, root_override)
         if action == "mark_pending_creation":
             if state == "pending_creation":
                 raise HandoffError("creation is already pending; reconcile before any create call")
@@ -3435,7 +3633,7 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             if identity is not None and identity["project_id"] != receipt.get("project_id"):
                 raise HandoffError("native_identity project does not match the checkpoint project")
             previous_identity = receipt.get("native_identity")
-            if previous_identity is not None and identity is not None and previous_identity != identity:
+            if previous_identity is not None and previous_identity != identity:
                 raise HandoffError("native source identity changed between creation attempts")
             attempts = receipt.get("creation_attempts")
             previous_attempt_count = int(receipt.get("creation_attempt", 0))
