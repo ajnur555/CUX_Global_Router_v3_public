@@ -439,6 +439,14 @@ for field in (
     assert field in inbox_template, field
 
 process = (root / 'cux-v3/policies/PROCESS_LIFECYCLE.md').read_text(encoding='utf-8')
+post_accept = next(line for line in process.splitlines() if line.startswith('Post-Accept Source Archival.'))
+assert all(value in post_accept for value in (
+    'ownership_released=true', 'successor_accepted=true', 'source_may_continue_work=false',
+    'operation_id', 'handoff_sha256', 'read_thread', 'list_threads', 'set_thread_archived',
+    'record_archived', 'release_id', 'tool_ref', 'pending', 'orphan self-archive',
+    'ровно один финальный пинг', 'не задерживает разрешённую работу',
+))
+
 for requirement in (
     '%LOCALAPPDATA%/CUX/locks', '~/Library/Application Support/CUX/locks',
     'TTL 240 секунд', 'owner_thread_id', 'remaining_ttl_seconds',
