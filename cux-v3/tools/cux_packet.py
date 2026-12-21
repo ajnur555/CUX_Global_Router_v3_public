@@ -13,6 +13,11 @@ import sys
 if __name__ == '__main__':
     sys.dont_write_bytecode = True
 
+if sys.flags.isolated:
+    _tools_dir = str(Path(__file__).resolve().parent)
+    if _tools_dir not in sys.path:
+        sys.path.insert(0, _tools_dir)
+
 from cux_artifacts import ArtifactPathError, validate_artifact_path
 
 

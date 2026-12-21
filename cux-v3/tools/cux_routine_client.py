@@ -16,6 +16,11 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+if sys.flags.isolated:
+    _tools_dir = str(Path(__file__).resolve().parent)
+    if _tools_dir not in sys.path:
+        sys.path.insert(0, _tools_dir)
+
 import cux_handoff as handoff
 from cux_native_epoch import MAX_RECORD_BYTES, parse_native_session_meta
 

@@ -15,6 +15,11 @@ import sys
 import tempfile
 import uuid
 
+if sys.flags.isolated:
+    _tools_dir = str(Path(__file__).resolve().parent)
+    if _tools_dir not in sys.path:
+        sys.path.insert(0, _tools_dir)
+
 from cux_artifacts import ArtifactPathError, validate_artifact_path
 from cux_usage_json import USAGE_FIELDS as _USAGE_FIELDS, UsageJSON
 

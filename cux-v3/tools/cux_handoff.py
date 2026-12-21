@@ -22,6 +22,12 @@ import tomllib
 from urllib.parse import quote
 import uuid
 
+if sys.flags.isolated:
+    _tools_dir = str(Path(__file__).resolve().parent)
+    if _tools_dir not in sys.path:
+        sys.path.insert(0, _tools_dir)
+
+
 MAX_REQUEST_BYTES = 32_000
 MAX_HANDOFF_BYTES = 32_000
 MAX_HANDOFF_CHARS = 8_000

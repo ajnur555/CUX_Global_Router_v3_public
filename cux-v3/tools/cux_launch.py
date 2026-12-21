@@ -14,6 +14,11 @@ import tomllib
 if __name__ == '__main__':
     sys.dont_write_bytecode = True
 
+if sys.flags.isolated:
+    _tools_dir = str(Path(__file__).resolve().parent)
+    if _tools_dir not in sys.path:
+        sys.path.insert(0, _tools_dir)
+
 from cux_artifacts import ArtifactPathError, validate_artifact_path
 from cux_packet import PacketError, reserve_read, validate_packet
 from cux_runner import RequestError, attach_rotation, reuse_requested, run_request
