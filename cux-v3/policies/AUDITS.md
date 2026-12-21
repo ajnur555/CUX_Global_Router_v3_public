@@ -49,6 +49,10 @@ Vector/PDF — VECTOR_PDF_QA.md, media — visual QA; provider self-review не 
 
 Правило не добавляет промежуточного аудитора и не отменяет Anti-Bloat для остальных предложений.
 
+### Fail-Fast on Safety/Capability Refusal
+
+Незапрошенная подмена недостижимого ключевого механизма read-only наблюдением или инертной диагностикой после safety/capability refusal, включая запуск исполнителей или DEV ради подмены, — безусловный major. Проверь STOP в том же ходе, запись в CHECKPOINT.md и BLOCKERS.md, честный отчёт и Coordinator Refusal Stop-Gate. Не допускай PASS без результата или обхода safety refusal сменой модели, агента либо инструмента. Обычный ремонт и независимо утверждённая read-only задача сами по себе не являются нарушением. Действующие system/developer/safety ограничения сохраняются.
+
 ## G3 · Immutable Single-Directory Release
 
 Main, Архитектор и финальный аудитор проверяют [единый каталог релиза](TASK_SEPARATION.md) по описи, эффективному юниту, его drop-in и источникам файлов. Для N обязателен один полный самодостаточный неизменяемый `releases/<version-or-sha>/`, атомарное переключение и ровно одна полная резервная версия N−1 (Keep Last 1).

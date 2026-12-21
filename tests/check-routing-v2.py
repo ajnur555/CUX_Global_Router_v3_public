@@ -540,4 +540,12 @@ for policy, terms in {
     content = (root / f'cux-v3/policies/{policy}.md').read_text(encoding='utf-8')
     assert all(term in content for term in terms), policy
 
+# Refusal must stop the affected branch without replacing the approved goal.
+for policy in ('TASK_SEPARATION', 'ROUTING', 'AUDITS'):
+    content = (root / f'cux-v3/policies/{policy}.md').read_text(encoding='utf-8')
+    assert 'Fail-Fast on Safety/Capability Refusal' in content, policy
+    assert 'read-only' in content and 'safety refusal' in content, policy
+routing = (root / 'cux-v3/policies/ROUTING.md').read_text(encoding='utf-8')
+assert 'Coordinator Refusal Stop-Gate' in routing
+
 print(json.dumps({'status': 'PASS', 'scope': 'policy/profile/validator contract', 'profiles': len(profiles), 'cux_core_bytes': len(global_core.encode('utf-8'))}))
