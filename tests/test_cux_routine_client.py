@@ -9,12 +9,16 @@ import uuid
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cux-v3" / "tools"))
 import cux_routine_client as routine
-
-
+def setUpModule():
+    global _platform_patch
+    _platform_patch = patch.object(routine, "sys", SimpleNamespace(platform="win32", modules=sys.modules))
+    _platform_patch.start()
+def tearDownModule():
+    _platform_patch.stop()
 def local_context(directory, role="source"):
     source, successor, project = (str(uuid.uuid4()) for _ in range(3))
     digest = "a" * 64
@@ -36,11 +40,8 @@ def local_context(directory, role="source"):
                     device_id="device", profile="author", project_token_hash="b" * 64,
                     api_only=True, courier_continuity=False)
     return ctx, expected
-
-
 def proof(expected, state):
     return dict(expected, state=state, old_credential_revoked=(state == "confirmed"))
-
 
 def identity_for(ctx, expected, *, successor=False):
     return routine.AssignmentIdentity(expected["project_id"], expected["native_project_id"],
@@ -49,7 +50,6 @@ def identity_for(ctx, expected, *, successor=False):
         "independent-token", expected["profile"],
         ctx.created_epoch if successor else ctx.created_epoch - 1, expected["api_only"],
         expected["courier_continuity"], True, None)
-
 
 class RoutineTests(unittest.TestCase):
     def test_two_accepted_recipient_credentials_become_own_sources_on_both_stores(self):
@@ -255,7 +255,7 @@ class RoutineTests(unittest.TestCase):
             transport._request.return_value = (None, None)
             with patch.object(routine, "prepared_source", return_value=prepared), \
                  patch.object(routine, "created_context", return_value=ctx), \
-                 patch.object(routine, "_dpapi", return_value=b"simulated-secret"), \
+                 patch.object(routine.source_evidence, "read_legacy_windows", return_value=b"simulated-secret"), \
                  patch.object(routine, "_Transport", return_value=transport), \
                  patch.object(routine, "_project_check"), \
                  patch.object(routine, "_revalidate"), \
@@ -674,7 +674,6 @@ class RoutineTests(unittest.TestCase):
             with self.assertRaises(routine.RoutineError):
                 routine.prepared_source(source, "native-project", "direction")
 
-
 class OrdinaryRolesTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
@@ -704,6 +703,7 @@ class OrdinaryRolesTests(unittest.TestCase):
             return_value={k: ctx.receipt[k] for k in ("operation_id", "handoff_sha256")}))
         stack.enter_context(patch.dict(routine.os.environ, {"LOCALAPPDATA": directory}))
         stack.enter_context(patch.object(routine, "_dpapi", side_effect=lambda data, protect: data[::-1]))
+        stack.enter_context(patch.object(routine.source_evidence, "read_legacy_windows", side_effect=lambda identity, path, *, core: path.read_bytes()[::-1]))
         self.request = routine._Transport._request
         self.net = stack.enter_context(patch.object(routine._Transport, "_request", autospec=True))
         self.own = {r: self.grant_context(getattr(self.pair, r)) for r in self.roles}

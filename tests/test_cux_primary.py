@@ -1,0 +1,304 @@
+"""Primary issuer readback, local transfer and consumption by the next source."""
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import unittest
+import uuid
+from copy import deepcopy
+from dataclasses import asdict, replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import call, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cux-v3" / "tools"))
+import cux_routine_client as routine
+import cux_routine_evidence as evidence
+import cux_primary as primary
+
+
+class PrimaryAccountTests(unittest.TestCase):
+    def test_namespace_primary_has_no_issuer_grant_in_own_binding(self):
+        identity = routine.AssignmentIdentity(
+            "project", "native", "thread", "device", "direction", "principal",
+            "a" * 32, "author", 123, False, True, True, None, None,
+        )
+        account = routine._storage_account(identity, "primary")
+        self.assertEqual(len(account), 64)
+        self.assertNotEqual(account, routine._storage_account(replace(identity, device_id="other"), "primary"))
+        with self.assertRaises(routine.RoutineError):
+            routine._storage_account(identity, "named-bound", operation="00000000-0000-0000-0000-000000000001")
+        with self.assertRaises(routine.RoutineError):
+            routine._storage_account(replace(identity, issuer_grant_id="b" * 32), "primary")
+        previous = routine.PreviousAssignment("id", "thread", "device", "token")
+        with self.assertRaises(routine.RoutineError):
+            routine._storage_account(replace(identity, previous=previous), "primary")
+        api_identity = replace(identity, api_only=True, courier_continuity=False,
+                               issuer_grant_id="b" * 32)
+        self.assertEqual(len(routine._storage_account(api_identity, "primary")), 64)
+        with self.assertRaises(routine.RoutineError):
+            routine._storage_account(replace(api_identity, issuer_grant_id=None), "primary")
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "run on the isolated Linux DEV host")
+class PrimaryTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.platform = SimpleNamespace(platform="linux", modules=sys.modules)
+        self.actor = str(uuid.uuid4())
+        self.epoch = 1740000000
+        self.project = dict(project_id=str(uuid.uuid4()), host_id="local", cwd=str(Path.cwd()))
+        self.native = dict(list_projects=self.project, read_thread=dict(
+            self.project, thread_id=self.actor, title="Проверка", created_epoch=self.epoch))
+        self.start(patch.dict(os.environ, XDG_DATA_HOME=directory.name, LOCALAPPDATA=directory.name,
+                              CODEX_THREAD_ID=self.actor))
+        self.start(patch.object(routine, "sys", self.platform))
+        self.start(patch.object(routine, "_native_epoch", return_value=self.epoch))
+        self.http = self.start(patch.object(routine._Transport, "_request"))
+
+    def start(self, patcher):
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def binding(self, profile="author"):
+        return routine.PrimaryPreGrantBinding("project", self.project["project_id"],
+                                              self.actor, "own-device", profile)
+
+    def prepare(self, profile="author", mode=None):
+        binding = self.binding(profile)
+        verifier = primary.PrimaryPreGrant(binding).prepare_verifier(native=self.native)
+        self.assertRegex(verifier, r"^[0-9a-f]{64}$")
+        native = binding.native_project_id
+        client, grant, token, principal, direction = (uuid.uuid4().hex for _ in range(5))
+        identity = routine.AssignmentIdentity(binding.project_id, native, self.actor, binding.device_id,
+            direction, principal, token, profile, self.epoch, bool(mode), not mode, True, None, grant if mode else None)
+        stamp = "2026-01-01T04:05:06Z"
+        human = dict(actor="human", source="owner", at=stamp, quote="Первичная регистрация")
+        shared = dict(native_project_id=native, thread_id=self.actor, host_id=identity.device_id,
+                      profile=profile, human_request=human)
+        body = dict(shared, title=self.native["read_thread"]["title"], created_epoch=self.epoch,
+                    project_token_hash=verifier)
+        receipt = dict(shared, version=1, grant_id=grant, direction_id=direction, token_id=token,
+                       confirmation_required=True, created_at=stamp)
+        endpoint = dict(native_project_id=native, thread_id=self.actor, device_id=identity.device_id,
+                        token_id=token, direction_id=direction, created_epoch=self.epoch,
+                        api_only=bool(mode), courier_continuity=not mode, current=1, confirmed=1)
+        self.context = dict(project_id=identity.project_id, author_thread=self.actor, profile=profile,
+                            routing=dict(host_id=identity.device_id), native_binding=endpoint)
+        if mode:
+            body.update(mode="existing_direction", direction_id=direction, principal_user=principal)
+            receipt.update(mode=mode, principal_user=principal)
+            self.context["issuer_grant_id"] = endpoint["issuer_grant_id"] = grant
+            self.confirmation = dict(confirmed=True, grant_id=grant)
+        else:
+            self.confirmation = dict(endpoint=endpoint)
+        if mode != "existing_direction":
+            receipt["namespace_receipt_sha256"] = "d" * 64
+        if mode == "registered_direction":
+            request_id = uuid.uuid4().hex
+            client = hashlib.sha256(("issuer-queue-v1:" + request_id).encode()).hexdigest()[:32]
+            request = dict(body, request_id=request_id)
+            del request["mode"]
+            receipt["project_id"] = identity.project_id
+        else:
+            request = dict(body, client_id=client)
+        receipt["client_id"] = client
+        # The issuer excludes client_id, uses sorted compact JSON and preserves UTF-8.
+        canonical = json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+        row = dict(client_id=client, request_hash=hashlib.sha256(canonical).hexdigest(),
+                   issuer_thread=str(uuid.uuid4()), target_thread=self.actor,
+                   native_project_id=native, host_id=identity.device_id, direction_id=direction,
+                   project_token_id=token, profile=profile, receipt=receipt, created_at=stamp)
+        self.options = dict(native=self.native, issuer_request=request, entry=row,
+                            issuer_receipt_sha256=routine._document_hash(receipt),
+                            scopes=list(routine._NAMED_SCOPES[profile]))
+        self.item = identity
+        return verifier
+
+    def recipient(self):
+        return primary.PrimaryRecipient(self.item, **self.options)
+
+    def confirm_and_reopen(self, verifier):
+        self.http.side_effect = [(200, self.confirmation), (200, self.context), (200, self.context)]
+        proof = self.recipient().confirm_once()
+        self.assertEqual(proof["identity"], asdict(self.item))
+        self.assertEqual(proof["project_token_hash"], verifier)
+        self.assertEqual(proof["issuer_receipt_sha256"], self.options["issuer_receipt_sha256"])
+        path = evidence.primary_pregrant_path(self.binding(self.item.profile), routine)
+        if path is not None:
+            self.assertFalse(path.exists())
+        with patch.object(routine, "prepared_source", return_value={"operation_id": str(uuid.uuid4())}):
+            routine.SourceClient(self.actor, self.item.native_project_id, self.item.direction_id,
+                                 self.item, source_kind="primary")
+        self.assertEqual(self.http.call_args_list, [call("named-confirm", body={}), call("context"), call("context")])
+        self.http.reset_mock()
+        with self.assertRaises(routine.RoutineError):
+            self.recipient().confirm_once()
+        with self.assertRaises(routine.RoutineError):
+            primary.PrimaryPreGrant(self.binding(self.item.profile)).prepare_verifier(native=self.native)
+        with self.assertRaises(routine.RoutineError):
+            evidence.accepted_primary(replace(self.item, device_id="other"), routine)
+        self.http.assert_not_called()
+
+    def test_primary_to_source_all_profiles_and_grant_forms(self):
+        for profile in ("reader", "author", "designer", "security", "coordinator"):
+            for mode in (None, "existing_direction", "registered_direction"):
+                with self.subTest(profile=profile, mode=mode):
+                    self.actor = str(uuid.uuid4())
+                    self.native["read_thread"]["thread_id"] = os.environ["CODEX_THREAD_ID"] = self.actor
+                    verifier = self.prepare(profile, mode)
+                    self.confirm_and_reopen(verifier)
+                    final, proof = evidence.primary_paths(self.item, routine)
+                    for path in (final, proof):
+                        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_local_pregrant_is_stable_and_bound_before_issuance(self):
+        binding = self.binding()
+        pre = primary.PrimaryPreGrant(binding)
+        verifier = pre.prepare_verifier(native=self.native)
+        self.assertEqual(pre.prepare_verifier(native=self.native), verifier)
+        for field, value in (("device_id", "other"), ("profile", "reader"), ("project_id", "other")):
+            with self.subTest(field=field), self.assertRaises(routine.RoutineError):
+                primary.PrimaryPreGrant(replace(binding, **{field: value})).prepare_verifier(native=self.native)
+        for field, value in (("host_id", "remote"), ("project_id", str(uuid.uuid4())),
+                             ("thread_id", str(uuid.uuid4())), ("title", "Renamed"),
+                             ("created_epoch", self.epoch + 1), ("cwd", str(self.root))):
+            native = deepcopy(self.native)
+            native["read_thread"][field] = value
+            with self.subTest(field=field), self.assertRaises(routine.RoutineError):
+                pre.prepare_verifier(native=native)
+        with patch.dict(os.environ, CODEX_THREAD_ID=str(uuid.uuid4())), self.assertRaises(routine.RoutineError):
+            pre.prepare_verifier(native=self.native)
+        self.http.assert_not_called()
+
+    def test_mismatched_request_receipt_and_scope_do_not_bind(self):
+        verifier = self.prepare("security", "existing_direction")
+        for field, value in (("request_hash", "0" * 64), ("target_thread", str(uuid.uuid4())),
+                             ("project_token_id", uuid.uuid4().hex), ("profile", "coordinator")):
+            options = deepcopy(self.options)
+            options["entry"][field] = value
+            with self.subTest(field=field), self.assertRaises(routine.RoutineError):
+                primary.PrimaryRecipient(self.item, **options)
+        for field, value in (("principal_user", uuid.uuid4().hex), ("confirmation_required", 1),
+                             ("courier_transport", True), ("expected_predecessor_token_id", uuid.uuid4().hex)):
+            options = deepcopy(self.options)
+            receipt = options["entry"]["receipt"]
+            receipt[field] = value
+            options["issuer_receipt_sha256"] = routine._document_hash(receipt)
+            with self.subTest(field=field), self.assertRaises(routine.RoutineError):
+                primary.PrimaryRecipient(self.item, **options)
+        for field, value in (("issuer_receipt_sha256", "0" * 64), ("scopes", ["records.read"])):
+            with self.subTest(field=field), self.assertRaises(routine.RoutineError):
+                primary.PrimaryRecipient(self.item, **dict(self.options, **{field: value}))
+        request = dict(self.options["issuer_request"], project_token_hash="0" * 64)
+        body = dict(request)
+        del body["client_id"]
+        row = dict(self.options["entry"], request_hash=routine._document_hash(body))
+        with self.assertRaises(routine.RoutineError):
+            primary.PrimaryRecipient(self.item, **dict(self.options, entry=row, issuer_request=request))
+        self.assertEqual(primary.PrimaryPreGrant(self.binding("security")).prepare_verifier(native=self.native),
+                         verifier)
+        self.http.assert_not_called()
+
+    def test_interrupted_transfer_resumes_only_the_exact_assignment(self):
+        verifier = self.prepare()
+        recipient = self.recipient()
+        with patch.object(routine.ProtectedStorage, "remove_pregrant", side_effect=routine.RoutineError):
+            with self.assertRaises(routine.RoutineError):
+                recipient.bind_pregrant()
+        with self.assertRaises(routine.RoutineError):
+            primary.PrimaryRecipient(replace(self.item, principal_user_id=uuid.uuid4().hex),
+                                     **self.options).bind_pregrant()
+        self.confirm_and_reopen(verifier)
+
+    def test_unknown_post_is_reconciled_by_get_only_even_after_restart(self):
+        self.prepare(mode="registered_direction")
+        stale = deepcopy(self.context)
+        stale["native_binding"]["confirmed"] = 0
+        self.http.side_effect = [(None, None), (200, stale), (200, self.context)]
+        with self.assertRaises(routine.RoutineError):
+            self.recipient().confirm_once()
+        with self.assertRaises(routine.RoutineError):
+            self.recipient().confirm_once()
+        with self.assertRaises(routine.RoutineError):
+            self.recipient().readback()
+        with self.assertRaises(routine.RoutineError):
+            evidence.accepted_primary(self.item, routine)
+        self.assertTrue(self.recipient().readback()["confirmed"])
+        self.assertEqual(self.http.call_args_list, [call("named-confirm", body={}), call("context"), call("context")])
+
+    def test_mixed_confirmation_is_not_saved_or_replayed(self):
+        self.prepare()
+        self.http.return_value = (200, dict(confirmed=True, grant_id=self.options["entry"]["receipt"]["grant_id"]))
+        with self.assertRaises(routine.RoutineError):
+            self.recipient().confirm_once()
+        with self.assertRaises(routine.RoutineError):
+            self.recipient().readback()
+        with self.assertRaises(routine.RoutineError):
+            evidence.accepted_primary(self.item, routine)
+        self.http.assert_called_once_with("named-confirm", body={})
+
+    def test_wrong_namespace_get_and_runtime_change_prevent_acceptance(self):
+        self.prepare()
+        wrong = dict(self.context, issuer_grant_id=self.options["entry"]["receipt"]["grant_id"])
+        self.http.side_effect = [(200, self.confirmation), (200, wrong)]
+        with self.assertRaises(routine.RoutineError):
+            self.recipient().confirm_once()
+        recipient = self.recipient()
+        with patch.dict(os.environ, CODEX_THREAD_ID=str(uuid.uuid4())), self.assertRaises(routine.RoutineError):
+            recipient.readback()
+        with self.assertRaises(routine.RoutineError):
+            evidence.accepted_primary(self.item, routine)
+        self.assertEqual(self.http.call_count, 2)
+
+    def test_windows_primary_dpapi_path_and_reopen(self):
+        self.platform.platform = "win32"
+        records = {}
+
+        def dpapi(data, *, protect):
+            if protect:
+                handle = uuid.uuid4().bytes
+                records[handle] = data
+                return handle
+            return records[data]
+
+        with patch.object(routine, "_dpapi", side_effect=dpapi):
+            self.confirm_and_reopen(self.prepare(mode="existing_direction"))
+            path, _ = evidence.primary_paths(self.item, routine)
+            self.assertEqual(path.suffix, ".dpapi")
+            self.assertIn(path.read_bytes(), records)
+
+    def test_macos_device_change_stops_before_keychain_lookup(self):
+        import cux_macos_fs as mac
+        self.platform.platform = "darwin"
+        entries = {}
+
+        def keychain(account, *, value=None, delete_matching=None):
+            if value is not None:
+                self.assertNotIn(account, entries)
+                entries[account] = value
+            elif delete_matching is not None:
+                self.assertEqual(entries.pop(account), delete_matching)
+            else:
+                return entries.get(account)
+
+        with patch.object(mac, "root", return_value=self.root), patch.object(mac, "_no_acl"), \
+                patch.object(routine, "_keychain", side_effect=keychain) as lookup:
+            verifier = self.prepare()
+            lookup.reset_mock()
+            changed = primary.PrimaryPreGrant(replace(self.binding(), device_id="other"))
+            with self.assertRaises(routine.RoutineError):
+                changed.prepare_verifier(native=self.native)
+            lookup.assert_not_called()
+            self.confirm_and_reopen(verifier)
+            path, proof = evidence.primary_paths(self.item, routine)
+            self.assertIsNone(path)
+            self.assertEqual(proof.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(len(entries), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

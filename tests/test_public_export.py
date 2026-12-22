@@ -1,6 +1,7 @@
 """Regression tests for the public export content gate."""
 
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -82,6 +83,25 @@ class PublicExportScanTests(unittest.TestCase):
         private_key = "-----BEGIN " + "PRIVATE KEY-----"
         for value in (token, private_key):
             self.assertIn("secret_value", [rule for _, rule, _ in self.scan(f"x = {value!r}")])
+
+    def test_manifest_has_one_row_per_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "agents").mkdir()
+            (root / "agents" / "a.toml").write_text("a", encoding="utf-8")
+            (root / "agents" / "б.toml").write_text("б", encoding="utf-8")
+            (root / "unsupported.txt").write_text("excluded", encoding="utf-8")
+            EXPORT._write_manifest(root, "2026-12-22T00:00:00Z")
+            text = (root / "manifest.json").read_text(encoding="utf-8")
+            manifest = json.loads(text)
+            rows = [line.strip().rstrip(",") for line in text.splitlines()
+                    if line.startswith("    {")]
+            self.assertEqual([json.loads(row) for row in rows], manifest["files"])
+            paths = [entry["path"] for entry in manifest["files"]]
+            self.assertEqual(paths, ["agents/a.toml", "agents/б.toml"])
+            self.assertNotIn("unsupported.txt", paths)
+            self.assertTrue(all(set(entry) == {"path", "sha256", "size"}
+                                for entry in manifest["files"]))
 
 
 if __name__ == "__main__":

@@ -520,15 +520,16 @@ def _write_manifest(stage: Path, generated_at: str) -> None:
                 "size": len(data),
             }
         )
-    manifest = {
+    header = {
         "schema_version": 1,
         "kit_version": KIT_VERSION,
         "generated_at": generated_at,
         "source_root": "portable-project-relative",
-        "files": entries,
     }
+    prefix = json.dumps(header, ensure_ascii=False, indent=2)
+    rows = ",\n".join("    " + json.dumps(entry, ensure_ascii=False) for entry in entries)
     (stage / MANIFEST_NAME).write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        prefix[:-2] + ',\n  "files": [\n' + rows + "\n  ]\n}\n",
         encoding="utf-8",
         newline="\n",
     )

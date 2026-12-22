@@ -456,11 +456,25 @@ for requirement in (
     'record_no_creation', 'record_creation_error', 'creation_unknown',
     'in_flight_guardian_allowed', 'Через 15 секунд', 'двух источников',
     'source_thread_id', 'project_id', 'operation_id', 'reconciliation_ref',
-    'record_post_dedup', 'Третья попытка создания',
+    'record_post_dedup', 'bind_existing_successor', 'confirm_existing_successor',
     'Открытые записи INBOX при ротации', 'До `release_ownership`',
     'в приватные `HANDOFF.md` и `CHECKPOINT.md` преемника',
 ):
     assert requirement in process, requirement
+
+no_creation = next(line for line in process.splitlines() if 'вызови `record_no_creation`' in line)
+assert all(value in no_creation for value in (
+    'creation_attempt >= 1', 'active + archived + local', 'no_successor_found',
+    'reconciliation_ref', 'no_successor_confirmed: true', 'aborted_timeout_attempts',
+    'prepared/0', 'HANDOFF.md', 'stop_to_human', 'manual_reconciliation_required',
+    'новый `operation_id`', 'штатную проверку платформы', 'явный отказ',
+))
+manual_bind = next(line for line in process.splitlines() if 'Для `bind_existing_successor`' in line)
+assert all(value in manual_bind for value in (
+    'prepared/0', 'native_identity', 'native_list', 'native_thread', 'handoff_sha256',
+    'awaiting_confirmation', 'bootstrap_prompt', 'confirm_existing_successor',
+    'created/1', 'release_ownership', 'не заменяет решение платформы',
+))
 for policy_name, policy_text, marker, requirements in (
     ('PROCESS_LIFECYCLE.md', process, '**Штатная ротация `v1.N → v1.N+1`.**', (
         '10.11.2026', '16.12.2026', 'прежнего профиля (`author`, `coordinator`',
@@ -562,7 +576,7 @@ def policy_section(text, heading):
     lines = text.splitlines()
     start = lines.index(heading) + 1
     end = next((i for i in range(start, len(lines)) if lines[i].startswith(('## ', '### '))), len(lines))
-    return '\n'.join(lines[start:end])
+    return '\n'.join(lines[start:end]).strip()
 
 
 for policy in ('TASK_SEPARATION', 'ROUTING', 'AUDITS'):
@@ -573,6 +587,41 @@ for policy in ('TASK_SEPARATION', 'ROUTING', 'AUDITS'):
                for p in fail_fast.split('\n\n')), policy
     if policy in ('TASK_SEPARATION', 'ROUTING'):
         assert '### Declarative CLI Boundary' in content, policy
+
+# Each policy must carry the complete criteria for all four lifecycle rules.
+lifecycle_rules = (
+    ('Full-Enum & N->N+1->N+2 Lifecycle Completeness.', (
+        'полный перечень значений схемы', 'аудитор', 'PROFILES', 'номера попыток',
+        'ОС', 'первичная привязка → рабочий вызов → ротация N+1 → ротация N+2',
+        'Получатель каждого поколения становится источником следующего',
+        'разрыв цепочки', 'major', 'совместимость установленного сервера',
+    )),
+    ('Meta-Plumbing Stop-Valve.', (
+        'META_SPIRAL_STOP', 'третий патч за 7 дней', '450 шагов',
+        'без закрытия продуктовой задачи', 'независимо от смены владельца',
+        'таблицу', 'единым выпуском',
+    )),
+    ('Control-Plane Never Starves Product & Fast INBOX Fallback.', (
+        'P0 / CB-3', 'send_message_to_thread', 'read_thread',
+        'inbox_written_ping_timed_out', 'INBOX.md', 'CHECKPOINT.md',
+        'Доставленное сообщение не дублируй', 'Явный запрет',
+    )),
+    ('Batch Read & Zero Re-Verification Burn for Coordinators.', (
+        'CHECKPOINT.md', 'INBOX.md', 'одним пакетом', 'результату, версии и ссылке',
+        'Не пересчитывай', 'не разбирай его тестовые файлы',
+        'не запускай многошаговые REPL-проверки', 'независимый аудит', 'разрешения публикации',
+    )),
+)
+for policy in ('TASK_SEPARATION', 'ROUTING', 'AUDITS', 'PROCESS_LIFECYCLE'):
+    content = (root / f'cux-v3/policies/{policy}.md').read_text(encoding='utf-8')
+    section = policy_section(content, '## Полный жизненный цикл и приоритет продуктовой работы')
+    paragraphs = section.split('\n\n')
+    for heading, requirements in lifecycle_rules:
+        matches = [p for p in paragraphs if p.startswith(f'**{heading}**')]
+        assert len(matches) == 1, (policy, heading)
+        for requirement in requirements:
+            assert requirement in matches[0], (policy, heading, requirement)
+
 
 main_selection = policy_section(routing, '### Выбор профиля по фактической модели main')
 for fragment in ('Владелец свободно выбирает модель main', 'GPT-6.2 Sol', 'GPT-6.3 Astra'):

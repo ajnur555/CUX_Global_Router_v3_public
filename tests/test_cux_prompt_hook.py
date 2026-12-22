@@ -181,5 +181,103 @@ class PromptHookTests(unittest.TestCase):
         self.assertNotIn("path", json.dumps(record).casefold())
 
 
+class LifecycleStageTests(unittest.TestCase):
+    def setUp(self):
+        import cux_handoff
+        self.handoff = cux_handoff
+        self.operation = "11111111-1111-1111-1111-111111111111"
+        self.proof_id = "22222222-2222-2222-2222-222222222222"
+        self.target = "33333333-3333-3333-3333-333333333333"
+
+    def terminal(self, count=1, kind="rpc_timeout"):
+        attempts = []
+        proofs = []
+        for n in range(1, count):
+            operation = f"00000000-0000-0000-0000-{n:012d}"
+            started = 1000 + (n - 1) * 100000
+            observed = started + 61000
+            attempts.append({"creation_attempt": n, "operation_id": operation,
+                             "result": "no_successor_found", "terminal_result": "creation_error",
+                             "completion_kind": "rpc_timeout", "started_at_epoch_ms": started,
+                             "failed_at_epoch_ms": started + 1000})
+            proofs.append({"creation_attempt": n, "operation_id": operation,
+                           "reconciliation_id": f"00000000-0000-0000-0001-{n:012d}",
+                           "result": "no_successor_found", "observed_at_epoch_ms": observed,
+                           "native": {"complete": True, "active_complete": True,
+                                      "archived_complete": True, "candidate_thread_ids": [],
+                                      "observed_at_epoch_ms": observed},
+                           "local": {"complete": True, "candidate_thread_ids": [],
+                                     "ambiguous_thread_ids": [], "superseded_candidate_thread_ids": [],
+                                     "observed_at_epoch_ms": observed}})
+        offset = (count - 1) * 100000
+        attempts.append({"creation_attempt": count, "operation_id": self.operation,
+                         "result": "creation_error", "completion_kind": kind,
+                         "started_at_epoch_ms": 1000 + offset, "failed_at_epoch_ms": 2000 + offset})
+        proof = {"creation_attempt": count, "operation_id": self.operation,
+                 "reconciliation_id": self.proof_id, "result": "no_successor_found",
+                 "observed_at_epoch_ms": 62000 + offset,
+                 "native": {"complete": True, "active_complete": True, "archived_complete": True,
+                            "candidate_thread_ids": [], "observed_at_epoch_ms": 62000 + offset},
+                 "local": {"complete": True, "candidate_thread_ids": [], "ambiguous_thread_ids": [],
+                           "superseded_candidate_thread_ids": [], "observed_at_epoch_ms": 62000 + offset}}
+        return {"schema_version": 2, "source_thread_id": SESSION_ID, "state": "creation_error",
+                "creation_attempt": count, "creation_attempts": attempts, "operation_id": self.operation,
+                "superseded_operation_ids": [attempt["operation_id"] for attempt in attempts[:-1]],
+                "creation_reconciliations": proofs + [proof]}
+
+    def analyze(self, receipt):
+        now_ms = 63000 + (receipt.get("creation_attempt", 1) - 1) * 100000
+        with patch.object(cux_prompt_hook.time, "time_ns", return_value=now_ms * 1000000):
+            return cux_prompt_hook._analyze_verified_receipt(SESSION_ID, receipt, self.handoff)
+
+    def test_terminal_failure_any_attempt_requires_complete_fresh_proof(self):
+        for count in (1, 2, 3):
+            for kind in ("rpc_error", "rpc_timeout"):
+                receipt = self.terminal(count, kind)
+                self.assertEqual(self.analyze(receipt)["stage"], "record_no_creation_ready")
+                receipt["creation_reconciliations"][-1]["native"]["archived_complete"] = False
+                self.assertNotEqual(self.analyze(receipt)["stage"], "record_no_creation_ready")
+        for kind in ("permission_denied", None):
+            self.assertNotEqual(self.analyze(self.terminal(kind=kind))["stage"], "record_no_creation_ready")
+        receipt = self.terminal()
+        receipt["state"] = "creation_unknown"
+        self.assertNotEqual(self.analyze(receipt)["stage"], "record_no_creation_ready")
+        receipt = self.terminal()
+        receipt["creation_reconciliations"][0]["local"]["observed_at_epoch_ms"] = 2000
+        with patch.object(cux_prompt_hook.time, "time_ns", return_value=300000000000):
+            self.assertFalse(cux_prompt_hook._terminal_empty_ready(receipt))
+
+    def test_reset_refresh_and_reserved_binding_never_suggest_create(self):
+        receipt = self.terminal()
+        receipt.update(state="prepared", creation_attempt=0, creation_attempts=[],
+                       superseded_operation_ids=[self.operation], drain_snapshot={"drain_status": "complete"})
+        self.assertEqual(self.analyze(receipt)["next_step"], "refresh_checkpoint")
+        receipt.update(project_id="project", handoff_sha256="hash")
+        receipt["existing_successor_binding"] = {
+            "status": "awaiting_confirmation", "source_thread_id": SESSION_ID,
+            "operation_id": self.operation, "project_id": "project", "handoff_sha256": "hash",
+            "successor_thread_id": self.target}
+        self.assertEqual(self.analyze(receipt)["next_step"], "confirm_existing_successor_from_target")
+        receipt["existing_successor_binding"]["operation_id"] = "wrong"
+        self.assertEqual(self.analyze(receipt)["stage"], "unknown")
+
+    def test_confirmed_ui_binding_and_historical_second_creation(self):
+        receipt = self.terminal()
+        receipt.update(state="created", project_id="project", successor_thread_id=self.target)
+        attempt = {"creation_attempt": 1, "operation_id": self.operation, "origin": "existing_ui",
+                   "result": "created", "successor_thread_id": self.target}
+        receipt["creation_attempts"] = [attempt]
+        receipt["existing_successor_binding"] = {
+            "status": "confirmed", "source_thread_id": SESSION_ID, "operation_id": self.operation,
+            "project_id": "project", "successor_thread_id": self.target, "confirmed_by": self.target}
+        self.assertEqual(self.analyze(receipt)["stage"], "created_wait_release")
+        del receipt["existing_successor_binding"]
+        receipt["creation_attempt"] = 2
+        receipt["creation_attempts"].insert(0, {"creation_attempt": 1, "result": "no_successor_found"})
+        attempt["origin"] = "rpc"
+        attempt["creation_attempt"] = 2
+        self.assertEqual(self.analyze(receipt)["stage"], "created_wait_release")
+
+
 if __name__ == "__main__":
     unittest.main()

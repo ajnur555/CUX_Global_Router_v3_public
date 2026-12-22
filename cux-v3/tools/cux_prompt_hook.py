@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 from typing import Optional
 
 if __name__ == "__main__":
@@ -27,7 +28,7 @@ _SUBAGENT_FIELDS = ("agent_id", "agent_type", "agent_transcript_path", "parent_s
 
 
 def _trusted_module(module_name: str):
-    if module_name not in {"cux_rotation", "cux_handoff"}:
+    if module_name not in {"cux_rotation", "cux_handoff", "cux_creation_recovery"}:
         raise ValueError("unsupported CUX module")
     tools_dir = Path(__file__).resolve(strict=True).parent
     tools_dir_text = str(tools_dir)
@@ -83,10 +84,12 @@ def _inspect_once(request: dict, environ: dict) -> tuple[dict, Optional[str]]:
 
 def _local_handoff_root(source_id: str):
     handoff = _trusted_module("cux_handoff")
-    if sys.platform == "darwin":
-        import cux_macos_fs
+    if sys.platform in ("darwin", "linux"):
+        fs = __import__("cux_macos_fs" if sys.platform == "darwin" else "cux_linux_fs")
         try:
-            base = cux_macos_fs.root("handoffs", create=False)
+            base = fs.root("handoffs", create=False)
+        except FileNotFoundError:
+            return handoff, None, "no_receipt"
         except Exception as exc:
             if str(exc).startswith("private storage is missing:"):
                 return handoff, None, "no_receipt"
@@ -124,9 +127,9 @@ def _attempt_history_valid(receipt: dict, handoff) -> bool:
 def _retry_ready(receipt: dict) -> bool:
     attempts = receipt.get("creation_attempts")
     reconciliations = receipt.get("creation_reconciliations")
-    if not isinstance(attempts, list) or len(attempts) != 1 or not isinstance(reconciliations, list) or not reconciliations:
+    if not isinstance(attempts, list) or not attempts or not isinstance(reconciliations, list) or not reconciliations:
         return False
-    attempt = attempts[0]
+    attempt = attempts[-1]
     latest = reconciliations[-1]
     operation_id = receipt.get("operation_id")
     return (
@@ -136,8 +139,15 @@ def _retry_ready(receipt: dict) -> bool:
         and isinstance(latest, dict)
         and latest.get("result") == "no_successor_found"
         and latest.get("operation_id") == operation_id
+        and isinstance(latest.get("reconciliation_id"), str)
+        and bool(_UUID.fullmatch(latest["reconciliation_id"]))
         and latest.get("record_no_creation_ref") == latest.get("reconciliation_id")
     )
+
+
+def _terminal_empty_ready(receipt):
+    recovery = _trusted_module("cux_creation_recovery")
+    return recovery.terminal_empty_ready(receipt, time.time_ns() // 1_000_000, freshness_ms=240_000)
 
 
 def _known_bool(value):
@@ -153,6 +163,18 @@ def _analyze_verified_receipt(source_id: str, receipt: dict, handoff) -> dict:
     state = receipt.get("state")
     attempt = receipt.get("creation_attempt")
     attempts = receipt.get("creation_attempts", [])
+    binding = receipt.get("existing_successor_binding")
+    if state == "prepared" and binding is not None:
+        if (attempt == 0 and isinstance(binding, dict) and binding.get("status") == "awaiting_confirmation"
+                and binding.get("source_thread_id") == source_id
+                and binding.get("operation_id") == receipt.get("operation_id")
+                and binding.get("project_id") == receipt.get("project_id")
+                and binding.get("handoff_sha256") == receipt.get("handoff_sha256")
+                and isinstance(binding.get("successor_thread_id"), str)
+                and handoff._UUID.fullmatch(binding["successor_thread_id"])):
+            return {"stage": "existing_successor_awaiting_confirmation", "stage_reason": "binding_reserved",
+                    "stage_attempt": 0, "next_step": "confirm_existing_successor_from_target"}
+        return {"stage": "unknown", "stage_reason": "existing_binding_inconsistent", "stage_attempt": attempt}
     if state == "prepared" and attempt == 0:
         snapshot = receipt.get("drain_snapshot")
         if not isinstance(snapshot, dict):
@@ -168,6 +190,8 @@ def _analyze_verified_receipt(source_id: str, receipt: dict, handoff) -> dict:
             drain_status = "unknown"
             drain_reason = "drain_status_missing_or_invalid"
             next_step = "reinventory_then_refresh_checkpoint"
+        if receipt.get("operation_id") in receipt.get("superseded_operation_ids", []):
+            next_step = "refresh_checkpoint"
         return {"stage": "prepared_no_create", "stage_reason": "creation_attempt_zero",
                 "stage_attempt": 0, "drain_status": drain_status,
                 "drain_reason_code": drain_reason, "next_step": next_step,
@@ -182,10 +206,12 @@ def _analyze_verified_receipt(source_id: str, receipt: dict, handoff) -> dict:
                 "open_started_work_count": len(snapshot.get("open_started_work"))
                 if isinstance(snapshot.get("open_started_work"), list) else None,
                 "successor_recorded": False}
-    if state == "prepared" and attempt == 1:
-        if attempts[-1].get("result") == "no_successor_found" and _retry_ready(receipt):
-            return {"stage": "retry_ready", "stage_reason": "attempt_one_absence_confirmed", "stage_attempt": 1}
-        return {"stage": "unknown", "stage_reason": "retry_not_confirmed", "stage_attempt": 1}
+    if state == "prepared" and attempt > 0:
+        if _retry_ready(receipt):
+            return {"stage": "retry_ready", "stage_reason": "absence_confirmed", "stage_attempt": attempt}
+        return {"stage": "unknown", "stage_reason": "retry_not_confirmed", "stage_attempt": attempt}
+    if state in {"pending_creation", "creation_unknown", "creation_error", "created"} and attempt == 0:
+        return {"stage": "unknown", "stage_reason": "creation_history_incomplete", "stage_attempt": attempt}
     if state == "pending_creation":
         if attempts[-1].get("result") != "pending":
             return {"stage": "unknown", "stage_reason": "pending_creation_history_mismatch", "stage_attempt": attempt}
@@ -195,15 +221,6 @@ def _analyze_verified_receipt(source_id: str, receipt: dict, handoff) -> dict:
         if attempt_result == "reconciled_successor_found":
             return {"stage": "record_created_ready", "stage_reason": "successor_found_by_reconciliation",
                     "stage_attempt": attempt, "next_step": "record_created_after_native_readback"}
-        if attempt_result == "creation_unknown" and attempt == 1:
-            reconciliations = receipt.get("creation_reconciliations")
-            latest = reconciliations[-1] if isinstance(reconciliations, list) and reconciliations else None
-            if (isinstance(latest, dict) and latest.get("result") == "no_successor_found"
-                    and latest.get("creation_attempt") == 1
-                    and latest.get("operation_id") == receipt.get("operation_id")):
-                return {"stage": "record_no_creation_ready",
-                        "stage_reason": "attempt_one_absence_proven",
-                        "stage_attempt": attempt, "next_step": "record_no_creation"}
         if attempt_result not in {
             "creation_unknown", "manual_reconciliation_required", "in_flight_guardian_allowed",
         }:
@@ -216,10 +233,15 @@ def _analyze_verified_receipt(source_id: str, receipt: dict, handoff) -> dict:
         return {"stage": "creation_unknown", "stage_reason": "reconcile_same_attempt",
                 "stage_attempt": attempt, "next_step": "reconcile_same_attempt"}
     if state == "creation_error":
-        if attempts[-1].get("result") != "creation_error":
+        if _terminal_empty_ready(receipt):
+            return {"stage": "record_no_creation_ready", "stage_reason": "terminal_absence_proven",
+                    "stage_attempt": attempt, "next_step": "record_no_creation"}
+        if attempts[-1].get("terminal_result", attempts[-1].get("result")) != "creation_error":
             return {"stage": "unknown", "stage_reason": "creation_error_history_mismatch", "stage_attempt": attempt}
         return {"stage": "creation_error", "stage_reason": "reconcile_recorded_error", "stage_attempt": attempt}
     if state == "created":
+        if not handoff._successor_binding_valid(receipt):
+            return {"stage": "unknown", "stage_reason": "existing_binding_inconsistent", "stage_attempt": attempt}
         if attempts[-1].get("result") not in {"created", "reconciled_successor_found"}:
             return {"stage": "unknown", "stage_reason": "created_history_mismatch", "stage_attempt": attempt}
         successor = receipt.get("successor_thread_id")
@@ -227,9 +249,12 @@ def _analyze_verified_receipt(source_id: str, receipt: dict, handoff) -> dict:
             return {"stage": "unknown", "stage_reason": "successor_identity_missing", "stage_attempt": attempt}
         if handoff._ownership_released(receipt):
             if handoff._successor_accepted(receipt):
-                return {"stage": "successor_accepted", "stage_reason": "source_lifecycle_tail", "stage_attempt": attempt}
-            return {"stage": "ownership_released", "stage_reason": "successor_acceptance_pending", "stage_attempt": attempt}
-        return {"stage": "created_wait_release", "stage_reason": "release_not_recorded", "stage_attempt": attempt}
+                return {"stage": "successor_accepted", "stage_reason": "source_lifecycle_tail", "stage_attempt": attempt,
+                        "next_step": "finish_source_archive_and_navigation"}
+            return {"stage": "ownership_released", "stage_reason": "successor_acceptance_pending", "stage_attempt": attempt,
+                    "next_step": "bootstrap_successor_and_accept_ownership"}
+        return {"stage": "created_wait_release", "stage_reason": "release_not_recorded", "stage_attempt": attempt,
+                "next_step": "release_existing_successor_ownership"}
     if state in {"archived", "navigated"} and handoff._ownership_released(receipt):
         stage = "source_archived" if state == "archived" else "source_navigated"
         return {"stage": stage, "stage_reason": "lifecycle_tail_recorded", "stage_attempt": attempt}
@@ -251,10 +276,10 @@ def _read_stage(source_id: str) -> dict:
             return {"stage": "not_recorded", "stage_reason": "no_receipt", "stage_attempt": None}
         if not receipt_exists or not handoff_exists:
             return {"stage": "unknown", "stage_reason": "incomplete_receipt_pair", "stage_attempt": None}
-        if sys.platform == "darwin":
-            import cux_macos_fs
-            cux_macos_fs.child("handoffs", receipt_path, file=True)
-            cux_macos_fs.child("handoffs", handoff_path, file=True)
+        if sys.platform in ("darwin", "linux"):
+            fs = __import__("cux_macos_fs" if sys.platform == "darwin" else "cux_linux_fs")
+            fs.child("handoffs", receipt_path, file=True)
+            fs.child("handoffs", handoff_path, file=True)
         receipt = handoff._read_receipt(receipt_path)
         handoff._validate_checkpoint(handoff_path, receipt, source_id)
         return _analyze_verified_receipt(source_id, receipt, handoff)
@@ -347,8 +372,14 @@ def _status_record(result: dict, diagnostic: Optional[str], source_id: str) -> d
         "metrics": known_metrics,
         "coverage": safe_coverage,
         "diagnostic_code": diagnostic_code,
-        "main_instruction": ("При действующем постоянном согласии на тот же проект и scope main после "
-                             "штатных проверок выполняет ротацию, включая prepared/0, без новой фразы человека.")
+        "main_instruction": (("При действующем постоянном согласии на тот же проект и scope main после "
+                              "штатных проверок выполняет ротацию, включая prepared/0, без новой фразы человека.")
+                             if stage["stage"] == "not_recorded" else
+                             ("Продолжай текущую передачу по next_step после штатных проверок. "
+                              "Не создавай новый чат при существующем преемнике.")
+                             if stage.get("next_step") else
+                             ("При действующем постоянном согласии на тот же проект и scope main после "
+                              "штатных проверок выполняет ротацию без новой фразы человека."))
                             if status == "required" else None,
         **stage,
         "signal_only": True,

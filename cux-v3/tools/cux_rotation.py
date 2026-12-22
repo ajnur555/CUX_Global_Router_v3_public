@@ -68,6 +68,9 @@ def _state_dir(request):
             return validate_artifact_path(str(base), require_child=False)
         except (ArtifactPathError, OSError, ValueError):
             return None
+    if sys.platform == "linux" and explicit is None:
+        import cux_linux_fs as linux
+        return linux.root("rotation", create=True)
     # DEV state must live in the run's isolated temporary directory and is
     # explicitly supplied by that run so its owner can remove it after testing.
     if not isinstance(explicit, str) or not explicit:
@@ -87,11 +90,22 @@ def _state_path(state_dir, sid):
     return state_dir / (sid + ".json") if state_dir is not None else None
 
 
+def _private_fs(path):
+    if path is None:
+        return None
+    if sys.platform == "darwin":
+        return __import__("cux_macos_fs")
+    if sys.platform == "linux":
+        import cux_linux_fs as linux
+        return linux if linux.managed(path) else None
+    return None
+
+
 def _load_state(path, sid):
     if path is None:
         return {}
-    if sys.platform == "darwin":
-        import cux_macos_fs as mac
+    mac = _private_fs(path)
+    if mac is not None:
         def read_record(record_path):
             # child validates the parent chain even when the final file is absent.
             mac.child("rotation", record_path, file=True)
@@ -170,22 +184,23 @@ def _load_state(path, sid):
 
 
 def _atomic_state(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mac = _private_fs(path)
+    if mac is not None:
+        mac.child("rotation", path, file=True)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
     try:
-        if sys.platform == "darwin":
-            import cux_macos_fs as mac
-            mac.child("rotation", path, file=True)
-        stream = (os.fdopen(mac.create_file(tmp), "w", encoding="utf-8") if sys.platform == "darwin"
+        stream = (os.fdopen(mac.create_file(tmp), "w", encoding="utf-8") if mac is not None
                   else tmp.open("x", encoding="utf-8"))
         with stream:
-            if os.name != "nt" and sys.platform != "darwin":
+            if os.name != "nt" and mac is None:
                 os.chmod(tmp, 0o600)
             json.dump(data, stream, separators=(",", ":"), sort_keys=True)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp, path)
-        if sys.platform == "darwin":
+        if mac is not None:
             mac.sync_dir(path.parent)
     finally:
         try:
@@ -333,11 +348,12 @@ def _ends_with_newline(stream):
 
 def _try_lock(lock_path):
     try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        if sys.platform == "darwin":
-            import cux_macos_fs as mac
+        mac = _private_fs(lock_path)
+        if mac is not None:
+            mac.child("rotation", lock_path, file=True)
             fd = mac.create_file(lock_path)
         else:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
             os.write(fd, str(os.getpid()).encode("ascii"))
@@ -423,7 +439,7 @@ def _scan_usage(path, sid, state_path, state):
     lock_path = state_path.with_suffix(".lock")
     lock_fd = _try_lock(lock_path)
     if lock_fd is None:
-        if sys.platform == "darwin":
+        if _private_fs(state_path) is not None:
             coverage["state_error"] = "rotation state lock unavailable"
             coverage["usage_scan"] = "concurrent_scan_skipped"
             return metrics, coverage, state
@@ -616,7 +632,7 @@ def _scan_usage(path, sid, state_path, state):
         coverage["scanned_bytes"] = scan_bytes
         return metrics, coverage, state
     except OSError as exc:
-        if sys.platform == "darwin":
+        if _private_fs(state_path) is not None:
             coverage["state_error"] = str(exc)
             coverage["usage_scan"] = "read_or_state_error"
             return metrics, coverage, state
@@ -635,7 +651,7 @@ def _latch_reasons(state_path, sid, state, reasons):
         return state
     lock_fd = _try_lock(state_path.with_suffix(".lock"))
     if lock_fd is None:
-        if sys.platform == "darwin":
+        if _private_fs(state_path) is not None:
             raise OSError("rotation state lock unavailable")
         return state
     try:
@@ -648,7 +664,7 @@ def _latch_reasons(state_path, sid, state, reasons):
         _atomic_state(state_path, current)
         return current
     except OSError:
-        if sys.platform == "darwin":
+        if _private_fs(state_path) is not None:
             raise
         return state
     finally:
@@ -698,7 +714,7 @@ def _inspect_rotation(request=None, environ=None):
         try:
             path, error = _resolve_session(session, state_path)
         except OSError as exc:
-            if sys.platform != "darwin":
+            if _private_fs(state_path) is None:
                 raise
             path, error = None, "session_resolution_failed"
             coverage["state_error"] = str(exc)
@@ -718,7 +734,7 @@ def _inspect_rotation(request=None, environ=None):
                         if metrics[field] is None:
                             metrics[field] = value
             except OSError as exc:
-                if sys.platform == "darwin":
+                if _private_fs(state_path) is not None:
                     coverage["state_error"] = str(exc)
                 else:
                     coverage["session_identity"] = "stat_failed"
@@ -735,7 +751,7 @@ def _inspect_rotation(request=None, environ=None):
         try:
             state = _latch_reasons(state_path, sid, state, reasons)
         except OSError as exc:
-            if sys.platform != "darwin":
+            if _private_fs(state_path) is None:
                 raise
             coverage["state_error"] = str(exc)
     sticky = state.get("sticky_rotation_required") is True
@@ -759,7 +775,7 @@ def inspect_rotation(request=None, environ=None):
     try:
         return _inspect_rotation(request, environ)
     except (OSError, UnicodeError, ValueError) as exc:
-        if sys.platform != "darwin":
+        if sys.platform not in ("darwin", "linux"):
             raise
         supplied = request.get("session", {}) if isinstance(request, dict) else {}
         supplied = supplied if isinstance(supplied, dict) else {}

@@ -22,6 +22,10 @@ if sys.flags.isolated:
         sys.path.insert(0, _tools_dir)
 
 import cux_handoff as handoff
+import cux_linux_credentials as linux_credentials
+import cux_macos_keychain as macos_keychain
+import cux_routine_evidence as source_evidence
+import cux_windows_dpapi as windows_dpapi
 from cux_native_epoch import MAX_RECORD_BYTES, parse_native_session_meta
 
 
@@ -250,7 +254,7 @@ def _expected_binding(context, expected):
             valid = isinstance(value, str) and bool(value.strip())
         if not valid:
             raise RoutineError("expected binding is invalid")
-    if (expected["creation_attempt"] != 1 or expected["profile"] not in ("author", "reader", "coordinator")
+    if (expected["creation_attempt"] != 1 or expected["profile"] not in ("author", "reader", "coordinator", "designer", "security")
             or any(not re.fullmatch(r"[0-9a-f]{64}", expected[k])
                    for k in ("handoff_sha256", "project_token_hash"))):
         raise RoutineError("expected binding is not an ordinary first attempt")
@@ -441,6 +445,15 @@ class AssignmentIdentity:
     issuer_grant_id: str | None = None
 
 
+@dataclass(frozen=True)
+class PrimaryPreGrantBinding:
+    project_id: str
+    native_project_id: str
+    thread_id: str
+    device_id: str
+    profile: str
+
+
 def compare_project_context(response: dict, identity: AssignmentIdentity) -> None:
     """Compare a project read with independently established facts.
 
@@ -456,9 +469,7 @@ def compare_project_context(response: dict, identity: AssignmentIdentity) -> Non
                identity.device_id, identity.direction_id, identity.principal_user_id,
                identity.token_id, identity.profile)
     if (any(type(value) is not str or not value.strip() for value in strings)
-            or (identity.profile not in ("author", "reader", "coordinator")
-                and not (identity.profile in ("designer", "security") and identity.api_only is True
-                         and _hex_id(identity.issuer_grant_id) and _hex_id(identity.token_id)))
+            or identity.profile not in ("author", "reader", "coordinator", "designer", "security")
             or type(identity.created_epoch) is not int or not 1 <= identity.created_epoch <= 2**53 - 1
             or type(identity.api_only) is not bool
             or identity.courier_continuity is not (not identity.api_only)
@@ -534,41 +545,22 @@ def source_authority():
 
 
 def _dpapi(data, *, protect):
-    """Use Windows CurrentUser DPAPI, never the machine-wide option."""
-    if os.name != "nt":
-        raise RoutineError("Windows CurrentUser DPAPI is required")
-    import ctypes
-    from ctypes import wintypes
-
-    class Blob(ctypes.Structure):
-        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
-
-    crypt = ctypes.WinDLL("crypt32", use_last_error=True)
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    free = kernel.LocalFree
-    free.argtypes = [ctypes.c_void_p]
-    free.restype = ctypes.c_void_p
-    data_buffer = ctypes.create_string_buffer(data)
-    input_blob = Blob(len(data), ctypes.cast(data_buffer, ctypes.POINTER(ctypes.c_ubyte)))
-    output_blob = Blob()
-    function = crypt.CryptProtectData if protect else crypt.CryptUnprotectData
-    function.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p,
-                         ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD,
-                         ctypes.POINTER(Blob)]
-    function.restype = wintypes.BOOL
-    if not function(ctypes.byref(input_blob), None, None, None, None, 1, ctypes.byref(output_blob)):
-        raise RoutineError("Windows DPAPI operation failed")
-    try:
-        return ctypes.string_at(output_blob.pbData, output_blob.cbData)
-    finally:
-        free(output_blob.pbData)
+    return windows_dpapi.dpapi(data, protect=protect, error=RoutineError)
 
 
 def _storage_account(identity, purpose, operation=None):
+    if purpose == "primary-pregrant":
+        if (not isinstance(identity, PrimaryPreGrantBinding) or operation is not None
+                or identity.profile not in ("author", "reader", "coordinator", "designer", "security")
+                or any(type(v) is not str or not v.strip() for v in asdict(identity).values())):
+            raise RoutineError("invalid primary pre-grant binding")
+        _uuid(identity.thread_id)
+        _uuid(identity.native_project_id)
+        return _document_hash(dict(purpose=purpose, identity=asdict(identity)))
     if purpose == "named-pregrant":
         _named_check(type(identity) is NamedPreGrant and identity.operation_id == _uuid(operation))
         return _document_hash(dict(purpose=purpose, identity=asdict(identity)))
-    if not isinstance(identity, AssignmentIdentity) or purpose not in ("source", "recipient", "named-bound"):
+    if not isinstance(identity, AssignmentIdentity) or purpose not in ("source", "recipient", "named-bound", "primary"):
         raise RoutineError("independent storage binding required")
     if purpose in ("recipient", "named-bound"):
         _uuid(operation)
@@ -579,8 +571,7 @@ def _storage_account(identity, purpose, operation=None):
                identity.device_id, identity.direction_id, identity.principal_user_id,
                identity.token_id, identity.profile)
     if (any(type(v) is not str or not v.strip() for v in strings)
-            or identity.profile not in (("author", "reader", "coordinator", "designer", "security")
-                                        if purpose == "named-bound" else ("author", "reader", "coordinator"))
+            or identity.profile not in ("author", "reader", "coordinator", "designer", "security")
             or identity.previous_known is not True or type(identity.created_epoch) is not int
             or identity.created_epoch <= 0 or type(identity.api_only) is not bool
             or identity.courier_continuity is not (not identity.api_only)):
@@ -591,9 +582,9 @@ def _storage_account(identity, purpose, operation=None):
     stable = {key: getattr(identity, key) for key in (
         "project_id", "native_project_id", "thread_id", "device_id", "direction_id",
         "principal_user_id", "profile", "api_only", "courier_continuity")}
-    if purpose == "named-bound":
-        _named_check(identity.api_only is True
-                     and _hex_id(identity.issuer_grant_id) and _hex_id(identity.token_id))
+    if purpose in ("named-bound", "primary"):
+        _named_check(_hex_id(identity.token_id) and ((identity.api_only is True and _hex_id(identity.issuer_grant_id))
+                     or (purpose == "primary" and identity.api_only is False and identity.issuer_grant_id is None and identity.previous is None)))
         stable.update(token_id=identity.token_id, grant_id=identity.issuer_grant_id,
                       created_epoch=identity.created_epoch)
     encoded = json.dumps({"identity": stable, "purpose": purpose, "operation": operation},
@@ -602,78 +593,7 @@ def _storage_account(identity, purpose, operation=None):
 
 
 def _keychain(account, *, value=None, delete_matching=None):
-    """Use one exact generic-password item in the current user's default Keychain."""
-    if sys.platform != "darwin" or not re.fullmatch(r"[0-9a-f]{64}", account):
-        raise RoutineError("current-user Keychain is unavailable")
-    import ctypes
-    import pwd
-    from ctypes import byref, c_char_p, c_int32, c_uint32, c_void_p
-
-    security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
-    core = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-    security.SecKeychainCopyDomainDefault.argtypes = [c_uint32, ctypes.POINTER(c_void_p)]
-    security.SecKeychainCopyDomainDefault.restype = c_int32
-    security.SecKeychainGetPath.argtypes = [c_void_p, ctypes.POINTER(c_uint32), c_void_p]
-    security.SecKeychainGetPath.restype = c_int32
-    security.SecKeychainFindGenericPassword.argtypes = [c_void_p, c_uint32, c_char_p, c_uint32,
-        c_char_p, ctypes.POINTER(c_uint32), ctypes.POINTER(c_void_p), ctypes.POINTER(c_void_p)]
-    security.SecKeychainFindGenericPassword.restype = c_int32
-    security.SecKeychainAddGenericPassword.argtypes = [c_void_p, c_uint32, c_char_p, c_uint32,
-        c_char_p, c_uint32, c_void_p, ctypes.POINTER(c_void_p)]
-    security.SecKeychainAddGenericPassword.restype = c_int32
-    security.SecKeychainItemFreeContent.argtypes = [c_void_p, c_void_p]
-    security.SecKeychainItemFreeContent.restype = c_int32
-    security.SecKeychainItemDelete.argtypes = [c_void_p]
-    security.SecKeychainItemDelete.restype = c_int32
-    core.CFRelease.argtypes = [c_void_p]
-    core.CFRelease.restype = None
-    chain = c_void_p()
-    if security.SecKeychainCopyDomainDefault(0, byref(chain)) != 0 or not chain.value:
-        raise RoutineError("current-user Keychain is unavailable")
-    try:
-        path_buffer = ctypes.create_string_buffer(4096)
-        path_size = c_uint32(len(path_buffer))
-        if security.SecKeychainGetPath(chain, byref(path_size), path_buffer) != 0:
-            raise RoutineError("current-user Keychain path unavailable")
-        path = Path(os.fsdecode(path_buffer.value)).resolve()
-        keychains = (Path(pwd.getpwuid(os.getuid()).pw_dir) / "Library" / "Keychains").resolve()
-        if (path.parent != keychains or path.stat().st_uid != os.getuid()
-                or keychains.stat().st_uid != os.getuid()):
-            raise RoutineError("default Keychain is outside the current user scope")
-        service, account_bytes = b"CUX.Routine", account.encode("ascii")
-        if value is not None:
-            if not isinstance(value, bytes) or not value or len(value) > 4096:
-                raise RoutineError("invalid Keychain credential")
-            buffer = ctypes.create_string_buffer(value)
-            status = security.SecKeychainAddGenericPassword(chain, len(service), service,
-                len(account_bytes), account_bytes, len(value), buffer, None)
-            if status != 0:
-                raise RoutineError("Keychain item cannot be created; reconcile exact binding")
-            return None
-        length, data, item = c_uint32(), c_void_p(), c_void_p()
-        status = security.SecKeychainFindGenericPassword(chain, len(service), service,
-            len(account_bytes), account_bytes, byref(length), byref(data),
-            byref(item) if delete_matching is not None else None)
-        if status == -25300:
-            return None
-        try:
-            if status != 0 or not data.value:
-                raise RoutineError("Keychain item is unavailable")
-            if not 0 < length.value <= 4096:
-                raise RoutineError("Keychain credential is invalid")
-            raw = ctypes.string_at(data, length.value)
-            if delete_matching is None:
-                return raw
-            _named_check(item.value and secrets.compare_digest(raw, delete_matching))
-            if security.SecKeychainItemDelete(item) != 0:
-                raise RoutineError("pre-grant Keychain cleanup failed")
-        finally:
-            if data.value:
-                security.SecKeychainItemFreeContent(None, data)
-            if item.value:
-                core.CFRelease(item)
-    finally:
-        core.CFRelease(chain)
+    return macos_keychain.keychain(account, value=value, delete_matching=delete_matching, error=RoutineError)
 
 
 class ProtectedStorage:
@@ -682,12 +602,16 @@ class ProtectedStorage:
     def __init__(self, identity, purpose, *, operation=None, path=None):
         self._account = _storage_account(identity, purpose, operation)
         self._purpose = purpose
+        self._identity = identity
         self._path = Path(path) if path is not None else None
         if sys.platform == "darwin":
             if path is not None:
                 raise RoutineError("Keychain does not accept a file path")
-        elif os.name == "nt" or self._path is not None:
+        elif sys.platform.startswith("linux"):
             if self._path is None:
+                self._path = linux_credentials.root() / identity.thread_id / (self._account + ".json")
+        elif os.name == "nt" or self._path is not None:
+            if self._path is None and purpose != "source":
                 raise RoutineError("explicit DPAPI path required")
         else:
             raise RoutineError("protected storage is unsupported")
@@ -695,15 +619,18 @@ class ProtectedStorage:
     def read(self):
         if sys.platform == "darwin":
             return _keychain(self._account)
-        _guard_path(self._path)
         try:
-            with self._path.open("rb") as stream:
-                data = stream.read(4097)
+            if sys.platform.startswith("linux"):
+                data = linux_credentials.read(self._path)
+            elif self._purpose == "source":
+                return source_evidence.read_legacy_windows(self._identity, self._path, core=sys.modules[__name__])
+            else:
+                _guard_path(self._path)
+                with self._path.open("rb") as stream:
+                    data = stream.read(4097)
             if not data or len(data) > 4096:
                 raise RoutineError("protected credential is invalid")
-            clear = _dpapi(data, protect=False)
-            if self._purpose == "source":
-                return clear
+            clear = data if sys.platform.startswith("linux") else _dpapi(data, protect=False)
             record = json.loads(clear, object_pairs_hook=_unique_fields)
             if set(record) != {"account", "secret"} or record["account"] != self._account:
                 raise RoutineError("protected credential binding mismatch")
@@ -712,12 +639,18 @@ class ProtectedStorage:
             raise RoutineError("protected credential is unreadable") from None
 
     def create(self, value):
-        if self._purpose not in ("recipient", "named-pregrant", "named-bound"):
+        if self._purpose not in ("recipient", "named-pregrant", "named-bound", "primary", "primary-pregrant"):
             raise RoutineError("source credential creation is unsupported")
         if sys.platform == "darwin":
             return _keychain(self._account, value=value)
         record = json.dumps({"account": self._account, "secret": value.decode("ascii")},
                             sort_keys=True, separators=(",", ":")).encode("utf-8")
+        if sys.platform.startswith("linux"):
+            try:
+                linux_credentials.prepare(self._path)
+                return linux_credentials.create(self._path, record)
+            except (OSError, ValueError):
+                raise RoutineError("protected credential cannot be created; reconcile exact binding") from None
         protected = _dpapi(record, protect=True)
         _guard_path(self._path, missing=True)
         try:
@@ -729,18 +662,26 @@ class ProtectedStorage:
             raise RoutineError("protected credential cannot be created; reconcile exact binding") from None
 
     def exists(self):
+        if sys.platform.startswith("linux"):
+            try:
+                return linux_credentials.exists(self._path)
+            except (OSError, ValueError):
+                raise RoutineError("protected credential is inaccessible") from None
         if self._path is None:
             return self.read() is not None
         return _guard_path(self._path, missing=True)
 
     def remove_pregrant(self, expected):
-        _named_check(self._purpose == "named-pregrant")
+        _named_check(self._purpose in ("named-pregrant", "primary-pregrant"))
         if self._path is None:
             _keychain(self._account, delete_matching=expected)
         else:
             _named_check(secrets.compare_digest(self.read(), expected))
             try:
-                self._path.unlink()
+                if sys.platform.startswith("linux"):
+                    linux_credentials.remove(self._path)
+                else:
+                    self._path.unlink()
             except OSError:
                 raise RoutineError("pre-grant DPAPI cleanup failed") from None
         _named_check(not self.exists())
@@ -749,6 +690,8 @@ class ProtectedStorage:
 def _recipient_path(actor, operation):
     _uuid(actor)
     _uuid(operation)
+    if sys.platform.startswith("linux"):
+        return linux_credentials.path_for(actor, operation)
     local = os.environ.get("LOCALAPPDATA")
     if not local:
         raise RoutineError("LOCALAPPDATA is unavailable")
@@ -758,6 +701,11 @@ def _recipient_path(actor, operation):
 
 
 def _ensure_recipient_directory(path):
+    if path is not None and sys.platform.startswith("linux"):
+        try:
+            return linux_credentials.prepare(path)
+        except (OSError, ValueError):
+            raise RoutineError("protected credential directory is inaccessible") from None
     if path is not None:
         for directory in (path.parents[2], path.parents[1], path.parent):
             if not _guard_path(directory, directory=True, missing=True):
@@ -967,12 +915,11 @@ def _accepted_recipient(identity, direction, predecessor, operation):
 class SourceClient:
     """Source preflight and first-created stage; identity is independent prior evidence.
 
-    The explicit DPAPI file must be selected by its current source owner. No
-    historical store discovery or credential output is provided.
+    Legacy Windows files require a separate owner-prepared protected binding.
     """
 
     def __init__(self, source_id, native_project_id, direction, identity, own_dpapi_file=None, *,
-                 readback_only=False, previous_source_id=None, previous_operation_id=None):
+                 readback_only=False, previous_source_id=None, previous_operation_id=None, source_kind=None):
         if type(readback_only) is not bool:
             raise RoutineError("invalid source mode")
         if (not isinstance(identity, AssignmentIdentity) or identity.thread_id != source_id
@@ -987,15 +934,10 @@ class SourceClient:
             prepared = prepared_source(source_id, native_project_id, direction)
         if (previous_source_id is None) != (previous_operation_id is None):
             raise RoutineError("exact previous source and operation are required")
-        prior = None
-        if previous_source_id is not None:
-            if own_dpapi_file is not None:
-                raise RoutineError("previous recipient uses its exact CUX store")
-            prior = _accepted_recipient(identity, direction, previous_source_id, previous_operation_id)
-            path = None if sys.platform == "darwin" else _recipient_path(source_id, previous_operation_id)
-            storage = ProtectedStorage(identity, "recipient", operation=previous_operation_id, path=path)
-        else:
-            storage = ProtectedStorage(identity, "source", path=own_dpapi_file)
+        kind = source_kind or ("routine" if previous_source_id is not None else "legacy")
+        options = dict(kind=kind, predecessor=previous_source_id, operation=previous_operation_id,
+                       legacy_path=own_dpapi_file, core=sys.modules[__name__])
+        storage, verifier, prior = source_evidence.resolve_source(identity, direction, **options)
         try:
             raw = storage.read()
             if not raw:
@@ -1003,15 +945,14 @@ class SourceClient:
             secret = raw.decode("utf-8")
             if not secret or any(ord(char) < 33 or ord(char) > 126 for char in secret):
                 raise RoutineError("source credential is invalid")
-            if prior is not None and (not re.fullmatch(r"[A-Za-z0-9_-]{43}", secret)
-                    or hashlib.sha256(raw).hexdigest() != prior["project_token_hash"]):
+            if kind != "legacy" and (not re.fullmatch(r"[A-Za-z0-9_-]{43}", secret)
+                    or (verifier is not None and hashlib.sha256(raw).hexdigest() != verifier)):
                 raise RoutineError("previous recipient verifier mismatch")
         except (OSError, UnicodeError):
             raise RoutineError("source credential is unreadable") from None
         self._transport = _Transport(identity.project_id, secret)
         _project_check(self._transport, identity)
-        if prior is not None and _accepted_recipient(identity, direction, previous_source_id,
-                                                     previous_operation_id) != prior:
+        if source_evidence.resolve_source(identity, direction, **options)[2] != prior:
             raise RoutineError("previous recipient evidence changed")
         # Ensure the source was not changed during the network read.
         if readback_only:
@@ -1438,7 +1379,7 @@ class RoleSetSource(_RoleSetTransfer):
             self._prior = _accepted_roles(assignments)
         if self._prior or sys.platform == "darwin":
             _require(own_dpapi_files is None)
-        else:
+        elif own_dpapi_files is not None or sys.platform.startswith("linux"):
             _require(type(own_dpapi_files) is dict and own_dpapi_files.keys() == set(_ROLES)
                      and Path(own_dpapi_files["reader"]) != Path(own_dpapi_files["author"]))
         self._transports = {}

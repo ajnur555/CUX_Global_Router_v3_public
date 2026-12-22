@@ -450,37 +450,36 @@ class HandoffTests(unittest.TestCase):
         receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
         return receipt
 
+    def legacy_prepared_retry(self):
+        # v3.5.19 had already superseded attempt 1. Never reset a live unknown RPC.
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=local_evidence()):
+            result = self.call(transition("reconcile_creation", native_list=native_list([])))
+        self.assertEqual(result["status"], "creation_unknown")
+        receipt = result["receipt"]
+        proof = receipt["creation_reconciliations"][-1]
+        self.assertEqual(proof["result"], "no_successor_found")
+        proof["record_no_creation_ref"] = proof["reconciliation_id"]
+        receipt["creation_attempts"][-1]["result"] = "no_successor_found"
+        receipt.update(state="prepared", superseded_operation_ids=[receipt["operation_id"]])
+        receipt.pop("prepared_at_epoch_ms", None)
+        path = self.base / SOURCE / "CREATION-RECEIPT.json"
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+        self.assertTrue(handoff._release_create_lock(SOURCE, receipt["operation_id"], self.base))
+        return receipt
+
     def start_retry(self):
-        begun = self.begin_unknown()
-        self.expire_unknown()
-        evidence = local_evidence()
-        with patch.object(handoff, "_scan_local_creation_evidence", return_value=evidence):
-            proof = self.call(transition("reconcile_creation", native_list=native_list([])))
-            self.call(transition(
-                "record_no_creation", no_successor_confirmed=True,
-                reconciliation_ref=proof["reconciliation_ref"],
-            ))
-            retry = self.call(drained_transition("mark_pending_creation"))
-        return begun["operation_id"], retry
+        return self.start_retry_with_identity(NATIVE_IDENTITY)
 
     def start_retry_with_identity(self, identity):
         self.call(prepare_request(exact_checkout="C:\\work\\repo @ abc123"))
-        pending = self.call(drained_transition(
-            "mark_pending_creation", native_identity=dict(identity),
-        ))
-        first_operation_id = pending["receipt"]["operation_id"]
-        self.call(transition("mark_creation_unknown", operation_id=first_operation_id))
+        pending = self.call(drained_transition("mark_pending_creation", native_identity=dict(identity)))
+        first = pending["receipt"]["operation_id"]
+        self.call(transition("mark_creation_unknown", operation_id=first))
         self.expire_unknown()
+        self.legacy_prepared_retry()
         with patch.object(handoff, "_scan_local_creation_evidence", return_value=local_evidence()):
-            proof = self.call(transition("reconcile_creation", native_list=native_list([])))
-            self.call(transition(
-                "record_no_creation", no_successor_confirmed=True,
-                reconciliation_ref=proof["reconciliation_ref"],
-            ))
-            retry = self.call(drained_transition(
-                "mark_pending_creation", native_identity=dict(identity),
-            ))
-        return first_operation_id, retry
+            retry = self.call(drained_transition("mark_pending_creation", native_identity=dict(identity)))
+        return first, retry
 
     def archived_attempt1_fixture(self, *, migrated=False):
         source_cwd = "D:\\work\\source" if migrated else "C:\\work\\source"
@@ -532,23 +531,7 @@ class HandoffTests(unittest.TestCase):
         }
 
     def start_migrated_retry(self):
-        self.call(prepare_request())
-        pending = self.call(drained_transition(
-            "mark_pending_creation", native_identity=dict(MIGRATION_SOURCE_IDENTITY),
-        ))
-        old_operation_id = pending["receipt"]["operation_id"]
-        self.call(transition("mark_creation_unknown", operation_id=old_operation_id))
-        self.expire_unknown()
-        with patch.object(handoff, "_scan_local_creation_evidence", return_value=local_evidence()):
-            proof = self.call(transition("reconcile_creation", native_list=native_list([])))
-            self.call(transition(
-                "record_no_creation", no_successor_confirmed=True,
-                reconciliation_ref=proof["reconciliation_ref"],
-            ))
-            retry = self.call(drained_transition(
-                "mark_pending_creation", native_identity=dict(MIGRATION_SOURCE_IDENTITY),
-            ))
-        return old_operation_id, retry
+        return self.start_retry_with_identity(MIGRATION_SOURCE_IDENTITY)
 
     def create_successor(self):
         self.call(prepare_request())
@@ -1474,36 +1457,24 @@ class HandoffTests(unittest.TestCase):
 
     def test_unknown_creation_blocks_second_create_until_actual_readback(self):
         begun = self.begin_unknown()
-        old_operation_id = begun["operation_id"]
-        with self.assertRaisesRegex(handoff.HandoffError, "reconcile"):
-            self.call(drained_transition("mark_pending_creation"))
-        with self.assertRaisesRegex(handoff.HandoffError, "two-source absence proof"):
-            self.call(transition(
-                "record_no_creation", no_successor_confirmed=True,
-                reconciliation_ref="44444444-4444-4444-8444-444444444444",
-            ))
         self.expire_unknown()
         with patch.object(handoff, "_scan_local_creation_evidence", return_value=local_evidence()):
-            proof = self.call(transition(
-                "reconcile_creation", native_list=native_list([]),
-            ))
-            self.assertEqual(proof["status"], "record_no_creation_ready")
-            reconciled = self.call(transition(
-                "record_no_creation", no_successor_confirmed=True,
-                reconciliation_ref=proof["reconciliation_ref"],
-            ))
-            retry = self.call(drained_transition("mark_pending_creation"))
-        self.assertEqual(reconciled["status"], "retry_ready")
-        self.assertEqual(reconciled["receipt"]["superseded_operation_ids"], [old_operation_id])
-        self.assertEqual(retry["status"], "pending_creation")
-        self.assertEqual(retry["receipt"]["creation_attempt"], 2)
-        self.assertNotEqual(retry["receipt"]["operation_id"], old_operation_id)
+            result = self.call(transition("reconcile_creation", native_list=native_list([])))
+        self.assertEqual(result["status"], "creation_unknown")
+        proof = result["receipt"]["creation_reconciliations"][-1]
+        self.assertEqual(proof["result"], "no_successor_found")
+        with self.assertRaisesRegex(handoff.HandoffError, "recorded terminal RPC failure"):
+            self.call(transition("record_no_creation", no_successor_confirmed=True,
+                                 reconciliation_ref=proof["reconciliation_id"]))
+        with self.assertRaisesRegex(handoff.HandoffError, "reconcile"):
+            self.call(drained_transition("mark_pending_creation"))
+        self.assertEqual(self.call(transition("status"))["receipt"]["superseded_operation_ids"], [])
         result = self.call(transition(
             "record_created", successor_thread_id=SUCCESSOR, successor_id_kind="thread_id",
-            project_id=PROJECT, tool_ref="confirmed-readback-1",
-            operation_id=retry["receipt"]["operation_id"],
+            project_id=PROJECT, tool_ref="confirmed-readback-1", operation_id=begun["operation_id"],
         ))
         self.assertEqual(result["status"], "created")
+        self.assertEqual(result["receipt"]["creation_attempt"], 1)
 
     def test_creation_archive_navigation_require_distinct_matching_thread_ids(self):
         self.call(prepare_request())
@@ -1913,7 +1884,7 @@ class HandoffTests(unittest.TestCase):
         proof = blocked["receipt"]["creation_reconciliations"][-1]
         self.assertEqual(proof["local"]["ambiguous_thread_ids"], [THIRD])
         self.assertEqual(proof["local"]["ignored_unmarked_db_thread_ids"], [])
-        with self.assertRaisesRegex(handoff.HandoffError, "history is invalid or exhausted"):
+        with self.assertRaisesRegex(handoff.HandoffError, "recorded terminal RPC failure"):
             self.call(transition(
                 "record_no_creation", no_successor_confirmed=True,
                 reconciliation_ref=proof["reconciliation_id"],
@@ -1933,7 +1904,7 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(result["stop_to_human"])
         with self.assertRaisesRegex(handoff.HandoffError, "reconcile"):
             self.call(drained_transition("mark_pending_creation"))
-        with self.assertRaisesRegex(handoff.HandoffError, "invalid or exhausted"):
+        with self.assertRaisesRegex(handoff.HandoffError, "recorded terminal RPC failure"):
             self.call(transition(
                 "record_no_creation", no_successor_confirmed=True,
                 reconciliation_ref="44444444-4444-4444-8444-444444444444",
@@ -2117,7 +2088,7 @@ class HandoffTests(unittest.TestCase):
         unchanged = json.loads((self.base / SOURCE / "CREATION-RECEIPT.json").read_text(encoding="utf-8"))
         self.assertEqual(unchanged["state"], "creation_unknown")
         self.assertEqual(unchanged["creation_reconciliations"], prior_reconciliations)
-        with self.assertRaisesRegex(handoff.HandoffError, "creation reconciliation history is invalid or exhausted"):
+        with self.assertRaisesRegex(handoff.HandoffError, "recorded terminal RPC failure"):
             self.call(transition(
                 "record_no_creation", no_successor_confirmed=True,
                 reconciliation_ref="44444444-4444-4444-8444-444444444444",
@@ -2533,7 +2504,7 @@ class HandoffTests(unittest.TestCase):
             started_at_epoch_ms=started,
         )
         self.assertEqual(denied["allowed_attempts"], [])
-        self.assertTrue(denied["complete"])
+        self.assertFalse(denied["complete"])
 
     def test_guardian_allow_blocks_second_create_after_negative_proof(self):
         begun = self.begin_unknown()
@@ -2544,12 +2515,7 @@ class HandoffTests(unittest.TestCase):
         receipt["first_create_started_at_epoch_ms"] = now_ms - 30_000
         receipt_path = self.base / SOURCE / "CREATION-RECEIPT.json"
         receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
-        empty = local_evidence()
-        with patch.object(handoff, "_scan_local_creation_evidence", return_value=empty):
-            absent = self.call(transition("reconcile_creation", native_list=native_list([])))
-            self.call(transition("record_no_creation", no_successor_confirmed=True,
-                                 reconciliation_ref=absent["reconciliation_ref"]))
-        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt = self.legacy_prepared_retry()
         fresh_now = time.time_ns() // 1_000_000
         latest_proof = receipt["creation_reconciliations"][-1]
         latest_proof["observed_at_epoch_ms"] = fresh_now - 10_000
@@ -2663,19 +2629,23 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(recovery[0]["operation_id"], OTHER)
         self.assertEqual(json.loads(lock_path.read_text(encoding="utf-8"))["operation_id"], pending["receipt"]["operation_id"])
 
-        unknown = self.call(transition("mark_creation_unknown", operation_id=pending["receipt"]["operation_id"]))
+        operation = pending["receipt"]["operation_id"]
+        self.call(transition("mark_creation_unknown", operation_id=operation))
         receipt = self.expire_unknown()
-        candidate = native_thread(SUCCESSOR, receipt["first_create_started_at_epoch_ms"] + 1000)
-        evidence = local_evidence()
-        with patch.object(handoff, "_scan_local_creation_evidence", return_value=evidence):
-            proof = self.call(transition("reconcile_creation", native_list=native_list([candidate], complete=False)))
-        self.assertNotEqual(proof["status"], "record_no_creation_ready")
-
-        evidence = local_evidence()
-        with patch.object(handoff, "_scan_local_creation_evidence", return_value=evidence):
-            absence = self.call(transition("reconcile_creation", native_list=native_list([])))
-            self.call(transition("record_no_creation", no_successor_confirmed=True,
-                                 reconciliation_ref=absence["reconciliation_ref"]))
+        started = time.time_ns() // 1_000_000 - 61_000
+        receipt["creation_attempts"][-1]["started_at_epoch_ms"] = started
+        receipt["first_create_started_at_epoch_ms"] = started
+        (self.base / SOURCE / "CREATION-RECEIPT.json").write_text(json.dumps(receipt), encoding="utf-8")
+        self.call(transition("record_creation_error", operation_id=operation, completion_kind="rpc_timeout",
+                             error_ref="rpc:timeout", error_reason="timeout"))
+        with patch.object(handoff, "_scan_local_creation_evidence", return_value=local_evidence()):
+            proof = self.call(transition("reconcile_creation", native_list=native_list([], complete=False)))
+            self.assertEqual(proof["status"], "reconciliation_incomplete")
+            native = dict(native_list([]), active_complete=True, archived_complete=True)
+            absence = self.call(transition("reconcile_creation", native_list=native))
+            reset = self.call(transition("record_no_creation", no_successor_confirmed=True,
+                                         reconciliation_ref=absence["reconciliation_ref"]))
+            self.assertEqual(reset["receipt"]["creation_attempt"], 0)
         self.assertTrue(lock_path.exists())
         self.assertIsNone(handoff._read_create_lock(lock_path))
 
