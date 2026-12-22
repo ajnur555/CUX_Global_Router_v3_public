@@ -563,9 +563,12 @@ def _dpapi(data, *, protect):
 
 
 def _storage_account(identity, purpose, operation=None):
-    if not isinstance(identity, AssignmentIdentity) or purpose not in ("source", "recipient"):
+    if purpose == "named-pregrant":
+        _named_check(type(identity) is NamedPreGrant and identity.operation_id == _uuid(operation))
+        return _document_hash(dict(purpose=purpose, identity=asdict(identity)))
+    if not isinstance(identity, AssignmentIdentity) or purpose not in ("source", "recipient", "named-bound"):
         raise RoutineError("independent storage binding required")
-    if purpose == "recipient":
+    if purpose in ("recipient", "named-bound"):
         _uuid(operation)
     elif operation is not None:
         raise RoutineError("invalid source storage binding")
@@ -585,12 +588,17 @@ def _storage_account(identity, purpose, operation=None):
     stable = {key: getattr(identity, key) for key in (
         "project_id", "native_project_id", "thread_id", "device_id", "direction_id",
         "principal_user_id", "profile", "api_only", "courier_continuity")}
+    if purpose == "named-bound":
+        _named_check(identity.profile == "coordinator" and identity.api_only is True
+                     and _hex_id(identity.issuer_grant_id) and _hex_id(identity.token_id))
+        stable.update(token_id=identity.token_id, grant_id=identity.issuer_grant_id,
+                      created_epoch=identity.created_epoch)
     encoded = json.dumps({"identity": stable, "purpose": purpose, "operation": operation},
                          sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _keychain(account, *, value=None):
+def _keychain(account, *, value=None, delete_matching=None):
     """Use one exact generic-password item in the current user's default Keychain."""
     if sys.platform != "darwin" or not re.fullmatch(r"[0-9a-f]{64}", account):
         raise RoutineError("current-user Keychain is unavailable")
@@ -612,6 +620,8 @@ def _keychain(account, *, value=None):
     security.SecKeychainAddGenericPassword.restype = c_int32
     security.SecKeychainItemFreeContent.argtypes = [c_void_p, c_void_p]
     security.SecKeychainItemFreeContent.restype = c_int32
+    security.SecKeychainItemDelete.argtypes = [c_void_p]
+    security.SecKeychainItemDelete.restype = c_int32
     core.CFRelease.argtypes = [c_void_p]
     core.CFRelease.restype = None
     chain = c_void_p()
@@ -637,19 +647,28 @@ def _keychain(account, *, value=None):
             if status != 0:
                 raise RoutineError("Keychain item cannot be created; reconcile exact binding")
             return None
-        length, data = c_uint32(), c_void_p()
+        length, data, item = c_uint32(), c_void_p(), c_void_p()
         status = security.SecKeychainFindGenericPassword(chain, len(service), service,
-            len(account_bytes), account_bytes, byref(length), byref(data), None)
+            len(account_bytes), account_bytes, byref(length), byref(data),
+            byref(item) if delete_matching is not None else None)
         if status == -25300:
             return None
-        if status != 0 or not data.value:
-            raise RoutineError("Keychain item is unavailable")
         try:
+            if status != 0 or not data.value:
+                raise RoutineError("Keychain item is unavailable")
             if not 0 < length.value <= 4096:
                 raise RoutineError("Keychain credential is invalid")
-            return ctypes.string_at(data, length.value)
+            raw = ctypes.string_at(data, length.value)
+            if delete_matching is None:
+                return raw
+            _named_check(item.value and secrets.compare_digest(raw, delete_matching))
+            if security.SecKeychainItemDelete(item) != 0:
+                raise RoutineError("pre-grant Keychain cleanup failed")
         finally:
-            security.SecKeychainItemFreeContent(None, data)
+            if data.value:
+                security.SecKeychainItemFreeContent(None, data)
+            if item.value:
+                core.CFRelease(item)
     finally:
         core.CFRelease(chain)
 
@@ -682,7 +701,7 @@ class ProtectedStorage:
             clear = _dpapi(data, protect=False)
             if self._purpose == "source":
                 return clear
-            record = json.loads(clear)
+            record = json.loads(clear, object_pairs_hook=_unique_fields)
             if set(record) != {"account", "secret"} or record["account"] != self._account:
                 raise RoutineError("protected credential binding mismatch")
             return record["secret"].encode("ascii")
@@ -690,7 +709,7 @@ class ProtectedStorage:
             raise RoutineError("protected credential is unreadable") from None
 
     def create(self, value):
-        if self._purpose != "recipient":
+        if self._purpose not in ("recipient", "named-pregrant", "named-bound"):
             raise RoutineError("source credential creation is unsupported")
         if sys.platform == "darwin":
             return _keychain(self._account, value=value)
@@ -706,6 +725,23 @@ class ProtectedStorage:
         except OSError:
             raise RoutineError("protected credential cannot be created; reconcile exact binding") from None
 
+    def exists(self):
+        if self._path is None:
+            return self.read() is not None
+        return _guard_path(self._path, missing=True)
+
+    def remove_pregrant(self, expected):
+        _named_check(self._purpose == "named-pregrant")
+        if self._path is None:
+            _keychain(self._account, delete_matching=expected)
+        else:
+            _named_check(secrets.compare_digest(self.read(), expected))
+            try:
+                self._path.unlink()
+            except OSError:
+                raise RoutineError("pre-grant DPAPI cleanup failed") from None
+        _named_check(not self.exists())
+
 
 def _recipient_path(actor, operation):
     _uuid(actor)
@@ -718,10 +754,18 @@ def _recipient_path(actor, operation):
     return root / "CUX" / "RoutineCredentials" / actor / (operation + ".dpapi")
 
 
+def _ensure_recipient_directory(path):
+    if path is not None:
+        for directory in (path.parents[2], path.parents[1], path.parent):
+            if not _guard_path(directory, directory=True, missing=True):
+                directory.mkdir(exist_ok=True)
+                _guard_path(directory, directory=True)
+
+
 class RecipientStore:
     """Recipient-only operation secret; only its verifier leaves this store."""
 
-    def __init__(self, context, identity):
+    def __init__(self, context, identity, *, named_bound=False):
         if not isinstance(context, LocalContext) or context.role != "successor":
             raise RoutineError("recipient context required")
         if (handoff._current_thread_id() != context.actor or not isinstance(identity, AssignmentIdentity)
@@ -736,7 +780,8 @@ class RecipientStore:
         _uuid(context.receipt.get("operation_id"))
         self._context = deepcopy(context)
         self._path = self._recipient_path() if sys.platform != "darwin" else None
-        self._storage = ProtectedStorage(identity, "recipient", operation=context.receipt["operation_id"],
+        self._storage = ProtectedStorage(identity, "named-bound" if named_bound else "recipient",
+                                         operation=context.receipt["operation_id"],
                                          path=self._path)
 
     def _recipient_path(self):
@@ -765,15 +810,9 @@ class RecipientStore:
     def prepare_verifier(self):
         with _before_write(self._context):
             path = self._checked_path()
-            if path is not None:
-                for directory in (path.parents[2], path.parents[1], path.parent):
-                    if not _guard_path(directory, directory=True, missing=True):
-                        directory.mkdir(exist_ok=True)
-                        _guard_path(directory, directory=True)
-                exists = _guard_path(path, missing=True)
-            else:
-                exists = self._storage.read() is not None
-            if exists:
+            _named_check(not _guard_path(_named_path(self._context, "pregrant"), missing=True))
+            _ensure_recipient_directory(path)
+            if self._storage.exists():
                 secret = self._own_secret()
             else:
                 secret = secrets.token_urlsafe(32)
@@ -1582,12 +1621,89 @@ def _named_evidence(ctx, identity, native, previous, staged, entry, pin, scopes)
                 scope_sha256=_document_hash(scopes))
 
 
+def _named_path(ctx, event):
+    return ctx.root / ("APP4-" + _uuid(ctx.receipt["operation_id"]) + "-" + event + ".json")
+
+
+@dataclass(frozen=True)
+class NamedPreGrant:
+    """Independent recipient registration before a manual coordinator grant."""
+    operation_id: str
+    source_thread_id: str
+    target_thread_id: str
+    project_id: str
+    native_project_id: str
+    direction_id: str
+    device_id: str
+    principal_user_id: str
+    created_epoch: int
+
+    def _checked_slot(self, ctx, native):
+        local = ctx.receipt
+        _named_check(ctx.role == "successor" and ctx.actor == handoff._current_thread_id()
+                     and _uuid(self.target_thread_id) == ctx.actor == local["successor_thread_id"]
+                     and _uuid(self.source_thread_id) == local["source_thread_id"]
+                     and _uuid(self.native_project_id) == local["project_id"]
+                     and _uuid(self.operation_id) == local["operation_id"]
+                     and self.direction_id == local["canonical_direction"]
+                     and all(_hex_id(k) for k in (self.project_id, self.direction_id, self.principal_user_id))
+                     and type(self.device_id) is str and self.device_id.strip() == self.device_id != ""
+                     and type(self.created_epoch) is int and self.created_epoch == ctx.created_epoch
+                     and 0 < self.created_epoch <= 2**53 - 1
+                     and type(local["successor_title"]) is str and local["successor_title"].strip())
+        _named_equal(native, dict(thread_id=ctx.actor, project_id=self.native_project_id, host_id="local",
+                                  title=local["successor_title"], created_epoch=self.created_epoch))
+        source = local.get("native_identity")
+        if source is not None:
+            _named_check(type(source) is dict and source.get("host_id") == "local"
+                         and source.get("project_id") == self.native_project_id)
+        path = None
+        if sys.platform != "darwin":
+            path = _recipient_path(ctx.actor, self.operation_id).with_suffix(".pregrant.dpapi")
+        slot = ProtectedStorage(self, "named-pregrant", operation=self.operation_id, path=path)
+        receipt = ctx.root / "CREATION-RECEIPT.json"
+        _guard_path(receipt)
+        pin = dict(identity_sha256=_document_hash(asdict(self)), native_sha256=_document_hash(native),
+                   creation_receipt_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest())
+        return slot, pin
+
+    def prepare_verifier(self, *, native):
+        """Create once under the ownership lock. Only the public verifier is returned."""
+        ctx = created_context(_uuid(self.source_thread_id), _uuid(self.native_project_id),
+                              self.direction_id, "successor")
+        with _before_write(ctx):
+            slot, pin = self._checked_slot(ctx, native)
+            for event in ("binding", "bound", "intent", "denied", "verified"):
+                _named_check(not _guard_path(_named_path(ctx, event), missing=True))
+            _ensure_recipient_directory(slot._path)
+            if slot._path is not None:
+                _named_check(not _guard_path(_recipient_path(ctx.actor, self.operation_id), missing=True))
+            path = _named_path(ctx, "pregrant")
+            if not _guard_path(path, missing=True):
+                _named_check(not slot.exists())
+                candidate = secrets.token_urlsafe(32).encode("ascii")
+                verifier = hashlib.sha256(candidate).hexdigest()
+                _write_record(path, dict(pin, verifier_sha256=_document_hash(verifier)))
+                slot.create(candidate)
+            return _pregrant_verifier(ctx, slot, pin)
+
+
+def _pregrant_verifier(ctx, slot, pin):
+    _revalidate(ctx)
+    raw = slot.read()
+    _named_check(type(raw) is bytes and re.fullmatch(rb"[A-Za-z0-9_-]{43}", raw))
+    verifier = hashlib.sha256(raw).hexdigest()
+    _named_equal(_read_record(_named_path(ctx, "pregrant")),
+                 dict(pin, verifier_sha256=_document_hash(verifier)))
+    return verifier
+
+
 class NamedRecipient:
-    """Explicit APP v4 confirmation only. No issuer, preparation or ownership actions.
+    """Explicit local binding and APP v4 confirmation after manual issuance.
 
     The caller supplies independent native readback, registered identity, confirmed_assignment,
     the attested request, one registered_queue_batch result and the canonical receipt SHA-256
-    obtained separately from the authorized issuer. The own recipient item already exists.
+    obtained separately from the authorized issuer. Call bind_pregrant() for a prepared item.
     """
 
     def __init__(self, identity, *, native, previous, staged, entry, issuer_receipt_sha256, scopes,
@@ -1597,19 +1713,77 @@ class NamedRecipient:
                                     canonical_direction, "successor")
         self._facts = deepcopy((identity, native, previous, staged, entry, issuer_receipt_sha256, scopes))
         self._intent = _named_evidence(self._ctx, *self._facts)
-        self._store = RecipientStore(self._ctx, identity)
+        self._prepared = _guard_path(self._path("pregrant"), missing=True)
+        self._store = RecipientStore(self._ctx, identity, named_bound=self._prepared)
 
     def _path(self, event):
-        return self._ctx.root / ("APP4-" + self._intent["operation_id"] + "-" + event + ".json")
+        return _named_path(self._ctx, event)
 
     def _validate(self):
         _revalidate(self._ctx)
         _named_check(handoff._current_thread_id() == self._ctx.actor)
         _named_equal(_named_evidence(self._ctx, *self._facts), self._intent)
         _named_check(not _guard_path(self._path("denied"), missing=True))
+        _named_check(self._prepared == _guard_path(self._path("pregrant"), missing=True))
+        if not self._prepared:
+            for event in ("binding", "bound"):
+                _named_check(not _guard_path(self._path(event), missing=True))
+
+    def _binding(self):
+        identity, native, previous, staged = self._facts[:4]
+        pre = NamedPreGrant(self._intent["operation_id"], previous["thread_id"], identity.thread_id,
+                            identity.project_id, identity.native_project_id, identity.direction_id,
+                            identity.device_id, identity.principal_user_id, identity.created_epoch)
+        slot, pin = pre._checked_slot(self._ctx, native)
+        _named_equal(_read_record(self._path("pregrant")),
+                     dict(pin, verifier_sha256=_document_hash(staged["project_token_hash"])))
+        return slot, dict(self._intent, assignment_sha256=_document_hash(asdict(identity)))
+
+    def bind_pregrant(self):
+        """Pin the independently verified grant, then retire only this operation's temporary item."""
+        with _before_write(self._ctx):
+            self._validate()
+            _named_check(self._prepared)
+            for event in ("intent", "verified"):
+                _named_check(not _guard_path(self._path(event), missing=True))
+            slot, binding = self._binding()
+            self._store._checked_path()
+            final = self._store._storage
+            pending = _guard_path(self._path("binding"), missing=True)
+            done = _guard_path(self._path("bound"), missing=True)
+            if pending:
+                _named_equal(_read_record(self._path("binding")), binding)
+            else:
+                _named_check(not done and not final.exists())
+            if done:
+                _named_equal(_read_record(self._path("bound")), binding)
+                _named_check(not slot.exists())
+            expected = self._facts[3]["project_token_hash"]
+            if slot.exists():
+                raw = slot.read()
+                _named_check(type(raw) is bytes and re.fullmatch(rb"[A-Za-z0-9_-]{43}", raw)
+                             and secrets.compare_digest(hashlib.sha256(raw).hexdigest(), expected))
+                if not pending:
+                    _write_record(self._path("binding"), binding)
+                if not final.exists():
+                    final.create(raw)
+            else:
+                _named_check(pending)
+            protected = self._store._own_secret().encode("ascii")
+            _named_check(secrets.compare_digest(hashlib.sha256(protected).hexdigest(), expected))
+            self._validate()
+            if slot.exists():
+                slot.remove_pregrant(protected)
+            _named_check(not slot.exists())
+            _write_record(self._path("bound"), binding, idempotent=True)
 
     def _transport(self):
         self._validate()
+        if self._prepared:
+            slot, binding = self._binding()
+            for event in ("binding", "bound"):
+                _named_equal(_read_record(self._path(event)), binding)
+            _named_check(not slot.exists())
         secret = self._store._own_secret()
         _named_check(secrets.compare_digest(hashlib.sha256(secret.encode("ascii")).hexdigest(),
                                             self._facts[3]["project_token_hash"]))

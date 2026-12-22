@@ -957,6 +957,162 @@ class NamedRecipientTests(unittest.TestCase):
     def existing_item(self):
         self.staged["project_token_hash"] = routine.RecipientStore(self.ctx, self.item).prepare_verifier()
 
+    def pregrant(self):
+        self.ctx.receipt["canonical_direction"] = self.item.direction_id
+        self.creation.write_text(json.dumps(self.ctx.receipt), encoding="utf-8")
+        self.staged["creation_receipt_sha256"] = hashlib.sha256(self.creation.read_bytes()).hexdigest()
+        return routine.NamedPreGrant(self.staged["operation_id"], self.old["thread_id"], self.ctx.actor,
+            self.item.project_id, self.item.native_project_id, self.item.direction_id,
+            self.item.device_id, self.item.principal_user_id, self.ctx.created_epoch)
+
+    def prepare(self):
+        pre = self.pregrant()
+        self.staged["project_token_hash"] = pre.prepare_verifier(native=self.native)
+        return pre
+
+    def test_pregrant_dpapi_before_issuance_then_bind_restart_and_confirm(self):
+        pre = self.prepare()
+        self.assertNotIn("token_id", vars(pre))
+        final = routine._recipient_path(self.ctx.actor, pre.operation_id)
+        temporary = final.with_suffix(".pregrant.dpapi")
+        self.assertTrue(temporary.is_file())
+        self.assertFalse(final.exists())
+        fingerprint = self.staged["project_token_hash"]
+        with patch.object(routine.secrets, "token_urlsafe", side_effect=AssertionError):
+            self.assertEqual(pre.prepare_verifier(native=self.native), fingerprint)
+            with self.assertRaises(routine.RoutineError):
+                self.client().confirm_once()
+            self.assertIsNone(self.client().bind_pregrant())
+            self.assertIsNone(self.client().bind_pregrant())
+            self.net.assert_not_called()
+            self.assertFalse(temporary.exists())
+            self.assertTrue(final.is_file())
+            with self.assertRaises(routine.RoutineError):
+                pre.prepare_verifier(native=self.native)
+            with self.assertRaises(routine.RoutineError):
+                routine.RecipientStore(self.ctx, self.item).prepare_verifier()
+        self.net.side_effect = [(None, None), self.frames[-1]]
+        with self.assertRaises(routine.RoutineError):
+            self.client().confirm_once()
+        with self.assertRaises(routine.RoutineError):
+            self.client().confirm_once()
+        self.assertTrue(self.client().readback()["current"])
+        self.assertEqual([c.args[1] for c in self.net.call_args_list], ["named-confirm", "context"])
+        for path in self.ctx.root.glob("APP4-*.json"):
+            self.assertNotIn(fingerprint, path.read_text())
+            self.assertNotIn(self.item.token_id, path.read_text())
+
+    def test_pregrant_identity_actor_and_local_context_are_pinned(self):
+        pre = self.prepare()
+        for name in vars(pre):
+            value = getattr(pre, name)
+            changed = (value + 1 if name == "created_epoch" else
+                       str(uuid.uuid4()) if len(value) == 36 else uuid.uuid4().hex)
+            with self.subTest(field=name), self.assertRaises(routine.RoutineError):
+                replace(pre, **{name: changed}).prepare_verifier(native=self.native)
+        with self.assertRaises(routine.RoutineError):
+            pre.prepare_verifier(native=dict(self.native, host_id="remote"))
+        with self.assertRaises(routine.RoutineError):
+            replace(pre, created_epoch=True).prepare_verifier(native=self.native)
+        self.actor.return_value = str(uuid.uuid4())
+        with self.assertRaises(routine.RoutineError):
+            pre.prepare_verifier(native=self.native)
+        self.actor.return_value = self.ctx.actor
+        self.creation.write_bytes(self.creation.read_bytes() + b" ")
+        with self.assertRaises(routine.RoutineError):
+            pre.prepare_verifier(native=self.native)
+        self.net.assert_not_called()
+
+    def test_pregrant_mismatch_does_not_consume_or_send(self):
+        pre = self.prepare()
+        for change in (dict(staged=dict(self.staged, project_token_hash="e" * 64)),
+                       dict(issuer_receipt_sha256="a" * 64),
+                       dict(identity=replace(self.item, token_id=self.old["token_id"])),
+                       dict(identity=replace(self.item, device_id="other")),
+                       dict(scopes=self.scopes[:-1])):
+            with self.subTest(field=next(iter(change))), self.assertRaises(routine.RoutineError):
+                self.client(**change).bind_pregrant()
+        self.assertEqual(pre.prepare_verifier(native=self.native), self.staged["project_token_hash"])
+        self.client().bind_pregrant()
+        other = replace(self.item, token_id=uuid.uuid4().hex)
+        issued = dict(self.issued, token_id=other.token_id)
+        changed = self.client(identity=other, entry=dict(self.entry, receipt=issued),
+                              issuer_receipt_sha256=routine._document_hash(issued))
+        for action in (changed.bind_pregrant, changed.confirm_once, changed.readback):
+            with self.assertRaises(routine.RoutineError):
+                action()
+        self.net.assert_not_called()
+
+    def test_pregrant_keychain_cleanup_failure_requires_same_bind_before_http(self):
+        items = {}
+        fail = True
+        def keychain(account, *, value=None, delete_matching=None):
+            if value is not None:
+                self.assertNotIn(account, items)
+                items[account] = value
+            elif delete_matching is not None:
+                self.assertEqual(items[account], delete_matching)
+                if not fail:
+                    del items[account]
+            else:
+                return items.get(account)
+        with patch.object(routine.sys, "platform", "darwin"), patch.object(routine, "_keychain", keychain):
+            pre = self.prepare()
+            old_account, = items
+            with self.assertRaises(routine.RoutineError):
+                self.client().bind_pregrant()
+            self.assertEqual(len(items), 2)
+            self.assertEqual(len(set(items.values())), 1)
+            for action in (self.client().confirm_once, self.client().readback,
+                           lambda: pre.prepare_verifier(native=self.native)):
+                with self.assertRaises(routine.RoutineError):
+                    action()
+            self.net.assert_not_called()
+            fail = False
+            self.client().bind_pregrant()
+            self.assertEqual(len(items), 1)
+            self.assertNotIn(old_account, items)
+            self.net.side_effect = self.frames
+            self.assertTrue(self.client().confirm_once()["confirmed"])
+
+    def test_pregrant_corruption_or_foreign_destination_cannot_replace_item(self):
+        pre = self.prepare()
+        final = routine._recipient_path(self.ctx.actor, pre.operation_id)
+        temp = final.with_suffix(".pregrant.dpapi")
+        original = temp.read_bytes()
+        final.write_bytes(b"foreign")
+        with self.assertRaises(routine.RoutineError):
+            self.client().bind_pregrant()
+        self.assertEqual(final.read_bytes(), b"foreign")
+        self.assertEqual(temp.read_bytes(), original)
+        final.unlink()
+        temp.write_bytes(b"unreadable")
+        with self.assertRaises(routine.RoutineError):
+            self.client().bind_pregrant()
+        with self.assertRaises(routine.RoutineError):
+            pre.prepare_verifier(native=self.native)
+        self.assertFalse(final.exists())
+        self.net.assert_not_called()
+
+    def test_pregrant_interrupted_after_cleanup_reconciles_exact_grant(self):
+        pre = self.prepare()
+        write = routine._write_record
+        def interrupt(path, data, **kwargs):
+            if path.name.endswith("-bound.json"):
+                raise routine.RoutineError("interrupted")
+            return write(path, data, **kwargs)
+        with patch.object(routine, "_write_record", side_effect=interrupt):
+            with self.assertRaises(routine.RoutineError):
+                self.client().bind_pregrant()
+        path = routine._recipient_path(self.ctx.actor, pre.operation_id)
+        self.assertTrue(path.is_file())
+        self.assertFalse(path.with_suffix(".pregrant.dpapi").exists())
+        with self.assertRaises(routine.RoutineError):
+            self.client().confirm_once()
+        with patch.object(routine.ProtectedStorage, "create", side_effect=AssertionError):
+            self.client().bind_pregrant()
+        self.net.assert_not_called()
+
     def test_confirm_and_readback_are_redacted_and_durable(self):
         self.existing_item()
         self.net.side_effect = self.frames + [self.frames[-1]]
