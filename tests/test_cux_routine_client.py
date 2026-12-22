@@ -675,5 +675,233 @@ class RoutineTests(unittest.TestCase):
                 routine.prepared_source(source, "native-project", "direction")
 
 
+class OrdinaryRolesTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        directory = stack.enter_context(tempfile.TemporaryDirectory())
+        ctx, base = local_context(directory)
+        ctx.receipt["successor_title"] = "Задача v1.2"
+        self.ctx = replace(ctx, created_epoch=1_780_000_000)
+        self.dst = replace(self.ctx, role="successor", actor=ctx.receipt["successor_thread_id"])
+        self.native = ctx.receipt["project_id"]
+        self.operation = base["operation_id"]
+        self.roles = ("reader", "author")
+        source = replace(identity_for(self.ctx, base), native_project_id=str(uuid.uuid4()),
+                         direction_id=ctx.receipt["canonical_direction"])
+        reader, author = [replace(source, profile=name, token_id=uuid.uuid4().hex,
+                                  issuer_grant_id=uuid.uuid4().hex) for name in self.roles]
+        self.pair = routine.OrdinaryRoles(reader, author, reader.token_id)
+        self.stores = {}
+        self.paths = {role: Path(directory) / (role + ".dpapi") for role in self.roles}
+        for path in self.paths.values():
+            path.write_bytes(uuid.uuid4().hex.encode() + uuid.uuid4().hex.encode())
+        self.actor = stack.enter_context(patch.object(routine.handoff, "_current_thread_id"))
+        self.actor.return_value = ctx.actor
+        self.created = stack.enter_context(patch.object(routine, "created_context"))
+        self.created.side_effect = lambda *args: self.ctx if args[-1] == "source" else self.dst
+        stack.enter_context(patch.object(routine, "prepared_source",
+            return_value={k: ctx.receipt[k] for k in ("operation_id", "handoff_sha256")}))
+        stack.enter_context(patch.dict(routine.os.environ, {"LOCALAPPDATA": directory}))
+        stack.enter_context(patch.object(routine, "_dpapi", side_effect=lambda data, protect: data[::-1]))
+        self.request = routine._Transport._request
+        self.net = stack.enter_context(patch.object(routine._Transport, "_request", autospec=True))
+        self.own = {r: self.grant_context(getattr(self.pair, r)) for r in self.roles}
+        self.members = {r: dict(source_token_id=getattr(self.pair, r).token_id,
+            successor_token_id=uuid.uuid4().hex, origin=self.pair.origin(r), scopes=list(routine._ROLE_SCOPES[r]))
+            for r in self.roles}
+
+    @staticmethod
+    def grant_context(item):
+        binding = {key: getattr(item, key) for key in ("native_project_id", "thread_id", "device_id",
+                   "direction_id", "token_id", "created_epoch", "api_only", "courier_continuity",
+                   "issuer_grant_id")}
+        binding.update(current=1, confirmed=1)
+        return dict(project_id=item.project_id, author_thread=item.thread_id, profile=item.profile,
+                    native_binding=binding, routing=dict(host_id=item.device_id),
+                    issuer_grant_id=item.issuer_grant_id)
+
+    def prepare(self):
+        self.actor.return_value = self.dst.actor
+        self.doc = routine.prepare_role_set(self.pair, self.native)
+        self.actor.return_value = self.ctx.actor
+
+    def status(self, role, sources=2, recipients=0):
+        item = self.pair.reader
+        raw = json.dumps(self.doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        return dict(operation_id=self.operation, handoff_sha256=self.doc["handoff_sha256"],
+                    document_sha256=hashlib.sha256(raw).hexdigest(), profile=role,
+                    source_thread=self.ctx.actor, successor_thread=self.dst.actor, native_project_id=self.native,
+                    subject_id=item.principal_user_id, project_id=item.project_id,
+                    direction_id=item.direction_id, device_id=item.device_id, members=self.members,
+                    state="confirmed" if recipients == 2 else "pending",
+                    confirmed_at="2026-12-22T00:00:00Z" if recipients == 2 else None,
+                    source_votes=sorted(self.roles[:sources]), recipient_votes=sorted(self.roles[:recipients]))
+
+    def project(self, role):
+        item = getattr(self.pair, role)
+        return dict(project_id=item.project_id, author_thread=self.dst.actor, profile=role,
+                    native_binding=dict(native_project_id=self.native, thread_id=self.dst.actor,
+                        device_id=item.device_id, direction_id=item.direction_id,
+                        token_id=self.members[role]["successor_token_id"], created_epoch=self.dst.created_epoch,
+                        api_only=True, courier_continuity=False, current=1, confirmed=1),
+                    scopes=list(reversed(routine._ROLE_SCOPES[role])),
+                    routing=dict(host_id=item.device_id, thread_id=self.dst.actor, ready=False,
+                                 api_only=True, courier_continuity=False),
+                    access_succession=dict(operation_id=self.operation, profile=role, members=self.members,
+                        predecessor_thread=item.thread_id, subject_id=item.principal_user_id,
+                        handoff_sha256=self.doc["handoff_sha256"], receipt_sha256="e" * 64))
+
+    def reads(self, sources=2, recipients=0):
+        return [(200, self.status(r, sources, recipients)) for r in self.roles]
+
+    def source(self):
+        self.actor.return_value = self.ctx.actor
+        self.net.side_effect = [(200, self.own[r]) for r in self.roles]
+        return routine.RoleSetSource(self.pair, self.native, self.paths)
+
+    def stage(self):
+        source = self.source()
+        self.prepare()
+        self.net.side_effect = ([(200, self.own[r]) for r in self.roles] +
+            [(200, self.status("reader", 1)), (200, self.status("author"))] + self.reads())
+        self.assertEqual(source.stage_once()["state"], "pending")
+        self.actor.return_value = self.dst.actor
+        return routine.RoleSetRecipient(self.pair, self.native)
+
+    def confirmations(self):
+        return (self.reads() + [(200, self.status("reader", 2, 1)), (200, self.status("author", 2, 2))]
+                + self.reads(2, 2) + [(200, self.project(r)) for r in self.roles])
+
+    def test_pair_readback_and_next_generation(self):
+        recipient = self.stage()
+        self.net.side_effect = self.confirmations()
+        proof = recipient.confirm_once()
+        self.assertEqual(proof["receipt_sha256"], "e" * 64)
+        writes = [c for c in self.net.call_args_list if c.args[1] in ("roles-stage", "roles-confirm")]
+        self.assertEqual([c.args[1] for c in writes], ["roles-stage"] * 2 + ["roles-confirm"] * 2)
+        self.assertTrue(all(c.kwargs["body"] == self.doc for c in writes))
+        self.assertEqual(len({t["project_token_hash"] for t in self.doc["targets"].values()}), 2)
+        records = b"".join(p.read_bytes() for p in self.ctx.root.glob("roles-*.json"))
+        self.assertTrue(all(c.args[0]._secret.encode() not in records for c in writes))
+        items = [replace(getattr(self.pair, r), thread_id=self.dst.actor, created_epoch=self.dst.created_epoch,
+                         native_project_id=self.native, token_id=self.members[r]["successor_token_id"],
+                         issuer_grant_id=None, previous=routine.PreviousAssignment(
+                             self.operation, self.ctx.actor, self.pair.reader.device_id,
+                             self.members[r]["source_token_id"])) for r in self.roles]
+        successor = routine.OrdinaryRoles(*items)
+        with patch.object(routine.handoff, "_test_root", return_value=self.ctx.root), \
+                patch.object(routine.handoff, "_safe_root", return_value=self.ctx.root), \
+                patch.object(routine.handoff, "handle", return_value=dict(ownership_released=True,
+                    successor_accepted=True, handoff_sha256=self.doc["handoff_sha256"])) as bootstrap:
+            self.net.side_effect = [(200, self.project(r)) for r in self.roles]
+            routine.RoleSetSource(successor, self.native)
+            bootstrap.return_value["successor_accepted"] = False
+            with self.assertRaises(routine.RoutineError):
+                routine.RoleSetSource(successor, self.native)
+
+    def test_scope_and_common_receipt_must_match_before_verified(self):
+        recipient = self.stage()
+        replies = self.confirmations()
+        replies[-1][1]["scopes"].append("other")
+        self.net.side_effect = replies
+        with self.assertRaises(routine.RoutineError):
+            recipient.confirm_once()
+        self.assertFalse(list(self.ctx.root.glob("*-verified.json")))
+        for key in ("receipt_sha256", "predecessor_thread", "operation_id", "subject_id", "profile"):
+            bad = self.project("author")
+            bad["access_succession"][key] = "f" * 64
+            self.net.side_effect = self.reads(2, 2) + [(200, self.project("reader")), (200, bad)]
+            with self.subTest(key=key), self.assertRaises(routine.RoutineError):
+                recipient.readback()
+        self.assertFalse(list(self.ctx.root.glob("*-verified.json")))
+
+    def test_unknown_vote_read_first_and_resume_only_unclaimed(self):
+        recipient = self.stage()
+        self.net.side_effect = self.reads() + [(None, None)]
+        with self.assertRaises(routine.RoutineError):
+            recipient.confirm_once()
+        recipient = routine.RoleSetRecipient(self.pair, self.native)
+        self.net.reset_mock()
+        self.net.side_effect = self.reads()
+        with self.assertRaises(routine.RoutineError):
+            recipient.confirm_once()
+        self.assertTrue(all(c.args[1] == "roles-read" for c in self.net.call_args_list))
+        self.net.side_effect = self.reads(2, 1) + self.confirmations()[3:]
+        self.assertEqual(recipient.confirm_once()["state"], "confirmed")
+        self.assertEqual(sum(c.args[1] == "roles-confirm" for c in self.net.call_args_list), 1)
+
+    def test_unknown_source_and_denied_read_never_resend(self):
+        source = self.source()
+        self.prepare()
+        self.net.side_effect = [(200, self.own[r]) for r in self.roles] + [(None, None)]
+        with self.assertRaises(routine.RoutineError):
+            source.stage_once()
+        self.net.reset_mock()
+        for code in (401, 403, 409, None):
+            self.net.side_effect = [(code, None)]
+            with self.assertRaises(routine.RoutineError):
+                routine.RoleSetSource(self.pair, self.native, self.paths, resume_operation=self.operation)
+        self.assertTrue(all(c.args[1] == "roles-read" for c in self.net.call_args_list))
+
+    def test_pair_mismatch_no_transport(self):
+        reader, author = self.pair.reader, self.pair.author
+        for change in (dict(token_id=reader.token_id), dict(profile="coordinator"), dict(previous_known=False),
+                       dict(device_id="foreign"), dict(project_id="other"), dict(direction_id="other"),
+                       dict(principal_user_id="other"), dict(issuer_grant_id=None), dict(created_epoch=True),
+                       dict(api_only=False, courier_continuity=True)):
+            with self.subTest(change=change), self.assertRaises(routine.RoutineError):
+                routine.OrdinaryRoles(reader, replace(author, **change), reader.token_id)
+        with self.assertRaises(routine.RoutineError):
+            routine.OrdinaryRoles(reader, author, author.token_id)
+        self.net.assert_not_called()
+
+    def test_conflict_pending_and_wrong_members_block_confirm(self):
+        recipient = self.stage()
+        self.net.reset_mock()
+        invalid = [self.status("reader", 1), dict(self.status("reader"), recipient_votes=["reader", "reader"]),
+                   dict(self.status("reader"), document_sha256="0" * 64),
+                   dict(self.status("reader"), members={"reader": self.members["reader"]}),
+                   dict(self.status("reader"), members=dict(self.members, author=dict(
+                       self.members["author"], origin=uuid.uuid4().hex))),
+                   dict(self.status("reader"), members=dict(self.members, reader=dict(
+                       self.members["reader"], scopes=["other"])))]
+        for data in invalid:
+            self.net.side_effect = [(200, data), (200, self.status("author"))]
+            with self.assertRaises(routine.RoutineError):
+                recipient.confirm_once()
+        self.assertTrue(all(c.args[1] == "roles-read" for c in self.net.call_args_list))
+
+    def test_keychain_slots_and_integrity(self):
+        def keychain(account, *, value=None):
+            if value is not None:
+                self.stores[account] = value
+            return self.stores.get(account)
+        with patch.object(routine.sys, "platform", "darwin"), patch.object(routine, "_keychain", keychain):
+            self.prepare()
+            self.assertEqual(len(self.stores), 2)
+            self.actor.return_value = self.dst.actor
+            self.assertEqual(self.doc, routine.prepare_role_set(self.pair, self.native))
+            slots = list(self.stores)
+            self.stores[slots[0]] = self.stores[slots[1]]
+            with self.assertRaises(routine.RoutineError):
+                routine.RoleSetRecipient(self.pair, self.native)
+
+    def test_transport_paths_and_duplicate_fields(self):
+        with patch.object(routine, "build_opener") as build:
+            transport = routine._Transport(self.pair.reader.project_id, uuid.uuid4().hex)
+            opener = build.return_value
+            response = opener.open.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b'{"a":1,"a":2}'
+            for action, suffix, method in (("roles-stage", "", "POST"),
+                                           ("roles-read", "/" + self.operation, "GET"),
+                                           ("roles-confirm", "/" + self.operation + "/confirm", "POST")):
+                self.assertEqual(self.request(transport, action, self.operation), (None, None))
+                request = opener.open.call_args.args[0]
+                self.assertEqual(request.full_url, routine._ORIGIN + "/api/project/role-set-successions" + suffix)
+                self.assertEqual(request.get_method(), method)
+
+
 if __name__ == "__main__":
     unittest.main()

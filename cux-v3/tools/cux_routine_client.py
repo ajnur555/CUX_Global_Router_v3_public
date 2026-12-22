@@ -11,7 +11,7 @@ import sys
 import uuid
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -257,6 +257,13 @@ def _expected_binding(context, expected):
     return {key: expected[key] for key in BINDING}
 
 
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return result
+
+
 def _read_record(path):
     _guard_path(path)
     try:
@@ -264,7 +271,7 @@ def _read_record(path):
             raw = stream.read(16385)
         if len(raw) > 16384:
             raise ValueError
-        data = json.loads(raw)
+        data = json.loads(raw, object_pairs_hook=_unique_fields)
         if not isinstance(data, dict):
             raise ValueError
         return data
@@ -776,6 +783,7 @@ class RecipientStore:
 
 _ORIGIN = "https://dev.<PRIVATE_DOMAIN>"
 _ROUTINE_PATH = "/api/project/routine-successions"
+_ROLE_SET_PATH = "/api/project/role-set-successions"
 _STAGE_FIELDS = ("operation_id", "creation_attempt", "handoff_sha256",
                  "successor_thread_id", "successor_title", "created_epoch", "project_token_hash")
 _CONFIRM_FIELDS = ("operation_id", "creation_attempt", "handoff_sha256",
@@ -805,6 +813,14 @@ class _Transport:
             path, verb = _ROUTINE_PATH, "POST"
         elif method == "confirm":
             path, verb = _ROUTINE_PATH + "/" + _uuid(operation) + "/confirm", "POST"
+        elif method == "roles-stage":
+            path, verb = _ROLE_SET_PATH, "POST"
+        elif method in ("roles-read", "roles-confirm"):
+            path = _ROLE_SET_PATH + "/" + _uuid(operation)
+            if method == "roles-confirm":
+                path, verb = path + "/confirm", "POST"
+            else:
+                verb = "GET"
         else:
             raise RoutineError("unsupported Routine request")
         data = None if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
@@ -817,7 +833,7 @@ class _Transport:
                 raw = response.read(65537)
                 if len(raw) > 65536:
                     raise ValueError
-                return response.status, json.loads(raw)
+                return response.status, json.loads(raw, object_pairs_hook=_unique_fields)
         except HTTPError as exc:
             return exc.code, None
         except (URLError, TimeoutError, OSError, ValueError, UnicodeError):
@@ -1032,3 +1048,446 @@ class RecipientClient:
         if proof["state"] == "confirmed":
             _project_check(self._transport, self._identity)
         return proof
+
+
+# V7 uses the same local lifecycle and protected stores as 0025. The two
+# assignments are supplied by the caller's independent registration evidence.
+_ROLES = ("reader", "author")
+_READ = ("records.read", "revisions.read", "attachments.read", "project_audit.read",
+         "workflow.read", "responsibility.read", "handoffs.read")
+_ROLE_SCOPES = {
+    "reader": sorted(_READ),
+    "author": sorted(_READ + ("own_records.write", "own_records.archive", "own_comments.write",
+                              "own_attachments.write", "own_workflow.write", "assigned_records.write",
+                              "handoffs.ready", "handoffs.send", "own_publication_request.register")),
+}
+
+
+def _require(condition, message="V7 assignment or receipt mismatch"):
+    if not condition:
+        raise RoutineError(message)
+
+
+def _hex_id(value, size=32):
+    return isinstance(value, str) and len(value) == size and re.fullmatch("[0-9a-f]+", value)
+
+
+def _document_hash(document):
+    raw = json.dumps(document, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class OrdinaryRoles:
+    """The original reader and registered_reader_author link, or two prior V7 edges."""
+    reader: AssignmentIdentity
+    author: AssignmentIdentity
+    registered_reader_token_id: str | None = None
+
+    def __post_init__(self):
+        shared = ("project_id", "native_project_id", "direction_id", "device_id",
+                  "principal_user_id", "thread_id", "created_epoch")
+        for role in _ROLES:
+            item = getattr(self, role)
+            _storage_account(item, "source")
+            _uuid(item.thread_id)
+            _uuid(item.native_project_id)
+            _require(item.profile == role and item.api_only is True
+                     and item.courier_continuity is False and _hex_id(item.token_id)
+                     and item.created_epoch >= 1_500_000_000
+                     and all(getattr(item, k) == getattr(self.reader, k) for k in shared))
+        _require(self.reader.token_id != self.author.token_id)
+        if self.reader.previous is None:
+            _require(self.author.previous is None
+                     and self.registered_reader_token_id == self.reader.token_id
+                     and _hex_id(self.reader.issuer_grant_id) and _hex_id(self.author.issuer_grant_id)
+                     and self.reader.issuer_grant_id != self.author.issuer_grant_id)
+        else:
+            first, second = self.reader.previous, self.author.previous
+            _require(self.registered_reader_token_id is None and self.reader.issuer_grant_id is None
+                     and self.author.issuer_grant_id is None and second is not None
+                     and _uuid(first.id) == second.id
+                     and _uuid(first.predecessor_thread) == second.predecessor_thread
+                     and first.predecessor_thread != self.reader.thread_id
+                     and first.source_host == second.source_host == self.reader.device_id
+                     and _hex_id(first.predecessor_token_id) and _hex_id(second.predecessor_token_id)
+                     and first.predecessor_token_id != second.predecessor_token_id)
+
+    def origin(self, role):
+        item = getattr(self, role)
+        return item.previous.id if item.previous else item.issuer_grant_id
+
+
+def _role_path(actor, operation, role):
+    _require(role in _ROLES)
+    return _recipient_path(actor, operation).with_suffix("." + role + ".dpapi")
+
+
+class _RoleStore(RecipientStore):
+    def __init__(self, context, source):
+        self._profile = source.profile
+        # The server allocates the successor token ID only after staging.
+        # The OS account is bound to the operation, actor, device and profile.
+        slot = replace(source, thread_id=context.actor, created_epoch=context.created_epoch,
+                       native_project_id=context.receipt["project_id"], issuer_grant_id=None, previous=None)
+        super().__init__(context, slot)
+
+    def _recipient_path(self):
+        return _role_path(self._context.actor, self._context.receipt["operation_id"], self._profile)
+
+
+def _roles_path(root, operation, event):
+    path = root / ("roles-" + _uuid(operation) + "-" + event + ".json")
+    handoff._assert_under_root(path, root, "role set record")
+    return path
+
+
+def _roles_context(assignments, native_project_id, actor):
+    _require(isinstance(assignments, OrdinaryRoles))
+    source = assignments.reader
+    ctx = created_context(source.thread_id, _uuid(native_project_id), source.direction_id, actor)
+    _require(type(ctx.created_epoch) is int and source.created_epoch < ctx.created_epoch
+             and isinstance(ctx.receipt.get("successor_title"), str)
+             and 0 < len(ctx.receipt["successor_title"].strip()) <= 240
+             and len(ctx.receipt["successor_title"]) <= 240)
+    return ctx
+
+
+def _roles_document(context, assignments, targets):
+    _require(type(targets) is dict and targets.keys() == set(_ROLES))
+    for role, target in targets.items():
+        _require(type(target) is dict and target.keys() == {"source_token_id", "project_token_hash"}
+                 and target["source_token_id"] == getattr(assignments, role).token_id
+                 and _hex_id(target["project_token_hash"], 64))
+    _require(targets["reader"]["project_token_hash"] != targets["author"]["project_token_hash"])
+    receipt = context.receipt
+    document = {key: receipt[key] for key in ("operation_id", "handoff_sha256", "creation_attempt",
+                                               "successor_thread_id", "successor_title")}
+    document.update(native_project_id=receipt["project_id"], created_epoch=context.created_epoch,
+                    targets=deepcopy(targets))
+    return document
+
+
+def _roles_binding(assignments, document):
+    return {"assignments": asdict(assignments), "document": document}
+
+
+def prepare_role_set(assignments, native_project_id):
+    """Called by the created recipient only. Return the public V7 document."""
+    ctx = _roles_context(assignments, native_project_id, "successor")
+    path = _roles_path(ctx.root, ctx.receipt["operation_id"], "binding")
+    existing = _guard_path(path, missing=True)
+    targets = {}
+    for role in _ROLES:
+        item = getattr(assignments, role)
+        store = _RoleStore(ctx, item)
+        if existing:
+            verifier = hashlib.sha256(store._own_secret().encode("ascii")).hexdigest()
+        else:
+            verifier = store.prepare_verifier()
+        targets[role] = dict(source_token_id=item.token_id, project_token_hash=verifier)
+    document = _roles_document(ctx, assignments, targets)
+    with _before_write(ctx):
+        _write_record(path, _roles_binding(assignments, document), idempotent=True)
+    return document
+
+
+def _check_members(members, assignments):
+    _require(type(members) is dict and members.keys() == set(_ROLES))
+    ids = set()
+    for role, member in members.items():
+        _require(type(member) is dict and _hex_id(member.get("successor_token_id")))
+        ids.update((getattr(assignments, role).token_id, member["successor_token_id"]))
+        _require(member == dict(source_token_id=getattr(assignments, role).token_id,
+                                successor_token_id=member["successor_token_id"],
+                                origin=assignments.origin(role), scopes=_ROLE_SCOPES[role]))
+    _require(len(ids) == 4)
+
+
+def _roles_status(data, assignments, document, role):
+    source = assignments.reader
+    expected = dict(operation_id=document["operation_id"], handoff_sha256=document["handoff_sha256"],
+                    document_sha256=_document_hash(document), profile=role, source_thread=source.thread_id,
+                    successor_thread=document["successor_thread_id"], native_project_id=document["native_project_id"],
+                    subject_id=source.principal_user_id, project_id=source.project_id,
+                    direction_id=source.direction_id, device_id=source.device_id)
+    _require(type(data) is dict and data.keys() == expected.keys() | {
+        "members", "source_votes", "recipient_votes", "state", "confirmed_at"})
+    _require(all(data[key] == value for key, value in expected.items()))
+    _check_members(data["members"], assignments)
+    for votes in (data["source_votes"], data["recipient_votes"]):
+        _require(type(votes) is list and all(v in _ROLES for v in votes)
+                 and len(set(votes)) == len(votes))
+    _require(data["source_votes"] and (not data["recipient_votes"] or len(data["source_votes"]) == 2))
+    if len(data["recipient_votes"]) == 2:
+        _require(data["state"] == "confirmed" and isinstance(data["confirmed_at"], str)
+                 and data["confirmed_at"].strip())
+    else:
+        _require(data["state"] == "pending" and data["confirmed_at"] is None)
+    return {k: v for k, v in data.items() if k != "profile"}
+
+
+def _check_role_project(data, identity, proof):
+    """Require one common atomic receipt and the full permissions under each role."""
+    _require(type(data) is dict and data.keys() == {"project_id", "author_thread", "profile",
+             "native_binding", "routing", "scopes", "access_succession"})
+    _require(data["project_id"] == identity.project_id and data["author_thread"] == identity.thread_id
+             and data["profile"] == identity.profile)
+    routing = data["routing"]
+    _require(type(routing) is dict and routing == dict(host_id=identity.device_id, thread_id=identity.thread_id,
+             ready=False, api_only=True, courier_continuity=False) and routing["api_only"] is True
+             and routing["ready"] is False and routing["courier_continuity"] is False)
+    native = data["native_binding"]
+    binding = {key: getattr(identity, key) for key in ("thread_id", "device_id", "native_project_id",
+               "direction_id", "token_id", "created_epoch", "api_only", "courier_continuity")}
+    _require(type(native) is dict and native.keys() == binding.keys() | {"current", "confirmed"}
+             and all(type(native[k]) is type(v) and native[k] == v for k, v in binding.items())
+             and all(type(native[k]) in (int, bool) and native[k] == 1 for k in ("current", "confirmed")))
+    scopes = data["scopes"]
+    _require(type(scopes) is list and all(type(s) is str for s in scopes)
+             and sorted(scopes) == _ROLE_SCOPES[identity.profile])
+    receipt = data["access_succession"]
+    _require(type(receipt) is dict and _hex_id(receipt.get("receipt_sha256"), 64))
+    _require(receipt == dict(proof, profile=identity.profile, receipt_sha256=receipt["receipt_sha256"]))
+    return receipt["receipt_sha256"]
+
+
+def _role_project(transport, identity, proof):
+    code, data = transport._request("context")
+    _require(code == 200, "own V7 project context unavailable")
+    return _check_role_project(data, identity, proof)
+
+
+def _accepted_roles(assignments):
+    """Only an already accepted full V7 pair can serve as the next source."""
+    item = assignments.reader
+    prev = item.previous
+    _require(handoff._current_thread_id() == item.thread_id)
+    root = handoff._safe_root(handoff._test_root(None, prev.predecessor_thread, create=False), create=False)
+    receipt = _read_record(_roles_path(root, prev.id, "verified"))
+    proof = receipt.get("proof")
+    _require(type(proof) is dict and _hex_id(proof.get("handoff_sha256"), 64)
+             and _hex_id(receipt.get("receipt_sha256"), 64)
+             and proof.get("predecessor_thread") == prev.predecessor_thread
+             and proof.get("operation_id") == prev.id and proof.get("subject_id") == item.principal_user_id
+             and receipt.get("successor_thread") == item.thread_id)
+    status = handoff.handle(dict(action="bootstrap_status", source_thread_id=prev.predecessor_thread,
+        successor_thread_id=item.thread_id, project_id=item.native_project_id,
+        operation_id=prev.id, handoff_sha256=proof["handoff_sha256"]))
+    _require(status.get("ownership_released") is True and status.get("successor_accepted") is True
+             and status.get("handoff_sha256") == proof["handoff_sha256"])
+    saved = _read_record(_roles_path(root, prev.id, "binding"))
+    doc = saved.get("document")
+    _require(type(doc) is dict and doc.get("operation_id") == prev.id
+             and doc.get("handoff_sha256") == proof["handoff_sha256"]
+             and doc.get("successor_thread_id") == item.thread_id and doc.get("created_epoch") == item.created_epoch
+             and doc.get("native_project_id") == item.native_project_id
+             and _document_hash(doc) == receipt.get("document_sha256"))
+    members = proof.get("members")
+    _require(type(members) is dict and members.keys() == set(_ROLES))
+    for role in _ROLES:
+        identity, member = getattr(assignments, role), members[role]
+        _require(type(member) is dict and member.get("source_token_id") == identity.previous.predecessor_token_id
+                 and member.get("successor_token_id") == identity.token_id
+                 and member.get("scopes") == _ROLE_SCOPES[role])
+    return receipt, doc
+
+
+class _RoleSetTransfer:
+    """One local actor. A lost response can only be resolved through exact GET."""
+
+    def _bind(self, ctx, assignments):
+        self._ctx, self._assignments = ctx, assignments
+        self._operation = ctx.receipt["operation_id"]
+        saved = _read_record(self._path("binding"))
+        doc = saved.get("document")
+        _require(type(doc) is dict)
+        self._document = _roles_document(ctx, assignments, doc.get("targets"))
+        self._validate()
+
+    def _path(self, event):
+        return _roles_path(self._ctx.root, self._operation, event)
+
+    def _validate(self):
+        _revalidate(self._ctx)
+        _require(_document_hash(_read_record(self._path("binding")))
+                 == _document_hash(_roles_binding(self._assignments, self._document)),
+                 "V7 document or independent registration changed")
+
+    def _status(self, role, method):
+        self._validate()
+        is_read = method == "roles-read"
+        code, response = self._transports[role]._request(
+            method, self._operation, body=None if is_read else deepcopy(self._document))
+        _require(code == 200, "V7 result unavailable, reconcile the same operation before continuing")
+        result = _roles_status(response, self._assignments, self._document, role)
+        with _before_write(self._ctx):
+            _write_record(self._path("members"), result["members"], idempotent=True)
+        return result
+
+    def _intent(self, role):
+        return {"actor": self._ctx.actor, "role": role, "document_sha256": _document_hash(self._document)}
+
+    def _claimed(self):
+        claimed = set()
+        for role in _ROLES:
+            path = self._path(self._ctx.role + "-" + role)
+            if _guard_path(path, missing=True):
+                _require(_read_record(path) == self._intent(role))
+                claimed.add(role)
+        return claimed
+
+    def _read_votes(self):
+        results = [self._status(role, "roles-read") for role in _ROLES]
+        _require(results[0] == results[1], "the two V7 readbacks disagree")
+        return results[0]
+
+    def _votes(self, status):
+        if self._ctx.role == "source":
+            _require(status["state"] == "pending")
+            return set(status["source_votes"])
+        _require(set(status["source_votes"]) == set(_ROLES))
+        return set(status["recipient_votes"])
+
+    def _cast(self):
+        self._validate()
+        prior = self._claimed()
+        source = self._ctx.role == "source"
+        if prior or not source:
+            status = self._read_votes()
+            _require(self._votes(status) == prior, "uncertain V7 vote, readback required")
+            if source:
+                _require(not status["recipient_votes"] or len(prior) == len(_ROLES))
+        else:
+            _require(not _guard_path(self._path("members"), missing=True), "missing V7 source intent")
+        for role in _ROLES:
+            if role in prior:
+                continue
+            with _before_write(self._ctx):
+                _require(self._claimed() == prior and _read_record(self._path("binding"))
+                         == _roles_binding(self._assignments, self._document))
+                _write_record(self._path(self._ctx.role + "-" + role), self._intent(role))
+            status = self._status(role, "roles-stage" if source else "roles-confirm")
+            prior.add(role)
+            _require(self._votes(status) == prior)
+        return self.readback()
+
+
+class RoleSetSource(_RoleSetTransfer):
+    """Preflight both own grants while prepared. Reopen a created operation by exact ID."""
+
+    def __init__(self, assignments, native_project_id, own_dpapi_files=None, *, resume_operation=None):
+        _require(isinstance(assignments, OrdinaryRoles))
+        self._assignments = assignments
+        item = assignments.reader
+        self._args = (item.thread_id, _uuid(native_project_id), item.direction_id)
+        self._prior = None
+        if resume_operation is None:
+            self._prepared = prepared_source(*self._args)
+        else:
+            ctx = _roles_context(assignments, native_project_id, "source")
+            _require(ctx.receipt["operation_id"] == _uuid(resume_operation))
+            self._bind(ctx, assignments)
+            _require(self._claimed(), "missing V7 source intent")
+            self._prepared = {k: ctx.receipt[k] for k in ("operation_id", "handoff_sha256")}
+        if item.previous:
+            self._prior = _accepted_roles(assignments)
+        if self._prior or sys.platform == "darwin":
+            _require(own_dpapi_files is None)
+        else:
+            _require(type(own_dpapi_files) is dict and own_dpapi_files.keys() == set(_ROLES)
+                     and Path(own_dpapi_files["reader"]) != Path(own_dpapi_files["author"]))
+        self._transports = {}
+        for role in _ROLES:
+            identity = getattr(assignments, role)
+            if self._prior:
+                op = identity.previous.id
+                path = None if sys.platform == "darwin" else _role_path(identity.thread_id, op, role)
+                storage = ProtectedStorage(identity, "recipient", operation=op, path=path)
+            else:
+                storage = ProtectedStorage(identity, "source",
+                                           path=own_dpapi_files[role] if own_dpapi_files else None)
+            raw = storage.read()
+            _require(isinstance(raw, bytes) and re.fullmatch(rb"[!-~]{40,200}", raw),
+                     "invalid V7 source credential")
+            if self._prior:
+                target = self._prior[1]["targets"][role]
+                _require(hashlib.sha256(raw).hexdigest() == target["project_token_hash"])
+            self._transports[role] = _Transport(identity.project_id, raw.decode("ascii"))
+        if resume_operation is None:
+            self._check_source()
+            _require(prepared_source(*self._args) == self._prepared)
+        else:
+            self.readback()
+
+    def _check_source(self):
+        _require(handoff._current_thread_id() == self._assignments.reader.thread_id)
+        if self._prior:
+            _require(self._prior == _accepted_roles(self._assignments))
+        for role, transport in self._transports.items():
+            item = getattr(self._assignments, role)
+            if self._prior:
+                verified = self._prior[0]
+                _require(_role_project(transport, item, verified["proof"]) == verified["receipt_sha256"])
+            else:
+                _project_check(transport, item)
+
+    def _created(self):
+        ctx = _roles_context(self._assignments, self._args[1], "source")
+        _require(all(ctx.receipt[key] == value for key, value in self._prepared.items()))
+        self._bind(ctx, self._assignments)
+
+    def stage_once(self):
+        self._created()
+        if self._claimed():
+            self.readback()
+        self._check_source()
+        return self._cast()
+
+    def readback(self):
+        self._created()
+        result = self._read_votes()
+        _require(self._votes(result) == self._claimed())
+        return result
+
+
+class RoleSetRecipient(_RoleSetTransfer):
+    """Confirm only the pair prepared locally by this actual successor."""
+
+    def __init__(self, assignments, native_project_id):
+        ctx = _roles_context(assignments, native_project_id, "successor")
+        self._bind(ctx, assignments)
+        self._transports = {}
+        for role in _ROLES:
+            item = getattr(assignments, role)
+            value = _RoleStore(ctx, item)._own_secret()
+            _require(hashlib.sha256(value.encode("ascii")).hexdigest()
+                     == self._document["targets"][role]["project_token_hash"])
+            self._transports[role] = _Transport(item.project_id, value)
+
+    def confirm_once(self):
+        return self._cast()
+
+    def readback(self):
+        result = self._read_votes()
+        _require(self._votes(result) == self._claimed())
+        if result["state"] != "confirmed":
+            return result
+        proof = dict(operation_id=self._operation, members=result["members"],
+                     predecessor_thread=result["source_thread"], subject_id=result["subject_id"],
+                     handoff_sha256=self._document["handoff_sha256"])
+        hashes = set()
+        for role, transport in self._transports.items():
+            source = getattr(self._assignments, role)
+            identity = replace(source, thread_id=self._ctx.actor, created_epoch=self._ctx.created_epoch,
+                native_project_id=self._document["native_project_id"], issuer_grant_id=None,
+                token_id=proof["members"][role]["successor_token_id"],
+                previous=PreviousAssignment(self._operation, source.thread_id, source.device_id, source.token_id))
+            hashes.add(_role_project(transport, identity, proof))
+        _require(len(hashes) == 1, "V7 project receipts disagree")
+        evidence = dict(proof=proof, successor_thread=self._ctx.actor, receipt_sha256=hashes.pop(),
+                        document_sha256=_document_hash(self._document))
+        self._validate()
+        with _before_write(self._ctx):
+            _write_record(self._path("verified"), evidence, idempotent=True)
+        return dict(result, receipt_sha256=evidence["receipt_sha256"])
