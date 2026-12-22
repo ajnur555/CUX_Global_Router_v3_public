@@ -807,6 +807,8 @@ class _Transport:
     def _request(self, method, operation=None, *, body=None):
         if method == "context":
             path, verb = "/api/project", "GET"
+        elif method == "named-confirm" and operation is None and type(body) is dict and not body:
+            path, verb = "/api/project/center/confirm", "POST"
         elif method == "read":
             path, verb = _ROUTINE_PATH + "/" + _uuid(operation), "GET"
         elif method == "stage":
@@ -1491,3 +1493,162 @@ class RoleSetRecipient(_RoleSetTransfer):
         with _before_write(self._ctx):
             _write_record(self._path("verified"), evidence, idempotent=True)
         return dict(result, receipt_sha256=evidence["receipt_sha256"])
+
+
+# APP v4 named coordinator. Server map: project_access.scopes("coordinator").
+_COORDINATOR_SCOPES = (
+    "records.read", "records.write", "records.archive", "records.restore", "responsibility.read",
+    "handoffs.read", "revisions.read", "comments.write", "attachments.read", "attachments.write",
+    "publication_evidence.write", "project_audit.read", "workflow.read", "workflow.write",
+    "coverage.close", "responsibility.assign", "handoffs.accept", "handoffs.stage", "handoffs.disposition",
+)
+
+
+def _named_check(condition):
+    if not condition:
+        raise RoutineError("named recipient evidence does not match the authorized assignment")
+
+
+def _named_equal(document, expected):
+    # JSON equality alone treats true, 1 and 1.0 as interchangeable.
+    _named_check(type(document) is dict and document == expected
+                 and _document_hash(document) == _document_hash(expected))
+
+
+def _named_evidence(ctx, identity, native, previous, staged, entry, pin, scopes):
+    local = ctx.receipt
+    op = _uuid(local["operation_id"])
+    grant_id, token_id = identity.issuer_grant_id, identity.token_id
+    _named_check(all(type(item) is dict for item in (native, previous, staged, entry)))
+    _named_check(type(entry.get("receipt")) is dict and _hex_id(pin, 64)
+                 and _document_hash(entry["receipt"]) == pin)
+    issued, request_id = entry["receipt"], entry.get("request_id")
+    _named_equal(entry, dict(request_id=request_id, receipt=issued, created=True))
+    _named_check(all(_hex_id(value) for value in (grant_id, token_id, identity.project_id, identity.direction_id,
+                 identity.principal_user_id, previous.get("token_id"), previous.get("succession_id"), request_id))
+                 and len({token_id, grant_id, previous["token_id"], previous["succession_id"]}) == 4)
+    _named_check(identity.profile == "coordinator" and identity.api_only is True
+                 and identity.courier_continuity is False and identity.previous is None
+                 and identity.previous_known is True and ctx.role == "successor"
+                 and ctx.actor == identity.thread_id == local["successor_thread_id"]
+                 and _uuid(identity.native_project_id) == local["project_id"]
+                 and type(identity.created_epoch) is int and identity.created_epoch == ctx.created_epoch
+                 and type(identity.device_id) is str and identity.device_id.strip()
+                 and type(local["successor_title"]) is str and local["successor_title"].strip())
+    _named_equal(native, dict(thread_id=ctx.actor, project_id=identity.native_project_id, host_id="local",
+                              title=local["successor_title"], created_epoch=ctx.created_epoch))
+    if local.get("native_identity") is not None:
+        source_native = local["native_identity"]
+        _named_check(type(source_native) is dict and source_native.get("host_id") == "local"
+                     and source_native.get("project_id") == identity.native_project_id)
+    _named_check(type(scopes) in (tuple, list) and tuple(scopes) == _COORDINATOR_SCOPES)
+    shared = dict(native_project_id=identity.native_project_id, host_id=identity.device_id,
+                  direction_id=identity.direction_id, principal_user=identity.principal_user_id,
+                  profile="coordinator")
+    authority = dict(**shared, api_only=True, courier_continuity=False, project_id=identity.project_id)
+    source = local["source_thread_id"]
+    _named_check(type(previous.get("created_epoch")) is int
+                 and 0 < previous["created_epoch"] < ctx.created_epoch
+                 and _hex_id(previous.get("namespace_receipt_sha256"), 64))
+    _named_equal(previous, dict(**authority, thread_id=source, confirmed=True,
+        token_id=previous["token_id"], succession_id=previous["succession_id"],
+        namespace_receipt_sha256=previous["namespace_receipt_sha256"], created_epoch=previous["created_epoch"]))
+    human = issued.get("human_request")
+    _named_check(type(human) is dict and human.get("actor") == "human"
+                 and set(human) == {"actor", "source", "at", "quote"}
+                 and all(type(value) is str and value.strip() for value in human.values())
+                 and type(issued.get("created_at")) is str and issued["created_at"].strip()
+                 and _hex_id(issued.get("namespace_receipt_sha256"), 64))
+    _named_equal(issued, dict(**authority, version=1, mode="registered_direction",
+        client_id=hashlib.sha256(("issuer-queue-v1:" + request_id).encode("ascii")).hexdigest()[:32],
+        grant_id=grant_id, thread_id=ctx.actor, token_id=token_id, queued_thread_id=source,
+        confirmation_required=True, human_request=human, created_at=issued["created_at"],
+        namespace_receipt_sha256=issued["namespace_receipt_sha256"],
+        staged_attestation_id=uuid.UUID(op).hex, source_succession_id=previous["succession_id"],
+        preserved_predecessor_token_id=previous["token_id"]))
+    path = ctx.root / "CREATION-RECEIPT.json"
+    _guard_path(path)
+    fingerprint = hashlib.sha256(path.read_bytes()).hexdigest()
+    verifier = staged.get("project_token_hash")
+    _named_check(_hex_id(verifier, 64))
+    _named_equal(staged, dict(**shared, operation="issuer-staged-successor-v1", operation_id=op,
+        workspace_id=identity.project_id, source_thread_id=source, source_token_id=previous["token_id"],
+        successor_thread_id=ctx.actor, successor_title=local["successor_title"], created_epoch=ctx.created_epoch,
+        creation_receipt_sha256=fingerprint, handoff_sha256=local["handoff_sha256"],
+        human_request=human, project_token_hash=verifier))
+    return dict(operation_id=op, thread_id=ctx.actor, grant_id=grant_id, request_id=request_id,
+                issuer_receipt_sha256=pin, creation_receipt_sha256=fingerprint,
+                staged_sha256=_document_hash(staged), previous_sha256=_document_hash(previous),
+                scope_sha256=_document_hash(scopes))
+
+
+class NamedRecipient:
+    """Explicit APP v4 confirmation only. No issuer, preparation or ownership actions.
+
+    The caller supplies independent native readback, registered identity, confirmed_assignment,
+    the attested request, one registered_queue_batch result and the canonical receipt SHA-256
+    obtained separately from the authorized issuer. The own recipient item already exists.
+    """
+
+    def __init__(self, identity, *, native, previous, staged, entry, issuer_receipt_sha256, scopes,
+                 canonical_direction):
+        _named_check(isinstance(identity, AssignmentIdentity) and type(previous) is dict)
+        self._ctx = created_context(_uuid(previous.get("thread_id")), _uuid(identity.native_project_id),
+                                    canonical_direction, "successor")
+        self._facts = deepcopy((identity, native, previous, staged, entry, issuer_receipt_sha256, scopes))
+        self._intent = _named_evidence(self._ctx, *self._facts)
+        self._store = RecipientStore(self._ctx, identity)
+
+    def _path(self, event):
+        return self._ctx.root / ("APP4-" + self._intent["operation_id"] + "-" + event + ".json")
+
+    def _validate(self):
+        _revalidate(self._ctx)
+        _named_check(handoff._current_thread_id() == self._ctx.actor)
+        _named_equal(_named_evidence(self._ctx, *self._facts), self._intent)
+        _named_check(not _guard_path(self._path("denied"), missing=True))
+
+    def _transport(self):
+        self._validate()
+        secret = self._store._own_secret()
+        _named_check(secrets.compare_digest(hashlib.sha256(secret.encode("ascii")).hexdigest(),
+                                            self._facts[3]["project_token_hash"]))
+        return _Transport(self._facts[0].project_id, secret)
+
+    def confirm_once(self):
+        """One explicit action. On an uncertain result use readback(), never repeat the POST."""
+        with _before_write(self._ctx):
+            transport = self._transport()
+            _named_check(not _guard_path(self._path("verified"), missing=True))
+            _write_record(self._path("intent"), self._intent)
+            status, data = transport._request("named-confirm", body={})
+            if status is None or status >= 500:
+                raise RoutineError("named confirmation uncertain; read back the same assignment")
+            try:
+                _named_check(status == 200)
+                _named_equal(data, dict(confirmed=True, grant_id=self._intent["grant_id"]))
+            except RoutineError:
+                _write_record(self._path("denied"), self._intent)
+                raise
+        return self.readback()
+
+    def readback(self):
+        """Read the exact grant under its own credential. No repeat confirmation or new key."""
+        with _before_write(self._ctx):
+            _named_equal(_read_record(self._path("intent")), self._intent)
+            transport = self._transport()
+            status, data = transport._request("context")
+            _named_check(status == 200 and type(data) is dict and set(data) == {
+                "project_id", "author_thread", "profile", "routing", "native_binding", "issuer_grant_id"})
+            identity = self._facts[0]
+            compare_project_context(data, identity)
+            _named_equal(data["routing"], dict(host_id=identity.device_id))
+            binding = {key: getattr(identity, key) for key in ("thread_id", "device_id", "direction_id",
+                       "token_id", "created_epoch", "native_project_id", "api_only", "courier_continuity",
+                       "issuer_grant_id")}
+            _named_equal(data["native_binding"], dict(binding, current=1, confirmed=1))
+            self._validate()
+            result = dict(self._intent, confirmed=True, current=True, profile=identity.profile,
+                          api_only=True, courier_continuity=False, scopes=list(_COORDINATOR_SCOPES))
+            _write_record(self._path("verified"), result, idempotent=True)
+            return result

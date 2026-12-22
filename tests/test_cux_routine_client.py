@@ -903,5 +903,182 @@ class OrdinaryRolesTests(unittest.TestCase):
                 self.assertEqual(request.get_method(), method)
 
 
+class NamedRecipientTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        directory = stack.enter_context(tempfile.TemporaryDirectory())
+        ctx, base = local_context(directory, "successor")
+        self.ctx = ctx
+        self.created = stack.enter_context(patch.object(routine, "created_context", return_value=ctx))
+        self.actor = stack.enter_context(patch.object(routine.handoff, "_current_thread_id", return_value=ctx.actor))
+        stack.enter_context(patch.dict(routine.os.environ, {"LOCALAPPDATA": directory}))
+        stack.enter_context(patch.object(routine, "_dpapi", side_effect=lambda data, protect: data[::-1]))
+        self.request = routine._Transport._request
+        self.net = stack.enter_context(patch.object(routine._Transport, "_request", autospec=True))
+        self.creation = ctx.root / "CREATION-RECEIPT.json"
+        routine._write_record(self.creation, ctx.receipt)
+        def uid():
+            return uuid.uuid4().hex
+        self.item = item = routine.AssignmentIdentity(uid(), ctx.receipt["project_id"], ctx.actor,
+            "device", uid(), uid(), uid(), "coordinator", ctx.created_epoch, True, False, True, None, uid())
+        self.own = OrdinaryRolesTests.grant_context(item)
+        self.native = dict(thread_id=ctx.actor, project_id=item.native_project_id, host_id="local",
+                           title=base["successor_title"], created_epoch=ctx.created_epoch)
+        common = dict(native_project_id=item.native_project_id, host_id=item.device_id, profile="coordinator",
+                      direction_id=item.direction_id, principal_user=item.principal_user_id)
+        scope = dict(**common, project_id=item.project_id, api_only=True, courier_continuity=False)
+        source = ctx.receipt["source_thread_id"]
+        self.old = dict(**scope, thread_id=source, confirmed=True, token_id=uid(), succession_id=uid(),
+                        namespace_receipt_sha256="b" * 64, created_epoch=100)
+        human = dict(actor="human", at="2026-01-01T00:00:00Z", source="DEV", quote="DEV")
+        self.staged = dict(**common, operation="issuer-staged-successor-v1", operation_id=base["operation_id"],
+            workspace_id=item.project_id, source_thread_id=source, source_token_id=self.old["token_id"],
+            successor_thread_id=ctx.actor, successor_title=base["successor_title"], created_epoch=ctx.created_epoch,
+            creation_receipt_sha256=hashlib.sha256(self.creation.read_bytes()).hexdigest(),
+            handoff_sha256=base["handoff_sha256"], human_request=human, project_token_hash="e" * 64)
+        request_id = uid()
+        self.issued = dict(**scope, version=1, mode="registered_direction",
+            client_id=hashlib.sha256(("issuer-queue-v1:" + request_id).encode()).hexdigest()[:32],
+            grant_id=item.issuer_grant_id, thread_id=ctx.actor, token_id=item.token_id,
+            queued_thread_id=source, confirmation_required=True, human_request=human, created_at=human["at"],
+            namespace_receipt_sha256="c" * 64, staged_attestation_id=uuid.UUID(base["operation_id"]).hex,
+            source_succession_id=self.old["succession_id"], preserved_predecessor_token_id=self.old["token_id"])
+        self.entry = dict(request_id=request_id, receipt=self.issued, created=True)
+        self.scopes = list(routine._COORDINATOR_SCOPES)
+        self.frames = [(200, dict(confirmed=True, grant_id=item.issuer_grant_id)), (200, self.own)]
+
+    def client(self, **changes):
+        args = dict(identity=self.item, native=self.native, previous=self.old, staged=self.staged,
+                    entry=self.entry, issuer_receipt_sha256=routine._document_hash(self.issued),
+                    scopes=self.scopes, canonical_direction=self.ctx.receipt["canonical_direction"])
+        return routine.NamedRecipient(**dict(args, **changes))
+
+    def existing_item(self):
+        self.staged["project_token_hash"] = routine.RecipientStore(self.ctx, self.item).prepare_verifier()
+
+    def test_confirm_and_readback_are_redacted_and_durable(self):
+        self.existing_item()
+        self.net.side_effect = self.frames + [self.frames[-1]]
+        proof = self.client().confirm_once()
+        self.assertEqual(self.client().readback(), proof)
+        self.assertTrue(proof["confirmed"])
+        self.assertEqual(proof["scopes"], self.scopes)
+        self.assertEqual(len(set(proof["scopes"])), 19)
+        self.assertEqual(proof["grant_id"], self.item.issuer_grant_id)
+        with self.assertRaises(routine.RoutineError):
+            self.client().confirm_once()
+        self.assertEqual([call.args[1] for call in self.net.call_args_list],
+                         ["named-confirm", "context", "context"])
+        self.assertEqual(self.net.call_args_list[0].kwargs, {"body": {}})
+        for path in self.ctx.root.glob("APP4-*.json"):
+            self.assertNotIn(self.staged["project_token_hash"], path.read_text())
+            self.assertNotIn("human_request", path.read_text())
+
+    def test_existing_keychain_only_and_lost_post_restart(self):
+        with patch.object(routine.sys, "platform", "darwin"), patch.object(routine, "_keychain") as kc:
+            kc.return_value = b"q" * 43
+            self.staged["project_token_hash"] = hashlib.sha256(kc.return_value).hexdigest()
+            self.net.side_effect = [(None, None), self.frames[-1]]
+            with self.assertRaises(routine.RoutineError):
+                self.client().confirm_once()
+            with self.assertRaises(routine.RoutineError):
+                self.client().confirm_once()
+            self.assertTrue(self.client().readback()["current"])
+            self.assertEqual([call.args[1] for call in self.net.call_args_list], ["named-confirm", "context"])
+            self.assertTrue(kc.called and all(not call.kwargs for call in kc.call_args_list))
+
+    def test_wrong_recipient_operation_pins_and_scope_cannot_send(self):
+        self.existing_item()
+        wrong = str(uuid.uuid4())
+        for args in (dict(native=dict(self.native, thread_id=wrong)), dict(native=dict(self.native, host_id="other")),
+                     dict(native=dict(self.native, title="other")), dict(issuer_receipt_sha256="f" * 64),
+                     dict(previous=dict(self.old, confirmed=1)), dict(previous=dict(self.old, profile="reader")),
+                     dict(previous=dict(self.old, token_id=uuid.uuid4().hex)),
+                     dict(staged=dict(self.staged, operation_id=wrong)),
+                     dict(staged=dict(self.staged, handoff_sha256="c" * 64)),
+                     dict(staged=dict(self.staged, project_token_hash="f" * 64)),
+                     dict(identity=replace(self.item, issuer_grant_id=uuid.uuid4().hex)),
+                     dict(identity=replace(self.item, principal_user_id=uuid.uuid4().hex)),
+                     dict(entry=dict(self.entry, created=1)), dict(scopes=self.scopes[:-1]),
+                     dict(scopes=self.scopes[:-1] + [self.scopes[0]])):
+            with self.subTest(field=next(iter(args))), self.assertRaises(routine.RoutineError):
+                self.client(**args).confirm_once()
+        self.net.assert_not_called()
+        self.assertFalse(list(self.ctx.root.glob("APP4-*")))
+
+    def test_even_pinned_wrong_issuer_result_fails_before_network(self):
+        self.existing_item()
+        for change in (dict(expected_predecessor_token_id=self.old["token_id"]),
+                       dict(queued_thread_id=self.item.thread_id), dict(token_id=self.old["token_id"]),
+                       dict(source_succession_id=uuid.uuid4().hex), dict(courier_continuity=True),
+                       dict(staged_attestation_id=uuid.uuid4().hex), dict(confirmation_required=1),
+                       dict(mode="existing_direction"), dict(api_only=False), dict(client_id=uuid.uuid4().hex)):
+            issued = dict(self.issued, **change)
+            with self.subTest(field=next(iter(change))), self.assertRaises(routine.RoutineError):
+                self.client(entry=dict(self.entry, receipt=issued),
+                            issuer_receipt_sha256=routine._document_hash(issued)).confirm_once()
+        self.net.assert_not_called()
+
+    def test_missing_storage_and_changed_local_facts_stop_before_send(self):
+        with patch.object(routine.ProtectedStorage, "create") as create:
+            with self.assertRaises(routine.RoutineError):
+                self.client().confirm_once()
+            create.assert_not_called()
+        self.existing_item()
+        client = self.client()
+        self.actor.return_value = str(uuid.uuid4())
+        with self.assertRaises(routine.RoutineError):
+            client.confirm_once()
+        self.actor.return_value = self.ctx.actor
+        self.creation.write_bytes(self.creation.read_bytes() + b" ")
+        with self.assertRaises(routine.RoutineError):
+            client.confirm_once()
+        self.net.assert_not_called()
+
+    def test_wrong_confirm_is_terminal_even_after_restart(self):
+        self.existing_item()
+        self.net.return_value = 200, dict(confirmed=True, grant_id=uuid.uuid4().hex)
+        for action in ("confirm_once", "readback", "confirm_once"):
+            with self.assertRaises(routine.RoutineError):
+                getattr(self.client(), action)()
+        self.net.assert_called_once()
+        self.assertFalse(list(self.ctx.root.glob("*-verified.json")))
+
+    def test_readback_rejects_mixed_grant_or_scope(self):
+        self.existing_item()
+        with self.assertRaises(routine.RoutineError):
+            self.client().readback()
+        self.net.assert_not_called()
+        self.net.side_effect = [self.frames[0], (403, None)]
+        with self.assertRaises(routine.RoutineError):
+            self.client().confirm_once()
+        self.net.side_effect = None
+        for changes in (dict(profile="author"), dict(issuer_grant_id=uuid.uuid4().hex), dict(scopes=self.scopes),
+                        dict(routing=dict(host_id="other")), dict(access_succession=None),
+                        *(dict(native_binding=dict(self.own["native_binding"], **{key: value}))
+                          for key, value in (("current", 0), ("confirmed", True), ("created_epoch", 1),
+                                            ("token_id", uuid.uuid4().hex), ("issuer_grant_id", uuid.uuid4().hex),
+                                            ("courier_continuity", True), ("extra", True)))):
+            self.net.return_value = 200, dict(self.own, **changes)
+            with self.assertRaises(routine.RoutineError):
+                self.client().readback()
+        self.assertFalse(list(self.ctx.root.glob("*-verified.json")))
+
+    def test_only_empty_confirm_at_fixed_endpoint(self):
+        with patch.object(routine, "build_opener") as build:
+            op = build.return_value
+            op.open.side_effect = TimeoutError
+            transport = routine._Transport(self.item.project_id, "fixture")
+            for args in (dict(body={"mode": "other"}), dict(operation=str(uuid.uuid4()), body={}), {}):
+                with self.assertRaises(routine.RoutineError):
+                    self.request(transport, "named-confirm", **args)
+            self.assertEqual(self.request(transport, "named-confirm", body={}), (None, None))
+            op.open.assert_called_once()
+            request = op.open.call_args.args[0]
+            self.assertEqual(request.full_url, routine._ORIGIN + "/api/project/center/confirm")
+            self.assertEqual((request.get_method(), request.data), ("POST", b"{}"))
+
+
 if __name__ == "__main__":
     unittest.main()
