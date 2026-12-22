@@ -556,4 +556,24 @@ for policy in ('TASK_SEPARATION', 'ROUTING', 'AUDITS'):
 routing = (root / 'cux-v3/policies/ROUTING.md').read_text(encoding='utf-8')
 assert 'Coordinator Refusal Stop-Gate' in routing
 
+def policy_section(text, heading):
+    lines = text.splitlines()
+    start = lines.index(heading) + 1
+    end = next((i for i in range(start, len(lines)) if lines[i].startswith(('## ', '### '))), len(lines))
+    return '\n'.join(lines[start:end])
+
+
+for policy in ('TASK_SEPARATION', 'ROUTING', 'AUDITS'):
+    content = (root / f'cux-v3/policies/{policy}.md').read_text(encoding='utf-8')
+    fail_fast = policy_section(content, '### Fail-Fast on Safety/Capability Refusal')
+    assert any('No Silent Mutation Drop' in p and 'major' in p for p in fail_fast.split('\n\n')), policy
+    assert any('MODEL_SAFETY_REFUSAL_ON_SOL' in p and 'независимые разрешённые шаги' in p
+               for p in fail_fast.split('\n\n')), policy
+    if policy in ('TASK_SEPARATION', 'ROUTING'):
+        assert '### Declarative CLI Boundary' in content, policy
+
+main_selection = policy_section(routing, '### Выбор профиля по фактической модели main')
+for fragment in ('Владелец свободно выбирает модель main', 'GPT-6.2 Sol', 'GPT-6.3 Astra'):
+    assert fragment in main_selection, fragment
+
 print(json.dumps({'status': 'PASS', 'scope': 'policy/profile/validator contract', 'profiles': len(profiles), 'cux_core_bytes': len(global_core.encode('utf-8'))}))

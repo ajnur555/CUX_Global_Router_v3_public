@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-22T08:20:58+00:00",
+  "generated_at": "2026-12-22T13:54:37+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -186,8 +186,8 @@
     },
     {
       "path": "cux-v3/policies/AUDITS.md",
-      "sha256": "57a7329da8e6b104a0ccd87dfc988a15345a0a615bd42b27639d93549e79e790",
-      "size": 22988
+      "sha256": "151e3ade0dc73ccd6d4ca6ac7aa79276c5e80a5a76f7927aa1564b37e26b1377",
+      "size": 24142
     },
     {
       "path": "cux-v3/policies/BLOCKERS_AND_ESCALATION.md",
@@ -246,13 +246,13 @@
     },
     {
       "path": "cux-v3/policies/ROUTING.md",
-      "sha256": "e6f067b5f0f8b6f9e0d19656bccc67487255a12d8ab582673b7fe4473755d81a",
-      "size": 77179
+      "sha256": "a20795a38a1a3a69eaca06bc5a32fdd79b66d1996a1630a791a47261d51537e1",
+      "size": 79762
     },
     {
       "path": "cux-v3/policies/TASK_SEPARATION.md",
-      "sha256": "06e0585921fb1c6a4082d1b52ef4356da6ace66db667b59e4ab91b344ca51fe9",
-      "size": 47150
+      "sha256": "61afb34b2c139b4a8bc26f1231f38db4292e2db00c8f867882182994996dac00",
+      "size": 48981
     },
     {
       "path": "cux-v3/policies/TEST_EXECUTION.md",
@@ -591,8 +591,8 @@
     },
     {
       "path": "tests/check-routing-v2.py",
-      "sha256": "f38d10e54b7e58a9dc53dbffa01a1a0d1c7487f9ab83dbbedcb73a2bfdd88988",
-      "size": 44212
+      "sha256": "163081f509611772ec4e096f0eb5f69117d165ef4271c815d5f37848f4900699",
+      "size": 45369
     },
     {
       "path": "tests/fixtures/AGENTS.md",
