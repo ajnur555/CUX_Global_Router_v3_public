@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-22T12:39:21+00:00",
+  "generated_at": "2026-12-22T22:59:52+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -46,8 +46,8 @@
     },
     {
       "path": "agents/cux_v3_astra_high_release_review.toml",
-      "sha256": "a5a2aa875ad9353f7fc837509d644801c29815bf99c860dde8e0eb1552c2bdb3",
-      "size": 4889
+      "sha256": "efaace471604fe767ac16a139ed2601bfb5e1e54ac6ccb1030bedcbc53cc8030",
+      "size": 5237
     },
     {
       "path": "agents/cux_v3_astra_low_capability_worker.toml",
@@ -106,8 +106,8 @@
     },
     {
       "path": "agents/cux_v3_astra_xhigh_release_review.toml",
-      "sha256": "aed811692fad02c2fddf5cedb8c32c0e23c59571e970a65eb582220c0b49b0a6",
-      "size": 5007
+      "sha256": "754a58d55a90a7bffb0c0295d2d75d785d552db8324f9c554e3a90ecaad23b90",
+      "size": 5355
     },
     {
       "path": "agents/cux_v3_luna_high_code_worker.toml",
@@ -186,8 +186,8 @@
     },
     {
       "path": "cux-v3/policies/AUDITS.md",
-      "sha256": "151e3ade0dc73ccd6d4ca6ac7aa79276c5e80a5a76f7927aa1564b37e26b1377",
-      "size": 24142
+      "sha256": "da9ab120fea5cb1d9c978464e06f13681c10d68778acee095aee56a1b60f0830",
+      "size": 24277
     },
     {
       "path": "cux-v3/policies/BLOCKERS_AND_ESCALATION.md",
@@ -206,8 +206,8 @@
     },
     {
       "path": "cux-v3/policies/EFFICIENCY.md",
-      "sha256": "fae60fc93c764f04e56b2a93c42eb9df24d0ac2ec02319382ec7d72008b212c7",
-      "size": 44706
+      "sha256": "65d8e8dab3a6a1ded26f5555ff086284f0cf2323e53175e36ca58d583302dae4",
+      "size": 51233
     },
     {
       "path": "cux-v3/policies/EXECUTION_APPROVALS.md",
@@ -221,8 +221,8 @@
     },
     {
       "path": "cux-v3/policies/GITHUB_RELEASE.md",
-      "sha256": "a5e7be9bba5e53c22138f023be86deeee274694e29d57e50492f46fff7883388",
-      "size": 30901
+      "sha256": "a452e002879ae428e8428cf91ffd5690e9554fa6a86079cbe2f39cb21e776227",
+      "size": 30887
     },
     {
       "path": "cux-v3/policies/MEDIA_AND_BLENDER.md",
@@ -381,8 +381,8 @@
     },
     {
       "path": "cux-v3/tools/cux_packet.py",
-      "sha256": "3adeea18b9abf6b6d461862bc9af60ebf80a4c1778c5b92198ceceae4793f86d",
-      "size": 14369
+      "sha256": "9549d6beb7b565e940b2543a0c21c3b26518d5c38a539c13496f9414e289bd40",
+      "size": 24132
     },
     {
       "path": "cux-v3/tools/cux_prompt_hook.py",
@@ -456,8 +456,8 @@
     },
     {
       "path": "developer-instructions.txt",
-      "sha256": "c7194c95da6cd2a739cdebe1b79321f6549933c77dde20adfd38d28461f68c41",
-      "size": 8581
+      "sha256": "a3bc88e714fea2096108eed2e6d0fddbc623609e5ec290b74bec29a8d833ce05",
+      "size": 8695
     },
     {
       "path": "portable-skills/antigravity-route/SKILL.md",
@@ -591,8 +591,8 @@
     },
     {
       "path": "tests/check-routing-v2.py",
-      "sha256": "163081f509611772ec4e096f0eb5f69117d165ef4271c815d5f37848f4900699",
-      "size": 45369
+      "sha256": "a7f76c14470b6bc78256693876e52170af1961d3d1529f8dd25bddbde8611f98",
+      "size": 45591
     },
     {
       "path": "tests/fixtures/AGENTS.md",
@@ -706,8 +706,8 @@
     },
     {
       "path": "tests/test_cux_packet.py",
-      "sha256": "8885407faccc431809bed9b0c6b81ed51f9f962e0dd0292f6fe809d08a8142a0",
-      "size": 13520
+      "sha256": "93fb365ea296504b0687dba90acf2cddb26fb83ccb62770e85795faff3843bd4",
+      "size": 24740
     },
     {
       "path": "tests/test_cux_prompt_hook.py",

@@ -161,6 +161,7 @@ for effort in ('high', 'xhigh'):
     reviewer = tomllib.loads((root / f'agents/cux_v3_astra_{effort}_release_review.toml').read_text(encoding='utf-8'))
     assert reviewer['model'] == 'gpt-6.3-astra' and reviewer['model_reasoning_effort'] == effort
     assert 'reviewer' in reviewer['developer_instructions']
+    assert '21→22' in reviewer['developer_instructions'] and '32 KiB' in reviewer['developer_instructions']
     assert 'Не меняй файлы' in reviewer['developer_instructions']
     assert 'не запускай агентов' in reviewer['developer_instructions']
 for word in ('defect_id', 'revision', 'не полный', 'двух', 'финальный пункт', 'Astra Max'):
@@ -336,6 +337,7 @@ for effort in ('high', 'xhigh'):
     reviewer = tomllib.loads((root / f'agents/cux_v3_astra_{effort}_release_review.toml').read_text(encoding='utf-8'))
     assert '40 model steps/run' in reviewer['developer_instructions']
     assert 'cumulative read_budget<=20' in reviewer['developer_instructions']
+    assert '21→22' in reviewer['developer_instructions'] and '32 KiB' in reviewer['developer_instructions']
     assert 'Не меняй файлы' in reviewer['developer_instructions']
 for path in profiles:
     if path.name.startswith(('cux_v3_astra_high_', 'cux_v3_astra_xhigh_')):
