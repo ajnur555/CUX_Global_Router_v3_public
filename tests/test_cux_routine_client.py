@@ -917,11 +917,12 @@ class NamedRecipientTests(unittest.TestCase):
         self.request = routine._Transport._request
         self.net = stack.enter_context(patch.object(routine._Transport, "_request", autospec=True))
         self.creation = ctx.root / "CREATION-RECEIPT.json"
-        routine._write_record(self.creation, ctx.receipt)
         def uid():
             return uuid.uuid4().hex
         self.item = item = routine.AssignmentIdentity(uid(), ctx.receipt["project_id"], ctx.actor,
             "device", uid(), uid(), uid(), "coordinator", ctx.created_epoch, True, False, True, None, uid())
+        ctx.receipt["canonical_direction"] = item.direction_id
+        routine._write_record(self.creation, ctx.receipt, idempotent=True)
         self.own = OrdinaryRolesTests.grant_context(item)
         self.native = dict(thread_id=ctx.actor, project_id=item.native_project_id, host_id="local",
                            title=base["successor_title"], created_epoch=ctx.created_epoch)
@@ -953,6 +954,59 @@ class NamedRecipientTests(unittest.TestCase):
                     entry=self.entry, issuer_receipt_sha256=routine._document_hash(self.issued),
                     scopes=self.scopes, canonical_direction=self.ctx.receipt["canonical_direction"])
         return routine.NamedRecipient(**dict(args, **changes))
+
+    def set_profile(self, profile):
+        self.item = replace(self.item, profile=profile)
+        self.old["profile"] = self.staged["profile"] = self.issued["profile"] = profile
+        self.own = OrdinaryRolesTests.grant_context(self.item)
+        self.frames[-1] = (200, self.own)
+        reader = ["records.read", "revisions.read", "attachments.read", "project_audit.read",
+                  "workflow.read", "responsibility.read", "handoffs.read"]
+        contributor = reader + ["own_records.write", "own_records.archive", "own_comments.write",
+            "own_attachments.write", "own_workflow.write", "assigned_records.write", "handoffs.ready",
+            "handoffs.send", "own_publication_request.register"]
+        coordinator = ["records.read", "records.write", "records.archive", "records.restore",
+            "responsibility.read", "handoffs.read", "revisions.read", "comments.write", "attachments.read",
+            "attachments.write", "publication_evidence.write", "project_audit.read", "workflow.read",
+            "workflow.write", "coverage.close", "responsibility.assign", "handoffs.accept", "handoffs.stage",
+            "handoffs.disposition"]
+        self.scopes = coordinator if profile == "coordinator" else reader if profile == "reader" else contributor
+
+    def test_named_profiles_require_exact_server_scopes_and_matching_evidence(self):
+        for profile in ("coordinator", "author", "designer", "security", "reader"):
+            with self.subTest(profile=profile):
+                self.set_profile(profile)
+                client = self.client()
+                self.assertEqual(client._intent["scope_sha256"], routine._document_hash(self.scopes))
+                routine.compare_project_context(self.own, self.item)
+                for bad_scopes in (self.scopes[:-1], self.scopes + ["foreign.permission"],
+                                   self.scopes[:-1] + [self.scopes[0]], list(reversed(self.scopes))):
+                    with self.assertRaises(routine.RoutineError):
+                        self.client(scopes=bad_scopes)
+                other = "security" if profile == "designer" else "designer"
+                for change in (dict(previous=dict(self.old, profile=other)),
+                               dict(staged=dict(self.staged, profile=other)),
+                               dict(entry=dict(self.entry, receipt=dict(self.issued, profile=other))),
+                               dict(identity=replace(self.item, profile=other))):
+                    with self.assertRaises(routine.RoutineError):
+                        self.client(**change)
+                with self.assertRaises(routine.RoutineError):
+                    routine.compare_project_context(dict(self.own, profile=other), self.item)
+        with self.assertRaises(routine.RoutineError):
+            self.client(identity=replace(self.item, profile="unknown"))
+        self.net.assert_not_called()
+
+    def test_named_designer_readback_after_pregrant(self):
+        self.set_profile("designer")
+        self.prepare()
+        self.client().bind_pregrant()
+        self.net.side_effect = self.frames
+        proof = self.client().confirm_once()
+        self.assertEqual(proof["profile"], "designer")
+        self.assertEqual(proof["scopes"], self.scopes)
+        self.net.side_effect = [(200, dict(self.own, profile="security"))]
+        with self.assertRaises(routine.RoutineError):
+            self.client().readback()
 
     def existing_item(self):
         self.staged["project_token_hash"] = routine.RecipientStore(self.ctx, self.item).prepare_verifier()

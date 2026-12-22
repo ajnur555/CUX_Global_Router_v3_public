@@ -456,7 +456,9 @@ def compare_project_context(response: dict, identity: AssignmentIdentity) -> Non
                identity.device_id, identity.direction_id, identity.principal_user_id,
                identity.token_id, identity.profile)
     if (any(type(value) is not str or not value.strip() for value in strings)
-            or identity.profile not in ("author", "reader", "coordinator")
+            or (identity.profile not in ("author", "reader", "coordinator")
+                and not (identity.profile in ("designer", "security") and identity.api_only is True
+                         and _hex_id(identity.issuer_grant_id) and _hex_id(identity.token_id)))
             or type(identity.created_epoch) is not int or not 1 <= identity.created_epoch <= 2**53 - 1
             or type(identity.api_only) is not bool
             or identity.courier_continuity is not (not identity.api_only)
@@ -577,7 +579,8 @@ def _storage_account(identity, purpose, operation=None):
                identity.device_id, identity.direction_id, identity.principal_user_id,
                identity.token_id, identity.profile)
     if (any(type(v) is not str or not v.strip() for v in strings)
-            or identity.profile not in ("author", "reader", "coordinator")
+            or identity.profile not in (("author", "reader", "coordinator", "designer", "security")
+                                        if purpose == "named-bound" else ("author", "reader", "coordinator"))
             or identity.previous_known is not True or type(identity.created_epoch) is not int
             or identity.created_epoch <= 0 or type(identity.api_only) is not bool
             or identity.courier_continuity is not (not identity.api_only)):
@@ -589,7 +592,7 @@ def _storage_account(identity, purpose, operation=None):
         "project_id", "native_project_id", "thread_id", "device_id", "direction_id",
         "principal_user_id", "profile", "api_only", "courier_continuity")}
     if purpose == "named-bound":
-        _named_check(identity.profile == "coordinator" and identity.api_only is True
+        _named_check(identity.api_only is True
                      and _hex_id(identity.issuer_grant_id) and _hex_id(identity.token_id))
         stable.update(token_id=identity.token_id, grant_id=identity.issuer_grant_id,
                       created_epoch=identity.created_epoch)
@@ -1534,13 +1537,23 @@ class RoleSetRecipient(_RoleSetTransfer):
         return dict(result, receipt_sha256=evidence["receipt_sha256"])
 
 
-# APP v4 named coordinator. Server map: project_access.scopes("coordinator").
+# APP v4 named profiles. Server map: project_access.scopes(profile).
 _COORDINATOR_SCOPES = (
     "records.read", "records.write", "records.archive", "records.restore", "responsibility.read",
     "handoffs.read", "revisions.read", "comments.write", "attachments.read", "attachments.write",
     "publication_evidence.write", "project_audit.read", "workflow.read", "workflow.write",
     "coverage.close", "responsibility.assign", "handoffs.accept", "handoffs.stage", "handoffs.disposition",
 )
+_READER_SCOPES = ("records.read", "revisions.read", "attachments.read", "project_audit.read",
+                  "workflow.read", "responsibility.read", "handoffs.read")
+_CONTRIBUTOR_SCOPES = _READER_SCOPES + (
+    "own_records.write", "own_records.archive", "own_comments.write", "own_attachments.write",
+    "own_workflow.write", "assigned_records.write", "handoffs.ready", "handoffs.send",
+    "own_publication_request.register",
+)
+_NAMED_SCOPES = {"coordinator": _COORDINATOR_SCOPES, "author": _CONTRIBUTOR_SCOPES,
+                 "designer": _CONTRIBUTOR_SCOPES, "security": _CONTRIBUTOR_SCOPES,
+                 "reader": _READER_SCOPES}
 
 
 def _named_check(condition):
@@ -1556,6 +1569,9 @@ def _named_equal(document, expected):
 
 def _named_evidence(ctx, identity, native, previous, staged, entry, pin, scopes):
     local = ctx.receipt
+    _named_check(isinstance(identity, AssignmentIdentity) and type(identity.profile) is str
+                 and identity.profile in _NAMED_SCOPES)
+    profile = identity.profile
     op = _uuid(local["operation_id"])
     grant_id, token_id = identity.issuer_grant_id, identity.token_id
     _named_check(all(type(item) is dict for item in (native, previous, staged, entry)))
@@ -1566,7 +1582,7 @@ def _named_evidence(ctx, identity, native, previous, staged, entry, pin, scopes)
     _named_check(all(_hex_id(value) for value in (grant_id, token_id, identity.project_id, identity.direction_id,
                  identity.principal_user_id, previous.get("token_id"), previous.get("succession_id"), request_id))
                  and len({token_id, grant_id, previous["token_id"], previous["succession_id"]}) == 4)
-    _named_check(identity.profile == "coordinator" and identity.api_only is True
+    _named_check(identity.api_only is True and identity.direction_id == local["canonical_direction"]
                  and identity.courier_continuity is False and identity.previous is None
                  and identity.previous_known is True and ctx.role == "successor"
                  and ctx.actor == identity.thread_id == local["successor_thread_id"]
@@ -1580,10 +1596,10 @@ def _named_evidence(ctx, identity, native, previous, staged, entry, pin, scopes)
         source_native = local["native_identity"]
         _named_check(type(source_native) is dict and source_native.get("host_id") == "local"
                      and source_native.get("project_id") == identity.native_project_id)
-    _named_check(type(scopes) in (tuple, list) and tuple(scopes) == _COORDINATOR_SCOPES)
+    _named_check(type(scopes) in (tuple, list) and tuple(scopes) == _NAMED_SCOPES[profile])
     shared = dict(native_project_id=identity.native_project_id, host_id=identity.device_id,
                   direction_id=identity.direction_id, principal_user=identity.principal_user_id,
-                  profile="coordinator")
+                  profile=profile)
     authority = dict(**shared, api_only=True, courier_continuity=False, project_id=identity.project_id)
     source = local["source_thread_id"]
     _named_check(type(previous.get("created_epoch")) is int
@@ -1714,7 +1730,7 @@ class NamedRecipient:
         self._facts = deepcopy((identity, native, previous, staged, entry, issuer_receipt_sha256, scopes))
         self._intent = _named_evidence(self._ctx, *self._facts)
         self._prepared = _guard_path(self._path("pregrant"), missing=True)
-        self._store = RecipientStore(self._ctx, identity, named_bound=self._prepared)
+        self._store = RecipientStore(self._ctx, identity, named_bound=self._prepared or identity.profile != "coordinator")
 
     def _path(self, event):
         return _named_path(self._ctx, event)
@@ -1823,6 +1839,6 @@ class NamedRecipient:
             _named_equal(data["native_binding"], dict(binding, current=1, confirmed=1))
             self._validate()
             result = dict(self._intent, confirmed=True, current=True, profile=identity.profile,
-                          api_only=True, courier_continuity=False, scopes=list(_COORDINATOR_SCOPES))
+                          api_only=True, courier_continuity=False, scopes=list(_NAMED_SCOPES[identity.profile]))
             _write_record(self._path("verified"), result, idempotent=True)
             return result

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-22T13:54:37+03:00",
+  "generated_at": "2026-12-22T12:39:21+00:00",
   "source_root": "portable-project-relative",
   "files": [
     {
@@ -396,8 +396,8 @@
     },
     {
       "path": "cux-v3/tools/cux_routine_client.py",
-      "sha256": "90136f1aa417acd7a69010112aac63ec337f7cfa93b0f9df9d8056b4f9af9359",
-      "size": 95343
+      "sha256": "36c1ee4a52c1a532adcd02d9f74a35210a2603c51856fc2a0df10ae258e072ba",
+      "size": 96517
     },
     {
       "path": "cux-v3/tools/cux_runner.py",
@@ -721,8 +721,8 @@
     },
     {
       "path": "tests/test_cux_routine_client.py",
-      "sha256": "42c67738e51fd0b9568eb74919b08565f529fcf2b41b28c888068f387f115e31",
-      "size": 78509
+      "sha256": "1ecbe7f653edbae23a438b8fd0999b8fa96bbcf80d9316edcec1a45fdd3e27eb",
+      "size": 82027
     },
     {
       "path": "tests/test_cux_runner.py",
