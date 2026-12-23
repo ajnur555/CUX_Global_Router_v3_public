@@ -218,6 +218,11 @@ assert efficiency['reuse_requires_exact_source_environment_sha256'] is True
 assert efficiency['reuse_provider_mutation_fail_closed'] is True
 assert efficiency['reuse_disabled_for_publisher_capability'] is True
 assert efficiency['reuse_never_on_final_release'] is True
+efficiency_policy = (root / 'cux-v3/policies/EFFICIENCY.md').read_text(encoding='utf-8')
+assert 'Main подтверждает связь родителя с точным `agent_thread_id` по собственному `SubAgentActivity` или записи native spawn.' in efficiency_policy
+assert 'Через `read_thread(threadId=agent_thread_id, includeTurns=false)` сверяет `thread.id`, `thread.model` и `thread.reasoningEffort`.' in efficiency_policy
+assert 'session_meta.id' in efficiency_policy and 'cumulative usage' in efficiency_policy
+assert 'lower-bound/unknown' in efficiency_policy
 assert 'luna_high_xhigh_code_preapproved' not in efficiency
 assert registry['adaptive_routing']['coding_fallback'] == luna['name']
 luna_route = registry['routing_policy']['luna_coding']
@@ -597,7 +602,7 @@ lifecycle_rules = (
         'разрыв цепочки', 'major', 'совместимость установленного сервера',
     )),
     ('Meta-Plumbing Stop-Valve.', (
-        'META_SPIRAL_STOP', 'третий патч за 7 дней', '450 шагов',
+        'META_SPIRAL_STOP', 'третий патч за 7 дней', '585 шагов',
         'без закрытия продуктовой задачи', 'независимо от смены владельца',
         'таблицу', 'единым выпуском',
     )),

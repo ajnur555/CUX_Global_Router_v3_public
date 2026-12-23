@@ -108,7 +108,7 @@ class DarwinStorageTests(unittest.TestCase):
     def test_latch_persists_and_unsafe_state_blocks(self):
         path = mac.root('rotation', create=True) / (SOURCE + '.json')
         state = {'session_id': SOURCE}
-        rotation._latch_reasons(path, SOURCE, state, ['modelsteps>=450'])
+        rotation._latch_reasons(path, SOURCE, state, ['modelsteps>=585'])
         self.assertTrue(rotation._load_state(path, SOURCE)['sticky_rotation_required'])
         path.with_suffix('.sticky.json').chmod(0o644)
         with patch.dict(os.environ, {'CODEX_THREAD_ID': SOURCE}):
@@ -173,7 +173,7 @@ class DarwinStorageTests(unittest.TestCase):
     def test_invalid_and_incomplete_sticky_records_block(self):
         path = mac.root('rotation', create=True) / (SOURCE + '.json')
         good = {'session_id': SOURCE, 'sticky_rotation_required': True,
-                'sticky_reasons': ['modelsteps>=450']}
+                'sticky_reasons': ['modelsteps>=585']}
         for bad in ({'session_id': SOURCE}, {**good, 'sticky_rotation_required': 'true'},
                     {**good, 'sticky_reasons': [4]}, {**good, 'session_id': SUCCESSOR}):
             path.write_text(json.dumps(good), encoding='utf-8')
@@ -222,7 +222,7 @@ class DarwinStorageTests(unittest.TestCase):
         with session.open('ab') as stream:
             stream.truncate(rotation.FILE_LIMIT)
         state_path = mac.root('rotation', create=True) / (SOURCE + '.json')
-        rotation._latch_reasons(state_path, SOURCE, {'session_id': SOURCE}, ['modelsteps>=450'])
+        rotation._latch_reasons(state_path, SOURCE, {'session_id': SOURCE}, ['modelsteps>=585'])
         lock = state_path.with_suffix('.lock')
         lock.write_text('other', encoding='ascii')
         lock.chmod(0o600)
@@ -230,14 +230,14 @@ class DarwinStorageTests(unittest.TestCase):
         result = rotation.inspect_rotation({'session': {'file': str(session)}}, env)
         self.assertTrue(result['rotation_pending'])
         self.assertTrue(result['rotation_required'])
-        self.assertEqual(set(result['rotation']['reasons']), {'modelsteps>=450', 'session_file_bytes>=500MiB'})
+        self.assertEqual(set(result['rotation']['reasons']), {'modelsteps>=585', 'session_file_bytes>=650MiB'})
         lock.unlink()
         session.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': SOURCE}}) + '\n' +
                            json.dumps({'type': 'event_msg', 'payload': {'type': 'token_count', 'info':
-                           {'last_token_usage': {'input_tokens': 500000}}}}) + '\n')
+                           {'last_token_usage': {'input_tokens': 650000}}}}) + '\n')
         with patch.object(rotation, '_atomic_state', side_effect=OSError('write failed')):
             result = rotation.inspect_rotation({'session': {'file': str(session)}}, env)
         self.assertTrue(result['rotation_pending'])
         self.assertTrue(result['rotation_required'])
-        self.assertIn('latest_step_input_tokens>=500000', result['rotation']['reasons'])
-        self.assertIn('modelsteps>=450', result['rotation']['reasons'])
+        self.assertIn('latest_step_input_tokens>=650000', result['rotation']['reasons'])
+        self.assertIn('modelsteps>=585', result['rotation']['reasons'])

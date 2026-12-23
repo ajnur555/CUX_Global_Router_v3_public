@@ -19,9 +19,9 @@ if __name__ == "__main__":
 
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _KNOWN_REASONS = {
-    "latest_step_input_tokens>=500000",
-    "session_file_bytes>=500MiB",
-    "modelsteps>=450",
+    "latest_step_input_tokens>=650000",
+    "session_file_bytes>=650MiB",
+    "modelsteps>=585",
 }
 _MAX_EVENT_BYTES = 4 * 1024 * 1024
 _SUBAGENT_FIELDS = ("agent_id", "agent_type", "agent_transcript_path", "parent_session_id")
@@ -342,21 +342,23 @@ def _status_record(result: dict, diagnostic: Optional[str], source_id: str) -> d
     else:
         status = "pending"
     reasons, unknown_reason = _reason_codes(result)
-    can_read_stage = (status != "clear" and isinstance(source_id, str)
+    can_read_stage = (isinstance(source_id, str)
                       and bool(_UUID.fullmatch(source_id))
                       and coverage.get("session_identity") == "verified")
     stage = _read_stage(source_id) if can_read_stage else {
         "stage": "not_checked",
-        "stage_reason": "rotation_not_required" if status == "clear" else "session_identity_unverified",
+        "stage_reason": "session_identity_unverified",
         "stage_attempt": None,
     }
+    if status == "clear" and stage["stage"] != "not_recorded":
+        status = "pending"
     if status == "required" and stage["stage"] == "not_recorded":
         stage["next_step"] = "complete_drain_then_prepare_and_create"
     diagnostic_code = diagnostic
     if diagnostic_code is None and unknown_reason:
         diagnostic_code = "unknown_rotation_reason"
     if diagnostic_code is None and status == "pending":
-        diagnostic_code = "rotation_coverage_incomplete"
+        diagnostic_code = "rotation_operation_recorded_or_unverified" if complete else "rotation_coverage_incomplete"
     safe_coverage = {
         "session_identity": coverage.get("session_identity") if isinstance(coverage.get("session_identity"), str) else "unknown",
         "usage_scan": coverage.get("usage_scan") if isinstance(coverage.get("usage_scan"), str) else "unknown",
@@ -380,7 +382,7 @@ def _status_record(result: dict, diagnostic: Optional[str], source_id: str) -> d
                              if stage.get("next_step") else
                              ("При действующем постоянном согласии на тот же проект и scope main после "
                               "штатных проверок выполняет ротацию без новой фразы человека."))
-                            if status == "required" else None,
+                            if status == "required" or (status == "pending" and stage.get("next_step")) else None,
         **stage,
         "signal_only": True,
         "consent_check_performed": False,
@@ -463,6 +465,8 @@ def _hook_output(record: dict) -> dict:
         pieces.append("advisory_only; standing_consent_does_not_bypass_gates; no_native_action")
     else:
         pieces.append("do_not_assume_clear_or_admit_new_work_until_main_verifies")
+        if record.get("main_instruction"):
+            pieces.append(record["main_instruction"])
     return {"hookSpecificOutput": {
         "hookEventName": "UserPromptSubmit",
         "additionalContext": "; ".join(pieces),

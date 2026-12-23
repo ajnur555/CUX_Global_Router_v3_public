@@ -11,6 +11,7 @@ import cux_prompt_hook
 
 
 SESSION_ID = "01234567-89ab-cdef-0123-456789abcdef"
+NO_RECEIPT = {"stage": "not_recorded", "stage_reason": "no_receipt", "stage_attempt": None}
 
 
 def sensor_result(*, required=False, scan="complete", identity="verified", known=3,
@@ -50,7 +51,8 @@ class PromptHookTests(unittest.TestCase):
         request = {"session": {"id": SESSION_ID, "file": transcript}}
         environment = {"CODEX_THREAD_ID": SESSION_ID, "CODEX_HOME": "/trusted/CODEX_HOME"}
         with patch.object(cux_prompt_hook, "_inspect_once",
-                          return_value=(sensor_result(), None)) as inspect:
+                          return_value=(sensor_result(), None)) as inspect, \
+                patch.object(cux_prompt_hook, "_read_stage", return_value=NO_RECEIPT):
             record = cux_prompt_hook._run_for_session(SESSION_ID, transcript, environ=environment)
         inspect.assert_called_once_with(request, environment)
         self.assertEqual(record["status"], "clear")
@@ -91,7 +93,7 @@ class PromptHookTests(unittest.TestCase):
 
     def test_threshold_reasons_are_preserved_and_status_is_advisory(self):
         result = sensor_result(required=True, scan="lower_bound", known=2, overall="partial",
-                               reasons=["modelsteps>=450"])
+                               reasons=["modelsteps>=585"])
         stage = {"stage": "prepared_no_create", "stage_reason": "creation_attempt_zero",
                  "stage_attempt": 0, "drain_status": "rotation_pending",
                  "drain_reason_code": "pending_reason_not_recorded",
@@ -103,7 +105,7 @@ class PromptHookTests(unittest.TestCase):
         with patch.object(cux_prompt_hook, "_read_stage", return_value=stage):
             record = cux_prompt_hook._status_record(result, None, SESSION_ID)
         self.assertEqual(record["status"], "required")
-        self.assertEqual(record["reasons"], ["modelsteps>=450"])
+        self.assertEqual(record["reasons"], ["modelsteps>=585"])
         self.assertTrue(record["signal_only"])
         self.assertFalse(record["native_action"])
         context = cux_prompt_hook._hook_output(record)["hookSpecificOutput"]["additionalContext"]
@@ -117,7 +119,7 @@ class PromptHookTests(unittest.TestCase):
         self.assertNotIn("drain_status=complete", context)
 
     def test_required_without_receipt_directs_main_to_execute_after_gates(self):
-        result = sensor_result(required=True, reasons=["modelsteps>=450"])
+        result = sensor_result(required=True, reasons=["modelsteps>=585"])
         with patch.object(cux_prompt_hook, "_read_stage", return_value={
             "stage": "not_recorded", "stage_reason": "no_receipt", "stage_attempt": None,
         }):
@@ -160,6 +162,7 @@ class PromptHookTests(unittest.TestCase):
         with patch.object(cux_prompt_hook.sys, "stdin", stdin), \
                 patch.object(cux_prompt_hook.sys, "stdout", stdout), \
                 patch.dict(cux_prompt_hook.os.environ, {"CODEX_THREAD_ID": SESSION_ID}, clear=True), \
+                patch.object(cux_prompt_hook, "_read_stage", return_value=NO_RECEIPT), \
                 patch.object(cux_prompt_hook, "_run_for_session",
                              return_value=cux_prompt_hook._status_record(sensor_result(), None, SESSION_ID)):
             self.assertEqual(cux_prompt_hook.run_hook(), 0)
@@ -172,6 +175,7 @@ class PromptHookTests(unittest.TestCase):
         stdout = io.StringIO()
         with patch.dict(cux_prompt_hook.os.environ, {"CODEX_THREAD_ID": SESSION_ID}, clear=True), \
                 patch.object(cux_prompt_hook.sys, "stdout", stdout), \
+                patch.object(cux_prompt_hook, "_read_stage", return_value=NO_RECEIPT), \
                 patch.object(cux_prompt_hook, "_run_for_session",
                              return_value=cux_prompt_hook._status_record(sensor_result(), None, SESSION_ID)):
             self.assertEqual(cux_prompt_hook.main(["--status"]), 0)
@@ -277,6 +281,68 @@ class LifecycleStageTests(unittest.TestCase):
         attempt["origin"] = "rpc"
         attempt["creation_attempt"] = 2
         self.assertEqual(self.analyze(receipt)["stage"], "created_wait_release")
+
+    def test_old_threshold_operation_is_visible_below_new_bounds(self):
+        result = sensor_result()
+        result["rotation"]["metrics"].update(modelsteps=450, latest_step_input_tokens=500000,
+                                             session_file_bytes=524288000)
+        receipt = self.terminal()
+        receipt.update(state="created", successor_thread_id=self.target)
+        receipt["creation_attempts"][-1].update(result="created", successor_thread_id=self.target)
+        cases = ((False, False, "created_wait_release", "release_existing_successor_ownership"),
+                 (True, False, "ownership_released", "bootstrap_successor_and_accept_ownership"),
+                 (True, True, "successor_accepted", "finish_source_archive_and_navigation"))
+        for released, accepted, expected_stage, next_step in cases:
+            with self.subTest(stage=expected_stage), \
+                    patch.object(self.handoff, "_ownership_released", return_value=released), \
+                    patch.object(self.handoff, "_successor_accepted", return_value=accepted):
+                stage = self.analyze(receipt)
+                with patch.object(cux_prompt_hook, "_read_stage", return_value=stage):
+                    record = cux_prompt_hook._status_record(result, None, SESSION_ID)
+                self.assertEqual(record["stage"], expected_stage)
+                self.assertEqual(record["next_step"], next_step)
+                self.assertEqual(record["status"], "pending")
+                self.assertFalse(record["rotation_required"])
+                self.assertTrue(record["rotation_pending"])
+                self.assertEqual(record["reasons"], [])
+                context = cux_prompt_hook._hook_output(record)["hookSpecificOutput"]["additionalContext"]
+                self.assertEqual(context, "; ".join([
+                    "CUX_ROTATION_STATUS=pending", "reasons=none", "stage=" + expected_stage,
+                    "stage_reason=" + stage["stage_reason"], "next_step=" + next_step,
+                    "creation_attempt=1", "diagnostic=rotation_operation_recorded_or_unverified",
+                    "metrics=latest_step_input_tokens:500000,session_file_bytes:524288000,modelsteps:450",
+                    "do_not_assume_clear_or_admit_new_work_until_main_verifies", record["main_instruction"]]))
+                self.assertNotIn("complete_drain_then_prepare_and_create", context)
+
+    def test_below_threshold_no_receipt_clear_unknown_or_tail_pending(self):
+        with patch.object(cux_prompt_hook, "_read_stage", return_value=NO_RECEIPT):
+            record = cux_prompt_hook._status_record(sensor_result(), None, SESSION_ID)
+        self.assertEqual(record["status"], "clear")
+        self.assertFalse(record["rotation_pending"])
+        for stage in ({"stage": "unknown", "stage_reason": "incomplete_receipt_pair", "stage_attempt": None},
+                      {"stage": "unknown", "stage_reason": "receipt_unreadable", "stage_attempt": None},
+                      {"stage": "source_archived", "stage_reason": "lifecycle_tail_recorded", "stage_attempt": 1},
+                      {"stage": "source_navigated", "stage_reason": "lifecycle_tail_recorded", "stage_attempt": 1}):
+            with self.subTest(stage=stage), patch.object(cux_prompt_hook, "_read_stage", return_value=stage):
+                record = cux_prompt_hook._status_record(sensor_result(), None, SESSION_ID)
+                self.assertEqual(record["status"], "pending")
+                self.assertNotIn("next_step", record)
+                self.assertIn("do_not_assume_clear_or_admit_new_work", str(cux_prompt_hook._hook_output(record)))
+        with patch.object(cux_prompt_hook, "_read_stage") as read_stage:
+            record = cux_prompt_hook._status_record(sensor_result(identity="unknown"), None, SESSION_ID)
+        read_stage.assert_not_called()
+        self.assertEqual(record["status"], "pending")
+
+    def test_prepared_operation_below_new_bounds_keeps_drain_step(self):
+        receipt = {"schema_version": 2, "source_thread_id": SESSION_ID, "state": "prepared",
+                   "creation_attempt": 0, "creation_attempts": [],
+                   "drain_snapshot": {"drain_status": "complete"}}
+        stage = self.analyze(receipt)
+        with patch.object(cux_prompt_hook, "_read_stage", return_value=stage):
+            record = cux_prompt_hook._status_record(sensor_result(), None, SESSION_ID)
+        self.assertEqual(record["status"], "pending")
+        self.assertEqual(record["next_step"], "reconfirm_drain_then_mark_pending_creation")
+        self.assertIn("do_not_assume_clear_or_admit_new_work", str(cux_prompt_hook._hook_output(record)))
 
 
 if __name__ == "__main__":

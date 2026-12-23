@@ -23,9 +23,9 @@ if sys.flags.isolated:
 from cux_artifacts import ArtifactPathError, validate_artifact_path
 from cux_usage_json import USAGE_FIELDS as _USAGE_FIELDS, UsageJSON
 
-INPUT_LIMIT = 500_000
-FILE_LIMIT = 500 * 1024 * 1024
-STEP_LIMIT = 450
+INPUT_LIMIT = 650_000
+FILE_LIMIT = 650 * 1024 * 1024
+STEP_LIMIT = 585
 SCAN_BUDGET = 1024 * 1024
 LINE_LIMIT = 256 * 1024
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -34,6 +34,9 @@ _OBSOLETE_ROTATION_REASONS = {
     "session_file_bytes>=50MiB",
     "latest_step_input_tokens>=260000",
     "session_file_bytes>=300MiB",
+    "latest_step_input_tokens>=500000",
+    "session_file_bytes>=500MiB",
+    "modelsteps>=450",
 }
 
 
@@ -141,32 +144,16 @@ def _load_state(path, sid):
             data["last_usage_signature"] = tuple(data["last_usage_signature"])
         return data
     try:
-        if sys.platform == "darwin":
-            import cux_macos_fs as mac
-            mac.child("rotation", path, file=True)
-            data = json.loads(mac.read_file("rotation", path, 1024 * 1024).decode("utf-8"))
-        else:
-            data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        if sys.platform == "darwin" and os.path.lexists(path):
-            raise OSError("unsafe or corrupt rotation state")
         data = {}
     if not isinstance(data, dict) or data.get("session_id") != sid:
-        if sys.platform == "darwin" and os.path.lexists(path):
-            raise OSError("invalid rotation state identity")
         data = {}
     data = _normalize_sticky_state(data)
     # Sticky threshold reasons have a separate tiny record, so a damaged or
     # truncated scan checkpoint cannot clear an already-issued rotation flag.
     try:
-        if sys.platform == "darwin":
-            sticky_path = path.with_suffix(".sticky.json")
-            mac.child("rotation", sticky_path, file=True)
-            sticky = json.loads(mac.read_file("rotation", sticky_path, 1024 * 1024).decode("utf-8"))
-            if not isinstance(sticky, dict) or sticky.get("session_id") != sid:
-                raise OSError("invalid sticky state identity")
-        else:
-            sticky = json.loads(path.with_suffix(".sticky.json").read_text(encoding="utf-8"))
+        sticky = json.loads(path.with_suffix(".sticky.json").read_text(encoding="utf-8"))
         if isinstance(sticky, dict) and sticky.get("session_id") == sid:
             for key, value in sticky.items():
                 if key not in {"session_id", "sticky_rotation_required", "sticky_reasons"}:
@@ -177,8 +164,6 @@ def _load_state(path, sid):
             if isinstance(signature, list):
                 data["last_usage_signature"] = tuple(signature)
     except (OSError, json.JSONDecodeError):
-        if sys.platform == "darwin" and os.path.lexists(path.with_suffix(".sticky.json")):
-            raise OSError("unsafe or corrupt sticky rotation state")
         pass
     return _normalize_sticky_state(data)
 
@@ -445,6 +430,7 @@ def _scan_usage(path, sid, state_path, state):
             return metrics, coverage, state
         coverage["usage_scan"] = "concurrent_scan_skipped"
         return metrics, coverage, state
+    capped_input_state = None
     try:
         # The caller's snapshot may predate a concurrent threshold latch. Reload
         # while holding the lock and preserve sticky state from both snapshots.
@@ -490,9 +476,17 @@ def _scan_usage(path, sid, state_path, state):
         old_sequence = _usage_sequence(state.get("resync_sequence"))
         if not _nonnegative_int(floor):
             floor = 0
+        # v3.5.21 stored at most 450 signatures, even when its step count
+        # continued to advance. Recount once while the original checkpoint is
+        # still available, so later replacement can use the complete history.
+        capped_prefix = (sequence if same_file and checkpoint_ok and offset
+                         and isinstance(checkpoint_hash, str)
+                         and len(sequence) == 450 and 450 < steps < STEP_LIMIT
+                         and not (target or floor or old_sequence or legacy)
+                         else None)
         replay_offset = None
         lost_position = False
-        if changed or legacy:
+        if changed or legacy or capped_prefix is not None:
             if offset or steps:
                 # Only a recount at the saved byte position can confirm a copy.
                 # A signature can recur earlier in the very same history.
@@ -505,10 +499,13 @@ def _scan_usage(path, sid, state_path, state):
                 if not old_sequence and len(sequence) == steps:
                     old_sequence = sequence
             if steps >= STEP_LIMIT:
-                _merge_sticky(state, {"sticky_reasons": ["modelsteps>=450"]})
+                _merge_sticky(state, {"sticky_reasons": ["modelsteps>=585"]})
             old_input = state.get("latest_step_input_tokens")
             if _nonnegative_int(old_input) and old_input >= INPUT_LIMIT:
-                _merge_sticky(state, {"sticky_reasons": ["latest_step_input_tokens>=500000"]})
+                if capped_prefix is not None:
+                    capped_input_state = state.copy()
+                else:
+                    _merge_sticky(state, {"sticky_reasons": ["latest_step_input_tokens>=650000"]})
             offset = steps = 0
             previous = None
             sequence = []
@@ -578,14 +575,15 @@ def _scan_usage(path, sid, state_path, state):
                     if signature is not None:
                         if signature != previous:
                             steps += 1
-                            if len(sequence) < STEP_LIMIT:
+                            if len(sequence) == steps - 1 and len(sequence) < STEP_LIMIT:
                                 sequence.append(signature)
                         previous = signature
                 if replay_offset is not None and end >= replay_offset:
                     # The old scanner could checkpoint inside a discarded line
                     # and miss usage records. The new count may then be higher.
                     if ((skipped and steps >= floor and (discard_partial or end == replay_offset)) or
-                            (complete and end == replay_offset and steps == floor and previous == target)):
+                            (complete and end == replay_offset and steps == floor and previous == target
+                             and (capped_prefix is None or sequence[:450] == capped_prefix))):
                         lost_position = False
                         floor = 0
                         target = None
@@ -594,6 +592,8 @@ def _scan_usage(path, sid, state_path, state):
                 if not complete:
                     break
                 offset = end
+        if capped_input_state is not None and lost_position:
+            _merge_sticky(state, {"sticky_reasons": ["latest_step_input_tokens>=650000"]})
         incomplete = incomplete or lost_position
         state.update(offset=offset, steps=steps, last_usage_signature=previous,
                      latest_step_input_tokens=latest, usage_incomplete=incomplete,
@@ -604,11 +604,13 @@ def _scan_usage(path, sid, state_path, state):
             stream.seek(checkpoint_start)
             state["checkpoint_hash"] = hashlib.sha256(stream.read(offset - checkpoint_start)).hexdigest()
         metrics["latest_step_input_tokens"] = visible_latest
-        current_sequence = sequence + ([signature] if tail_step and len(sequence) < STEP_LIMIT else [])
+        current_sequence = sequence + ([signature] if tail_step and len(sequence) == steps
+                                       and len(sequence) < STEP_LIMIT else [])
         metrics["modelsteps"] = max(steps + tail_step, floor + _replay_extra(old_sequence, current_sequence))
         if tail_step and metrics["modelsteps"] >= STEP_LIMIT:
-            _merge_sticky(state, {"sticky_reasons": ["modelsteps>=450"]})
+            _merge_sticky(state, {"sticky_reasons": ["modelsteps>=585"]})
         _atomic_state(state_path, state)
+        capped_input_state = None
         sticky_backup = {"session_id": sid,
                          "sticky_rotation_required": state.get("sticky_rotation_required") is True,
                          "sticky_reasons": state.get("sticky_reasons", []),
@@ -632,6 +634,10 @@ def _scan_usage(path, sid, state_path, state):
         coverage["scanned_bytes"] = scan_bytes
         return metrics, coverage, state
     except OSError as exc:
+        if capped_input_state is not None:
+            state = capped_input_state
+            if lost_position:
+                _merge_sticky(state, {"sticky_reasons": ["latest_step_input_tokens>=650000"]})
         if _private_fs(state_path) is not None:
             coverage["state_error"] = str(exc)
             coverage["usage_scan"] = "read_or_state_error"
@@ -742,11 +748,11 @@ def _inspect_rotation(request=None, environ=None):
             coverage["session_identity"] = error
     reasons = []
     if metrics["latest_step_input_tokens"] is not None and metrics["latest_step_input_tokens"] >= INPUT_LIMIT:
-        reasons.append("latest_step_input_tokens>=500000")
+        reasons.append("latest_step_input_tokens>=650000")
     if metrics["session_file_bytes"] is not None and metrics["session_file_bytes"] >= FILE_LIMIT:
-        reasons.append("session_file_bytes>=500MiB")
+        reasons.append("session_file_bytes>=650MiB")
     if metrics["modelsteps"] is not None and metrics["modelsteps"] >= STEP_LIMIT:
-        reasons.append("modelsteps>=450")
+        reasons.append("modelsteps>=585")
     if state_path is not None and coverage["session_identity"] == "verified" and "state_error" not in coverage:
         try:
             state = _latch_reasons(state_path, sid, state, reasons)
@@ -785,9 +791,9 @@ def inspect_rotation(request=None, environ=None):
         steps = steps if _nonnegative_int(steps) else None
         reasons = []
         if inputs is not None and inputs >= INPUT_LIMIT:
-            reasons.append("latest_step_input_tokens>=500000")
+            reasons.append("latest_step_input_tokens>=650000")
         if steps is not None and steps >= STEP_LIMIT:
-            reasons.append("modelsteps>=450")
+            reasons.append("modelsteps>=585")
         return {"rotation_required": True if reasons else None, "rotation_pending": True,
                 "rotation": {"metrics": {"latest_step_input_tokens": inputs,
                 "session_file_bytes": None, "modelsteps": steps}, "reasons": reasons,
