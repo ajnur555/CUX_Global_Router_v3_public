@@ -395,6 +395,101 @@ class ZoneTests(unittest.TestCase):
         target["cux-zones.json"] = json.dumps(candidate).encode() + b"\n" * 801
         self.assertIn("CLEAN_LOC", self.codes(self.check_zones(target, allow_zones_edit=True)))
 
+    def test_protected_map_structural_loc(self):
+        policy = json.loads(self.base["cux-zones.json"])
+        policy["zones"]["orders"]["clean_zone"].append("cux-zones.json")
+        self.base["cux-zones.json"] = json.dumps(policy).encode()
+        large_map = json.dumps(policy).encode() + b"\n" * 801
+        target = {**self.base, "cux-zones.json": large_map}
+        authorization = {"allow_zones_edit": True, "approval_ref": "approved decision"}
+        for stage in ("pre-install", "release"):
+            with self.subTest(stage=stage):
+                result = self.check_zones(target, stage, **authorization)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["zone_scope"]["protected_map_loc"]["target"],
+                                 self.zones.text_lines(large_map))
+                self.assertTrue(result["zone_scope"]["protected_map_loc"]["structural_checks"])
+                for card in ({"allow_zones_edit": False, "approval_ref": "approved"},
+                             {"allow_zones_edit": True},
+                             {"allow_zones_edit": True, "approval_ref": "  "}):
+                    result = self.check_zones(target, stage, **card)
+                    self.assertIn("CLEAN_LOC", self.codes(result))
+                    self.assertFalse(result["zone_scope"]["protected_map_loc"]["structural_checks"])
+                mixed = {**target, "orders/a.py": b"pass\n" * 801}
+                result = self.check_zones(mixed, stage, **authorization)
+                loc_paths = {i["message"].split(":", 1)[0]
+                             for i in result["errors"] if i["code"] == "CLEAN_LOC"}
+                self.assertEqual(loc_paths, {"cux-zones.json", "orders/a.py"})
+                for defect, code in (("gap", "UNMAPPED_PATH"), ("overlap", "AMBIGUOUS_ZONE")):
+                    invalid = json.loads(large_map)
+                    if defect == "gap":
+                        invalid["zones"]["orders"]["clean_zone"].remove("orders/**")
+                    else:
+                        invalid["zones"]["billing"]["clean_zone"].append("orders/a.py")
+                    result = self.check_zones({**target, "cux-zones.json": json.dumps(invalid).encode() + b"\n" * 801},
+                                              stage, **authorization)
+                    self.assertTrue({code, "CLEAN_LOC"} <= self.codes(result))
+                warn = {**policy, "mode": "warn"}
+                result = self.check_zones({**target, "cux-zones.json": json.dumps(warn).encode() + b"\n" * 801},
+                                          stage, **authorization)
+                self.assertIn("CLEAN_LOC", self.codes(result))
+
+    def test_protected_map_owner_stream(self):
+        root = "cux-zones.json"
+        authorization = {"allow_zones_edit": True, "approval_ref": "approved decision"}
+        policy = json.loads(self.base[root])
+        policy["zones"]["orders"]["clean_zone"].append(root)
+        policy["zones"]["orders"]["streams"] = ["A"]
+        self.base[root] = json.dumps(policy).encode()
+        # A change to the target owner's streams must not override the base owner.
+        candidate = json.loads(self.base[root])
+        candidate["zones"]["orders"]["streams"] = ["B"]
+        target = {**self.base, root: json.dumps(candidate).encode() + b"\n" * 801}
+        for stage in ("pre-install", "release"):
+            for stream, allowed in (("A", True), ("B", False), (None, False), ("invalid", False)):
+                with self.subTest(stage=stage, stream=stream):
+                    result = self.check_zones(target, stage, stream=stream, **authorization)
+                    self.assertEqual(result["zone_scope"]["protected_map_loc"]["structural_checks"], allowed)
+                    self.assertEqual("CLEAN_LOC" in self.codes(result), not allowed)
+
+            # An unowned base root uses the uniquely assigned target owner.
+            unowned = json.loads(self.base[root])
+            unowned["zones"]["orders"]["clean_zone"].remove(root)
+            self.base[root] = json.dumps(unowned).encode()
+            for stream, allowed in (("B", True), ("A", False)):
+                with self.subTest(stage=stage, fallback_stream=stream):
+                    result = self.check_zones(target, stage, stream=stream, **authorization)
+                    self.assertEqual(result["zone_scope"]["protected_map_loc"]["structural_checks"], allowed)
+                    self.assertEqual("CLEAN_LOC" in self.codes(result), not allowed)
+            self.base[root] = json.dumps(policy).encode()
+
+    def test_protected_map_root_owner_transitions(self):
+        root = "cux-zones.json"
+        authorization = {"allow_zones_edit": True, "approval_ref": "approved decision"}
+        clean = json.loads(self.base[root])
+        clean["zones"]["orders"]["clean_zone"].append(root)
+        frozen = json.loads(json.dumps(clean))
+        frozen["zones"]["orders"]["clean_zone"].remove(root)
+        frozen["zones"]["orders"]["legacy_freeze"].append(root)
+        unowned = json.loads(json.dumps(clean))
+        unowned["zones"]["orders"]["clean_zone"].remove(root)
+        for stage in ("pre-install", "release"):
+            for before, after in ((clean, frozen), (frozen, clean), (clean, unowned)):
+                with self.subTest(stage=stage, before=before, after=after):
+                    self.base[root] = json.dumps(before).encode()
+                    target = {**self.base, root: json.dumps(after).encode() + b"\n" * 801}
+                    result = self.check_zones(target, stage, **authorization)
+                    self.assertFalse(result["zone_scope"]["protected_map_loc"]["structural_checks"])
+                    self.assertTrue(any(i["code"] == "CLEAN_LOC" and i["message"].startswith(root + ":")
+                                        for i in result["errors"]))
+            self.base[root] = json.dumps(clean).encode()
+            with self.assertRaises(ValueError):
+                self.check_zones({**self.base, root: b'{"mode":"enforce","zones":{}}'}, stage, **authorization)
+            nested = "orders/cux-zones.json"
+            result = self.check_zones({**self.base, nested: b"{}\n" * 801}, stage, **authorization)
+            self.assertTrue(any(i["code"] == "CLEAN_LOC" and i["message"].startswith(nested + ":")
+                                for i in result["errors"]))
+
     def test_text_limits_and_frozen_paths(self):
         lines = lambda n: b"pass\n" * n
         for path, count, expected in (("orders/new.py", 800, set()),

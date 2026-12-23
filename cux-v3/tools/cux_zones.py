@@ -251,6 +251,30 @@ def check_zones(card, stage, before, after, files, graph, cycles=None):
     coverage(set(after), target_config["zones"])
     for code, message in sorted(coverage_issues):
         report(code, message)
+    root_owners = owners(name)
+    root_policy = zones
+    if not root_owners and map_repair:
+        root_policy = target_config["zones"]
+        root_owners = owners(name, root_policy)
+    stream = card.get("stream")
+    root_stream_allowed = (len(root_owners) == 1 and stream in ("A", "B", "C", "D", "E")
+                           and ("streams" not in root_policy[root_owners[0][0]]
+                                or stream in root_policy[root_owners[0][0]]["streams"]))
+    # The caller verifies the referenced approval. Only an in-place, map-only
+    # edit with complete target coverage can use structural checks for LOC.
+    protected_map_edit = (
+        config_only and approved and root_stream_allowed and mode == target_config["mode"] == "enforce"
+        and len(files) == 1 and files[0]["old"] == files[0]["new"] == name
+        and before.get(name) is not None and after.get(name) is not None
+        and before[name] != after[name] and not coverage_issues
+        and len(owners(name, target_config["zones"])) == 1
+        and owners(name, target_config["zones"])[0][1] == "clean_zone"
+        and all(kind != "legacy_freeze" for _, kind in owners(name))
+    )
+    if name in changed:
+        scope["protected_map_loc"] = {"base": text_lines(before.get(name)),
+                                      "target": text_lines(after.get(name)),
+                                      "structural_checks": protected_map_edit}
     touched_owners = set()
     for path in sorted(changed):
         if path == name:
@@ -279,7 +303,7 @@ def check_zones(card, stage, before, after, files, graph, cycles=None):
                      any(kind == "clean_zone" for _, kind in owners(new_path, target_config["zones"])) or
                      (lock_file(new_path) and old_path and
                       any(kind == "clean_zone" for _, kind in owners(old_path))))
-            if not generated_lock and clean and new > 800:
+            if not generated_lock and clean and new > 800 and not (protected_map_edit and new_path == name):
                 report("CLEAN_LOC", f"{new_path}: {new} > 800")
             if new_path == name or generated_lock:
                 continue
