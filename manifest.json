@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-23T15:59:00+03:00",
+  "generated_at": "2026-12-23T16:38:38+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {"path": ".gitattributes", "sha256": "705fd4d6451a31d36b3df7de96f83f30ac976c9b4a6d1e51671d8e2f33e2d0da", "size": 8},
@@ -52,8 +52,8 @@
     {"path": "cux-v3/policies/MULTI_MACHINE.md", "sha256": "dcd7909ad153741613fc084c07db05fdfe5a89f3c6280f22f1bfefd1f9a55931", "size": 1412},
     {"path": "cux-v3/policies/PROCESS_LIFECYCLE.md", "sha256": "f16c7239666df08c41be1548d18ad1dfe3d66fa3fa2eac04be8776cd524c4987", "size": 87466},
     {"path": "cux-v3/policies/QUALITY_LOG.md", "sha256": "e6ef2d2d95660ea11170dab8bd844ff0eeb79d9c6d58c8771720affd8edd1469", "size": 7991},
-    {"path": "cux-v3/policies/ROUTING.md", "sha256": "b1f091843ca19db37ff2a7eeb61c7c1bd9556cc928b07482172ff3923051930e", "size": 88193},
-    {"path": "cux-v3/policies/TASK_SEPARATION.md", "sha256": "7b85ef2057a25a33aee1acdd1397d89dbcee7fab9c26cc613baada02ee8705b9", "size": 58327},
+    {"path": "cux-v3/policies/ROUTING.md", "sha256": "fa02fc694f509e0568b66a42ea041c7e65e8cf415f524561d93221be9503a9a3", "size": 88783},
+    {"path": "cux-v3/policies/TASK_SEPARATION.md", "sha256": "53f65ab6ad0db5f1a33911f25d4ead6d511a8d3e5ac5d3e7981122b8ef3838e5", "size": 60197},
     {"path": "cux-v3/policies/TEST_EXECUTION.md", "sha256": "93ffac858d77fd352f69249c2305f5c80f5a538921a84a689a853ab74e08ebe3", "size": 24880},
     {"path": "cux-v3/policies/VECTOR_PDF_QA.md", "sha256": "c64d5e13c92936abfe6503fb9b1d7dca9d43658c4a11a3fd2551d3ce145601cf", "size": 6785},
     {"path": "cux-v3/registry.json", "sha256": "f9a9d2399019c98e3b637d431081c8415e43da35053060214e7617c053f5d18a", "size": 28821},
@@ -70,7 +70,7 @@
     {"path": "cux-v3/templates/FEATURE_FLAGS_AND_SHADOW.md", "sha256": "f389b4ea1c7a09a817189846ff97081aea0d9bb6965195cbe956d1b6b233ae66", "size": 735},
     {"path": "cux-v3/templates/INBOX.md", "sha256": "33d77df880bde7dfc68bd644cd234a9acbd09836a196eb7e5fe60d294b38372e", "size": 916},
     {"path": "cux-v3/templates/QUESTIONS.md", "sha256": "00b9e4ea442264eb889950a3c8a1478210433a7152c058c1cf39461539d0a513", "size": 1372},
-    {"path": "cux-v3/templates/TASK_CARD.md", "sha256": "60f6001605b6fd2b1d29d721618a1c167f007b0b5495f79647f402255afdc0da", "size": 19043},
+    {"path": "cux-v3/templates/TASK_CARD.md", "sha256": "215af62601c41cb93e81107ae7578d30e826bf4faee53d50b48327bab4de1503", "size": 19275},
     {"path": "cux-v3/tools/Cux.Common.ps1", "sha256": "3d16ea2bd47d32328e6d9f5d261413ea58659d4e9f7150e9c35c7fcf6f9a52a6", "size": 22913},
     {"path": "cux-v3/tools/Cux.ProviderScheduler.psm1", "sha256": "0fff3e03cfee1ebd5ad166996bb744d508b4d739146b48b6e0bf49fbec30d050", "size": 19203},
     {"path": "cux-v3/tools/cux_artifacts.py", "sha256": "ff790a4d27bd9931980b78ceae8993d9de0c55d1beb1268e00b712413a9d8426", "size": 25238},
