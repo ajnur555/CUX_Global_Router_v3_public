@@ -429,6 +429,109 @@ class ZoneTests(unittest.TestCase):
         self.assertIn("ANALYSIS_GAP", issues(base, {**base, "orders/source": "pass\n".encode("utf-16")},
                                             None, "orders/source"))
 
+    def test_generated_locks_keep_zone_guards(self):
+        names = ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+                 "Cargo.lock", "poetry.lock", "go.sum", "composer.lock")
+        self.policy["zones"]["orders"]["legacy_freeze"].append("frozen/**")
+        self.policy["zones"]["billing"]["requires_extra_approval"] = True
+        self.base["cux-zones.json"] = json.dumps(self.policy).encode()
+        long_text = b"line\n" * 801
+        for name in names:
+            with self.subTest(name=name):
+                target = {**self.base, "orders/" + name: long_text, "frozen/" + name: long_text}
+                self.assertFalse(self.codes(self.check_zones(target)))
+                target = {**self.base, "billing/" + name: long_text}
+                result = self.check_zones(target, extra_allowed_paths=["billing/" + name])
+                self.assertIn("ZONE_BOUNDARY", self.codes(result))
+                self.assertTrue(any("approval_ref" in i["message"] for i in result["errors"]))
+                self.assertIn("UNMAPPED_PATH", self.codes(self.check_zones({**self.base, "other/" + name: long_text})))
+        for path, code in (("orders/package-lock.json.bak", "CLEAN_LOC"),
+                           ("frozen/package.json", "LEGACY_RATCHET")):
+            self.assertIn(code, self.codes(self.check_zones({**self.base, path: long_text})))
+        before = {**self.base, "frozen/yarn.lock": long_text}
+        after = {**before, "frozen/source.py": b"pass\n"}
+        del after["frozen/yarn.lock"]
+        issues = self.zones.check_zones(self.card, "release", before, after,
+            [{"old": "frozen/yarn.lock", "new": "frozen/source.py"}], guard.dependency_graph)[1]
+        self.assertIn("LEGACY_RATCHET", {i["code"] for i in issues})
+
+        def transition(before, after, old, new):
+            issues = self.zones.check_zones(self.card, "release", before, after,
+                [{"old": old, "new": new}], guard.dependency_graph)[1]
+            return {i["code"] for i in issues}
+
+        for copy in (False, True):
+            with self.subTest(copy=copy):
+                before = {**self.base, "frozen/source.py": b"pass\n"}
+                after = {**before, "frozen/yarn.lock": b"line\n" * 2}
+                if not copy:
+                    del after["frozen/source.py"]
+                self.assertIn("LEGACY_RATCHET", transition(
+                    before, after, "frozen/source.py", "frozen/yarn.lock"))
+                before = {**self.base, "orders/source.py": b"pass\n"}
+                after = {**before, "frozen/yarn.lock": long_text}
+                if not copy:
+                    del after["orders/source.py"]
+                self.assertIn("CLEAN_LOC", transition(
+                    before, after, "orders/source.py", "frozen/yarn.lock"))
+        before = {**self.base, "frozen/yarn.lock": long_text}
+        after = {**before, "frozen/yarn.lock": long_text + b"line\n"}
+        self.assertNotIn("LEGACY_RATCHET", transition(before, after, "frozen/yarn.lock", "frozen/yarn.lock"))
+        after = {**before, "orders/source.py": long_text}
+        del after["frozen/yarn.lock"]
+        self.assertIn("CLEAN_LOC", transition(before, after, "frozen/yarn.lock", "orders/source.py"))
+
+    def test_authorized_map_repair_checks_candidate_coverage(self):
+        self.base["unmapped.txt"] = b"existing\n"
+        candidate = json.loads(self.base["cux-zones.json"])
+        candidate["zones"]["orders"]["clean_zone"].append("unmapped.txt")
+        target = {**self.base, "cux-zones.json": json.dumps(candidate).encode()}
+        for stage in ("pre-install", "release"):
+            with self.subTest(stage=stage):
+                self.assertFalse(self.codes(self.check_zones(target, stage, allow_zones_edit=True)))
+                self.assertTrue({"UNMAPPED_PATH", "ZONES_FILE_PROTECTED"} <=
+                                self.codes(self.check_zones(target, stage)))
+                self.assertIn("UNMAPPED_PATH", self.codes(self.check_zones(
+                    {**self.base, "orders/a.py": b"changed\n"}, stage, allow_zones_edit=True)))
+                self.assertIn("UNMAPPED_PATH", self.codes(self.check_zones(
+                    {**target, "unmapped.txt": b"changed\n"}, stage, allow_zones_edit=True)))
+        incomplete = json.loads(target["cux-zones.json"])
+        incomplete["zones"]["orders"]["clean_zone"].remove("unmapped.txt")
+        incomplete["mode"] = "warn"
+        self.assertIn("UNMAPPED_PATH", self.codes(self.check_zones(
+            {**self.base, "cux-zones.json": json.dumps(incomplete).encode()}, allow_zones_edit=True)))
+        candidate["zones"]["billing"]["clean_zone"].append("unmapped.txt")
+        self.assertIn("AMBIGUOUS_ZONE", self.codes(self.check_zones(
+            {**target, "cux-zones.json": json.dumps(candidate).encode()}, allow_zones_edit=True)))
+
+        # An existing unowned endpoint acquires its owner only in the repaired map.
+        self.base = {**self.base, "unmapped.py": b"pass\n"}
+        candidate = json.loads(self.base["cux-zones.json"])
+        candidate["zones"]["orders"]["clean_zone"].append("unmapped.txt")
+        candidate["zones"]["billing"]["clean_zone"].append("unmapped.py")
+        repaired = json.dumps(candidate).encode()
+        target = {**self.base, "cux-zones.json": repaired, "orders/a.py": b"import unmapped\n"}
+        self.assertIn("CLEAN_ZONE_ISOLATION", self.codes(self.check_zones(target, allow_zones_edit=True)))
+        self.base["orders/a.py"] = b"import unmapped\n"
+        self.assertNotIn("CLEAN_ZONE_ISOLATION", self.codes(self.check_zones(target, allow_zones_edit=True)))
+
+        self.base["unmapped.py"] = b"import orders.new\n"
+        target = {**self.base, "cux-zones.json": repaired, "orders/new.py": b"pass\n"}
+        self.assertIn("CLEAN_ZONE_ISOLATION", self.codes(self.check_zones(target, allow_zones_edit=True)))
+
+        self.base["orders/a.py"] = b"pass\n"
+        self.base["unmapped.py"] = b"pass\n"
+        candidate["zones"]["billing"]["clean_zone"].remove("unmapped.py")
+        candidate["zones"]["common"]["clean_zone"].append("unmapped.py")
+        target = {**self.base, "cux-zones.json": json.dumps(candidate).encode(),
+                  "orders/a.py": b"import unmapped\n"}
+        self.assertNotIn("CLEAN_ZONE_ISOLATION", self.codes(self.check_zones(target, allow_zones_edit=True)))
+        candidate["zones"]["billing"]["clean_zone"].remove("billing/**")
+        candidate["zones"]["common"]["clean_zone"].append("billing/**")
+        target = {**self.base, "cux-zones.json": json.dumps(candidate).encode(),
+                  "orders/a.py": b"import billing.b\n"}
+        self.assertIn("CLEAN_ZONE_ISOLATION", self.codes(self.check_zones(target, allow_zones_edit=True)))
+
     def test_git_and_inventory_encoding_and_cycle_parity(self):
         repo = self.root / "repo"
         repo.mkdir()

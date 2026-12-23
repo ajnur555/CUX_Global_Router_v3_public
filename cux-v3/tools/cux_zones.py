@@ -8,6 +8,14 @@ import re
 from pathlib import Path, PurePosixPath
 
 
+LOCK_FILES = {"package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+              "Cargo.lock", "poetry.lock", "go.sum", "composer.lock"}
+
+
+def lock_file(path):
+    return bool(path) and PurePosixPath(path).name in LOCK_FILES
+
+
 def path_parts(value, glob=False):
     if (not isinstance(value, str) or not value or "\\" in value or ":" in value
             or value.startswith("/") or str(PurePosixPath(value)) != value
@@ -226,15 +234,20 @@ def check_zones(card, stage, before, after, files, graph, cycles=None):
                 if in_zone(path, z[kind])]
 
     coverage_issues = set()
-    def coverage(paths, policy_zones):
+    map_repair = (card.get("allow_zones_edit") is True and name in changed
+                  and after.get(name) is not None and before.get(name) != after.get(name))
+
+    def coverage(paths, policy_zones, historical=False):
         for path in sorted(paths):
             owned = owners(path, policy_zones)
             if not owned and path != name:
+                if historical and map_repair and path not in changed:
+                    continue
                 coverage_issues.add(("UNMAPPED_PATH", path))
             elif len(owned) > 1:
                 coverage_issues.add(("AMBIGUOUS_ZONE", f"{path}: {owned}"))
 
-    coverage(set(before) | changed, zones)
+    coverage(set(before) | changed, zones, historical=True)
     coverage(set(after), target_config["zones"])
     for code, message in sorted(coverage_issues):
         report(code, message)
@@ -261,16 +274,20 @@ def check_zones(card, stage, before, after, files, graph, cycles=None):
             if data is not None and count is None and (text_source(path, data) or other_count):
                 report("ANALYSIS_GAP", f"{path}: unsupported text encoding for LOC")
         if new is not None and new_path:
-            if (any(kind == "clean_zone" for _, kind in owners(new_path)) or
-                    any(kind == "clean_zone" for _, kind in owners(new_path, target_config["zones"]))) and new > 800:
+            generated_lock = lock_file(new_path) and (not old_path or lock_file(old_path))
+            clean = (any(kind == "clean_zone" for _, kind in owners(new_path)) or
+                     any(kind == "clean_zone" for _, kind in owners(new_path, target_config["zones"])) or
+                     (lock_file(new_path) and old_path and
+                      any(kind == "clean_zone" for _, kind in owners(old_path))))
+            if not generated_lock and clean and new > 800:
                 report("CLEAN_LOC", f"{new_path}: {new} > 800")
-            if new_path == name:
+            if new_path == name or generated_lock:
                 continue
-            old_frozen = old_path and any(kind == "legacy_freeze" for _, kind in owners(old_path))
+            old_frozen = old_path and not lock_file(old_path) and any(kind == "legacy_freeze" for _, kind in owners(old_path))
             new_frozen = any(kind == "legacy_freeze" for _, kind in owners(new_path))
             if old_frozen or new_frozen:
                 # A copy leaves its source in place and creates a new destination.
-                baseline = old if old is not None else 0
+                baseline = old if old is not None and not lock_file(old_path) else 0
                 if new_frozen and old_path != new_path and old_path in after:
                     baseline = text_lines(before.get(new_path)) or 0
                 if new > baseline:
@@ -297,10 +314,17 @@ def check_zones(card, stage, before, after, files, graph, cycles=None):
 
     renames = {f["old"]: f["new"] for f in files if f["old"] and f["new"] and f["old"] != f["new"]
                and f["old"] not in after}
+    def clean_owners(path):
+        policy_zones = zones
+        owned = owners(path)
+        if map_repair and not owned:
+            policy_zones = target_config["zones"]
+            owned = owners(path, policy_zones)
+        return [(n, policy_zones[n]) for n, kind in owned if kind == "clean_zone"]
+
     def forbidden(src, dst):
-        sources = [n for n, z in zones.items() if in_zone(src, z["clean_zone"])]
-        targets = [n for n, z in zones.items() if in_zone(dst, z["clean_zone"])]
-        return any(a != b and not zones[b].get("shared") for a in sources for b in targets)
+        return any(a != b and not target.get("shared")
+                   for a, _ in clean_owners(src) for b, target in clean_owners(dst))
 
     old_graph, old_gaps = edges(before, "base")
     new_graph, new_gaps = edges(after, "target")
