@@ -17,6 +17,8 @@ import zipfile
 
 
 REQUIRED = {
+    "cux-zones.json",
+    "docs/ARCHITECTURE_MAP.md",
     "cux-v3/policies/TASK_SEPARATION.md",
     "cux-v3/templates/TASK_CARD.md",
     "cux-v3/templates/FEATURE_FLAGS_AND_SHADOW.md",

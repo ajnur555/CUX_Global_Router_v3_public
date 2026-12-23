@@ -2,9 +2,15 @@
 import hashlib
 import json
 import os
+import sys
 import uuid
 from dataclasses import asdict
 from pathlib import Path
+
+if sys.flags.isolated:
+    _tools_dir = str(Path(__file__).resolve().parent)
+    if _tools_dir not in sys.path:
+        sys.path.insert(0, _tools_dir)
 
 
 def read_legacy_windows(identity, requested_path, *, core):

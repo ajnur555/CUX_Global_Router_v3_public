@@ -8,9 +8,11 @@ import unittest
 
 TOOLS = Path(__file__).resolve().parents[1] / "cux-v3" / "tools"
 MODULES = (
-    "artifacts", "handoff", "inventory", "launch", "macos_fs", "native_epoch",
-    "packet", "prompt_hook", "rotation", "routine_client", "runner",
-    "stream_guard", "usage_json", "zones",
+    "artifacts", "creation_recovery", "existing_successor", "handoff", "inventory",
+    "launch", "linux_credentials", "linux_fs", "macos_fs", "macos_keychain",
+    "native_epoch", "own_project", "packet", "primary", "project_cli",
+    "project_routes", "prompt_hook", "rotation", "routine_client", "routine_evidence",
+    "runner", "stream_guard", "usage_json", "windows_dpapi", "zones",
 )
 CLI = ("handoff", "inventory", "launch", "native_epoch", "packet",
        "prompt_hook", "runner", "stream_guard")
@@ -32,8 +34,8 @@ class IsolatedCLITests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as cwd:
             for name in MODULES:
-                # The macOS filesystem adapter imports pwd and is only loaded on macOS.
-                if name == "macos_fs" and os.name == "nt":
+                # These platform filesystem adapters import pwd at module startup.
+                if name in ("macos_fs", "linux_fs") and os.name == "nt":
                     continue
                 with self.subTest(module=name):
                     result = self.run_isolated(["-c", probe, TOOLS / f"cux_{name}.py"], cwd)

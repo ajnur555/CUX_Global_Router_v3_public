@@ -66,6 +66,28 @@ def in_zone(path, patterns):
     return any(matches(path, p) for p in patterns)
 
 
+def text_lines(data):
+    """Count UTF-8 text lines using the same convention as Tangle reports."""
+    if data is None or b"\0" in data:
+        return None
+    try:
+        return len(data.decode("utf-8-sig").splitlines())
+    except UnicodeDecodeError:
+        return None
+
+
+def text_source(path, data):
+    name = PurePosixPath(path).name.lower()
+    return (name.endswith((".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+                           ".ps1", ".psm1", ".psd1", ".sh", ".bash", ".zsh", ".cmd", ".bat",
+                           ".c", ".h", ".cpp", ".hpp", ".cs", ".go", ".rs", ".java", ".kt",
+                           ".rb", ".php", ".swift", ".sql", ".html", ".css", ".scss", ".xml", ".svg",
+                           ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf",
+                           ".md", ".rst", ".txt", ".patch", ".diff"))
+            or name in (".gitignore", ".gitattributes", ".editorconfig", "dockerfile", "makefile")
+            or data.startswith((b"#!", b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff", b"\0\0\xfe\xff")))
+
+
 def git_inputs(repo, target, base, stage, diff, read, tree, blobs, parse):
     """Read the approved base and actual Git target, including working changes."""
     explicit = repo is not None or target is not None
@@ -131,7 +153,8 @@ def git_inputs(repo, target, base, stage, diff, read, tree, blobs, parse):
 
     def contents(entries):
         data = blobs(root, [entries], {p for p in entries if relevant(p)})
-        return {p: data[entry[0]] for p, entry in entries.items() if relevant(p)}
+        return {p: data[entry[0]] if relevant(p) else None for p, entry in entries.items()
+                if relevant(p) or stage in ("pre-install", "release")}
 
     before = contents(old_tree)
     if new_tree is not None:
@@ -142,8 +165,8 @@ def git_inputs(repo, target, base, stage, diff, read, tree, blobs, parse):
         for entry in names.split(b"\0"):
             if entry:
                 path = entry.decode("utf-8", "surrogateescape")
-                if relevant(path) and (root / path).exists():
-                    after[path] = working_bytes(root, path)
+                if (relevant(path) or stage in ("pre-install", "release")) and (root / path).exists():
+                    after[path] = working_bytes(root, path) if relevant(path) else None
     return (before, after), actual
 
 
@@ -157,7 +180,7 @@ def working_bytes(root, path):
     return file.read_bytes()
 
 
-def check_zones(card, stage, before, after, files, graph):
+def check_zones(card, stage, before, after, files, graph, cycles=None):
     """Use the base policy throughout a change, including policy deletion."""
     name = "cux-zones.json"
     raw = before.get(name)
@@ -166,8 +189,7 @@ def check_zones(card, stage, before, after, files, graph):
     if raw is None:
         return None, []
     config = policy(raw)
-    if after.get(name) is not None:
-        policy(after[name])
+    target_config = policy(after[name]) if after.get(name) is not None else config
     zones, mode = config["zones"], config["mode"]
     module = card.get("module")
     zone = zones.get(module) if isinstance(module, str) else None
@@ -199,15 +221,30 @@ def check_zones(card, stage, before, after, files, graph):
         return scope, issues
     if name in changed and card.get("allow_zones_edit") is not True:
         report("ZONES_FILE_PROTECTED", name)
+    def owners(path, policy_zones=zones):
+        return [(n, kind) for n, z in policy_zones.items() for kind in ("clean_zone", "legacy_freeze")
+                if in_zone(path, z[kind])]
+
+    coverage_issues = set()
+    def coverage(paths, policy_zones):
+        for path in sorted(paths):
+            owned = owners(path, policy_zones)
+            if not owned and path != name:
+                coverage_issues.add(("UNMAPPED_PATH", path))
+            elif len(owned) > 1:
+                coverage_issues.add(("AMBIGUOUS_ZONE", f"{path}: {owned}"))
+
+    coverage(set(before) | changed, zones)
+    coverage(set(after), target_config["zones"])
+    for code, message in sorted(coverage_issues):
+        report(code, message)
     touched_owners = set()
     for path in sorted(changed):
         if path == name:
             continue
-        touched_owners.update(n for n, z in zones.items()
-                              if any(in_zone(path, z[k]) for k in ("clean_zone", "legacy_freeze")))
-        if not any(in_zone(path, z[k]) for z in zones.values() for k in ("clean_zone", "legacy_freeze")) and path not in extra:
-            report("UNMAPPED_PATH", path)
-        elif not (in_zone(path, scope["clean_zone"]) or in_zone(path, scope["legacy_freeze"]) or path in extra):
+        owned = owners(path)
+        touched_owners.update(n for n, _ in owned)
+        if len(owned) == 1 and owned[0][0] != module and path not in extra:
             report("ZONE_BOUNDARY", path)
     for owner in sorted(touched_owners - {module} if isinstance(module, str) else touched_owners):
         owned = zones[owner]
@@ -217,33 +254,74 @@ def check_zones(card, stage, before, after, files, graph):
             report("ZONE_BOUNDARY", f"{owner} requires approval_ref")
     for file in files:
         old_path, new_path = file["old"], file["new"]
-        if any(p and in_zone(p, z["legacy_freeze"]) for z in zones.values() for p in (old_path, new_path)):
-            old = len(before.get(old_path, b"").splitlines())
-            new = len(after.get(new_path, b"").splitlines())
-            if new > old:
-                report("LEGACY_RATCHET", f"{old_path} -> {new_path}: {old} -> {new}")
+        old_data, new_data = before.get(old_path), after.get(new_path)
+        old, new = text_lines(old_data), text_lines(new_data)
+        for path, data, count, other_count in ((old_path, old_data, old, new),
+                                               (new_path, new_data, new, old)):
+            if data is not None and count is None and (text_source(path, data) or other_count):
+                report("ANALYSIS_GAP", f"{path}: unsupported text encoding for LOC")
+        if new is not None and new_path:
+            if (any(kind == "clean_zone" for _, kind in owners(new_path)) or
+                    any(kind == "clean_zone" for _, kind in owners(new_path, target_config["zones"]))) and new > 800:
+                report("CLEAN_LOC", f"{new_path}: {new} > 800")
+            if new_path == name:
+                continue
+            old_frozen = old_path and any(kind == "legacy_freeze" for _, kind in owners(old_path))
+            new_frozen = any(kind == "legacy_freeze" for _, kind in owners(new_path))
+            if old_frozen or new_frozen:
+                # A copy leaves its source in place and creates a new destination.
+                baseline = old if old is not None else 0
+                if new_frozen and old_path != new_path and old_path in after:
+                    baseline = text_lines(before.get(new_path)) or 0
+                if new > baseline:
+                    report("LEGACY_RATCHET", f"{old_path} -> {new_path}: {baseline} -> {new}")
 
     def edges(contents, revision):
         sources = {}
+        gaps = []
         for path, data in contents.items():
             if path.endswith((".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")):
+                if len(data) > 2 * 1024 * 1024:
+                    gaps.append({"revision": revision, "path": path, "reason": "file_over_2_mib"})
+                    continue
+                if b"\0" in data:
+                    gaps.append({"revision": revision, "path": path, "reason": "binary_script"})
+                    continue
                 try:
                     sources[path] = data.decode("utf-8-sig")
                 except UnicodeDecodeError:
+                    gaps.append({"revision": revision, "path": path, "reason": "non_utf8"})
                     continue
-        gaps = []
         result = graph(contents, sources, gaps, revision)
-        return {(p, q) for p, targets in result.items() for q in targets}
+        return result, gaps
 
-    renames = {f["old"]: f["new"] for f in files if f["old"] and f["new"] and f["old"] != f["new"]}
+    renames = {f["old"]: f["new"] for f in files if f["old"] and f["new"] and f["old"] != f["new"]
+               and f["old"] not in after}
     def forbidden(src, dst):
         sources = [n for n, z in zones.items() if in_zone(src, z["clean_zone"])]
         targets = [n for n, z in zones.items() if in_zone(dst, z["clean_zone"])]
         return any(a != b and not zones[b].get("shared") for a in sources for b in targets)
 
-    old_edges = {(renames.get(p, p), renames.get(q, q)) for p, q in edges(before, "base")
+    old_graph, old_gaps = edges(before, "base")
+    new_graph, new_gaps = edges(after, "target")
+    old_pairs = {(p, q) for p, targets in old_graph.items() for q in targets}
+    new_pairs = {(p, q) for p, targets in new_graph.items() for q in targets}
+    old_edges = {(renames.get(p, p), renames.get(q, q)) for p, q in old_pairs
                  if forbidden(p, q)}
-    for src, dst in sorted(edges(after, "target") - old_edges):
+    for src, dst in sorted(new_pairs - old_edges):
         if forbidden(src, dst):
             report("CLEAN_ZONE_ISOLATION", f"{src} -> {dst}")
+    if cycles is not None:
+        for src, dst in sorted(cycles(new_graph) - cycles(old_graph)):
+            if owners(src) or owners(dst):
+                report("TANGLE", f"new cyclic dependency: {src} -> {dst}")
+
+    def gap_key(gap, renamed=False):
+        path = gap["path"]
+        return (renames.get(path, path) if renamed else path, gap["reason"], gap.get("specifier"))
+
+    previous = {gap_key(g, True) for g in old_gaps}
+    for gap in new_gaps:
+        if owners(gap["path"]) and gap_key(gap) not in previous:
+            report("ANALYSIS_GAP", f"{gap['path']}: {gap['reason']} {gap.get('specifier', '')}".rstrip())
     return scope, issues

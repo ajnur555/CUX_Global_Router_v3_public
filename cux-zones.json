@@ -1,0 +1,263 @@
+{
+  "mode": "enforce",
+  "zones": {
+    "governance": {
+      "clean_zone": [
+        ".gitattributes",
+        ".gitignore",
+        "AGENTS.md",
+        "CURRENT_TASK_UPDATE_RU.md",
+        "GITHUB_WORKFLOW_RU.md",
+        "INSTALL.md",
+        "MANUAL_MODE.md",
+        "README.md",
+        "RELEASE_EFFICIENCY_RU.md",
+        "developer-instructions.txt",
+        "agents/**",
+        "cux-v3/policies/**",
+        "cux-v3/templates/**",
+        "cux-v3/schemas/**",
+        "cux-v3/registry.json",
+        "templates/**",
+        "docs/**",
+        "cux-zones.json",
+        "public-overrides/docs/**",
+        "public-overrides/cux-zones.json",
+        "public-overrides/cux-v3/policies/**",
+        "public-overrides/AGENTS.md",
+        "public-overrides/INSTALL.md",
+        "public-overrides/README.md",
+        "public-overrides/developer-instructions.txt",
+        "public-overrides/cux-v3/templates/**",
+        "public-overrides/cux-v3/schemas/**",
+        "public-overrides/templates/**",
+        "public-overrides/agents/**"
+      ],
+      "legacy_freeze": []
+    },
+    "common": {
+      "clean_zone": [
+        "cux-v3/tools/cux_artifacts.py",
+        "cux-v3/tools/cux_artifacts_*.py",
+        "cux-v3/tools/cux_macos_fs.py",
+        "cux-v3/tools/cux_macos_fs_*.py",
+        "cux-v3/tools/Cux.Common.ps1",
+        "scripts/Cux.Common.ps1",
+        "tests/test_cux_artifacts.py",
+        "tests/test_cux_artifacts_*.py",
+        "public-overrides/cux-v3/tools/cux_artifacts.py",
+        "public-overrides/cux-v3/tools/cux_macos_fs.py",
+        "public-overrides/scripts/Cux.Common.ps1",
+        "public-overrides/tests/test_cux_artifacts.py"
+      ],
+      "legacy_freeze": [],
+      "shared": true,
+      "requires_extra_approval": true
+    },
+    "routing": {
+      "clean_zone": [
+        "cux-v3/tools/cux_launch.py",
+        "cux-v3/tools/cux_launch_*.py",
+        "cux-v3/tools/cux_packet.py",
+        "cux-v3/tools/cux_packet_*.py",
+        "cux-v3/tools/cux_runner_*.py",
+        "tests/test_cux_launch.py",
+        "tests/test_cux_launch_*.py",
+        "tests/test_cux_packet.py",
+        "tests/test_cux_packet_*.py",
+        "tests/test_cux_runner.py",
+        "tests/test_cux_runner_*.py"
+      ],
+      "legacy_freeze": [
+        "cux-v3/tools/cux_runner.py"
+      ]
+    },
+    "lifecycle": {
+      "clean_zone": [
+        "cux-v3/tools/cux_handoff_*.py",
+        "cux-v3/tools/cux_rotation.py",
+        "cux-v3/tools/cux_rotation_*.py",
+        "cux-v3/tools/cux_prompt_hook.py",
+        "cux-v3/tools/cux_prompt_hook_*.py",
+        "cux-v3/tools/cux_usage_json.py",
+        "cux-v3/tools/cux_usage_json_*.py",
+        "cux-v3/tools/cux_successor_observer.mjs",
+        "cux-v3/tools/cux_successor_observer_*.mjs",
+        "scripts/sanitize-handoff.ps1",
+        "tests/test_cux_handoff_*.py",
+        "tests/test_cux_rotation.py",
+        "tests/test_cux_rotation_*.py",
+        "tests/test_cux_prompt_hook.py",
+        "tests/test_cux_prompt_hook_*.py",
+        "tests/test_cux_macos.py",
+        "tests/test_cux_macos_*.py",
+        "tests/test_cux_usage_json*.py",
+        "tests/test_cux_successor_observer_*.mjs",
+        "tests/run-process-lifecycle-tests.ps1",
+        "cux-v3/tools/cux_creation_recovery.py",
+        "cux-v3/tools/cux_creation_recovery_*.py",
+        "cux-v3/tools/cux_existing_successor.py",
+        "cux-v3/tools/cux_existing_successor_*.py",
+        "cux-v3/tools/cux_linux_fs.py",
+        "cux-v3/tools/cux_linux_fs_*.py",
+        "tests/test_cux_creation_recovery.py",
+        "tests/test_cux_creation_recovery_*.py",
+        "tests/test_cux_existing_successor.py",
+        "tests/test_cux_existing_successor_*.py",
+        "tests/test_cux_linux_fs.py",
+        "tests/test_cux_linux_fs_*.py",
+        "tests/test_cux_recovery_api.py",
+        "tests/test_cux_recovery_api_*.py"
+      ],
+      "legacy_freeze": [
+        "cux-v3/tools/cux_handoff.py",
+        "tests/test_cux_handoff.py",
+        "tests/test_cux_successor_observer.mjs",
+        "public-overrides/cux-v3/tools/cux_handoff.py",
+        "public-overrides/tests/test_cux_handoff.py",
+        "public-overrides/tests/test_cux_successor_observer.mjs"
+      ]
+    },
+    "guard": {
+      "clean_zone": [
+        "cux-v3/tools/cux_stream_guard_*.py",
+        "cux-v3/tools/cux_inventory.py",
+        "cux-v3/tools/cux_inventory_*.py",
+        "cux-v3/tools/cux_zones.py",
+        "cux-v3/tools/cux_zones_*.py",
+        "tests/test_cux_stream_guard.py",
+        "tests/test_cux_stream_guard_*.py",
+        "tests/test_cux_inventory*.py",
+        "tests/test_cux_zones*.py"
+      ],
+      "legacy_freeze": [
+        "cux-v3/tools/cux_stream_guard.py"
+      ]
+    },
+    "provider": {
+      "clean_zone": [
+        "cux-v3/tools/Cux.ProviderScheduler.psm1",
+        "cux-v3/tools/provider-*.ps1",
+        "cux-v3/tools/record-provider-*.ps1",
+        "cux-v3/tools/invoke-antigravity-*.ps1",
+        "cux-v3/tools/rollback-antigravity-execution.ps1",
+        "portable-skills/**",
+        "scripts/rollback-antigravity-execution.ps1",
+        "tests/run-antigravity-supervisor-tests.ps1",
+        "tests/run-provider-scheduler-tests.ps1",
+        "public-overrides/portable-skills/antigravity-route/SKILL.md"
+      ],
+      "legacy_freeze": [
+        "cux-v3/tools/invoke-antigravity.ps1"
+      ]
+    },
+    "telemetry": {
+      "clean_zone": [
+        "cux-v3/tools/validate-task-state.ps1",
+        "scripts/validate-task-state.ps1",
+        "scripts/daily-learning-review.ps1",
+        "scripts/record-routing.ps1",
+        "scripts/routing-report.ps1",
+        "shared-state/README.md",
+        "tests/check-routing-v2.py",
+        "tests/run-routing-v2-tests.ps1",
+        "public-overrides/tests/check-routing-v2.py"
+      ],
+      "legacy_freeze": []
+    },
+    "distribution": {
+      "clean_zone": [
+        "manifest.json",
+        "scripts/build-*.py",
+        "scripts/build-*.ps1",
+        "scripts/install.ps1",
+        "scripts/install-macos-*.py",
+        "scripts/prepare-install.ps1",
+        "scripts/rollback.ps1",
+        "scripts/set-cux-manual-mode.ps1",
+        "scripts/verify.ps1",
+        "tests/test_distributions.py",
+        "tests/test_distributions_*.py",
+        "tests/test_install_macos.py",
+        "tests/test_install_macos_*.py",
+        "tests/test_public_export.py",
+        "tests/test_public_export_*.py"
+      ],
+      "legacy_freeze": [
+        "scripts/install-macos.py",
+        "public-overrides/scripts/install-macos.py"
+      ]
+    },
+    "verification": {
+      "clean_zone": [
+        "tests/fixtures/**",
+        "tests/test_cux_isolated_cli.py",
+        "tests/test_cux_isolated_cli_*.py",
+        "tests/run-e2e-*.ps1",
+        "public-overrides/tests/fixtures/handoff.sensitive.json"
+      ],
+      "legacy_freeze": [
+        "tests/run-e2e.ps1",
+        "public-overrides/tests/run-e2e.ps1"
+      ]
+    },
+    "artifacts": {
+      "clean_zone": [
+        "artifacts/**"
+      ],
+      "legacy_freeze": []
+    },
+    "project_access": {
+      "clean_zone": [
+        "cux-v3/tools/cux_routine_client_*.py",
+        "cux-v3/tools/cux_native_epoch.py",
+        "cux-v3/tools/cux_native_epoch_*.py",
+        "tests/test_cux_routine_client_*.py",
+        "tests/test_cux_native_epoch.py",
+        "tests/test_cux_native_epoch_*.py",
+        "cux-v3/tools/cux_linux_credentials.py",
+        "cux-v3/tools/cux_linux_credentials_*.py",
+        "cux-v3/tools/cux_macos_keychain.py",
+        "cux-v3/tools/cux_macos_keychain_*.py",
+        "cux-v3/tools/cux_own_project.py",
+        "cux-v3/tools/cux_own_project_*.py",
+        "cux-v3/tools/cux_primary.py",
+        "cux-v3/tools/cux_primary_*.py",
+        "cux-v3/tools/cux_project_cli.py",
+        "cux-v3/tools/cux_project_cli_*.py",
+        "cux-v3/tools/cux_project_routes.py",
+        "cux-v3/tools/cux_project_routes_*.py",
+        "cux-v3/tools/cux_routine_evidence.py",
+        "cux-v3/tools/cux_routine_evidence_*.py",
+        "cux-v3/tools/cux_windows_dpapi.py",
+        "cux-v3/tools/cux_windows_dpapi_*.py",
+        "tests/test_cux_credential_core.py",
+        "tests/test_cux_credential_core_*.py",
+        "tests/test_cux_lifecycle_chain.py",
+        "tests/test_cux_lifecycle_chain_*.py",
+        "tests/test_cux_own_project.py",
+        "tests/test_cux_own_project_*.py",
+        "tests/test_cux_own_routes.py",
+        "tests/test_cux_own_routes_*.py",
+        "tests/test_cux_primary.py",
+        "tests/test_cux_primary_*.py",
+        "tests/test_cux_linux_credentials.py",
+        "tests/test_cux_linux_credentials_*.py",
+        "tests/test_cux_macos_keychain.py",
+        "tests/test_cux_macos_keychain_*.py",
+        "tests/test_cux_project_cli.py",
+        "tests/test_cux_project_cli_*.py",
+        "tests/test_cux_project_routes.py",
+        "tests/test_cux_project_routes_*.py",
+        "tests/test_cux_routine_evidence.py",
+        "tests/test_cux_routine_evidence_*.py",
+        "tests/test_cux_windows_dpapi.py",
+        "tests/test_cux_windows_dpapi_*.py"
+      ],
+      "legacy_freeze": [
+        "cux-v3/tools/cux_routine_client.py",
+        "tests/test_cux_routine_client.py"
+      ]
+    }
+  }
+}

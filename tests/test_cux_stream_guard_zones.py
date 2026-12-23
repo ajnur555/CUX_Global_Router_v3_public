@@ -58,7 +58,7 @@ class ZoneTests(unittest.TestCase):
             with self.subTest(path=path, data=data):
                 self.assertEqual(self.codes(self.check_zones({**self.base, path: data})), expected)
         target = {**self.base, "other.py": b"pass\n"}
-        self.assertFalse(self.codes(self.check_zones(target, extra_allowed_paths=["other.py"])))
+        self.assertIn("UNMAPPED_PATH", self.codes(self.check_zones(target, extra_allowed_paths=["other.py"])))
         self.assertFalse(self.zones.matches("orders/deep/a.py", "orders/*.py"))
         self.assertTrue(self.zones.matches("orders/deep/a.py", "orders/**/*.py"))
 
@@ -164,6 +164,7 @@ class ZoneTests(unittest.TestCase):
                                       lambda root, rev: entries, blobs, guard.parse_diff)
 
     def test_git_cli_worktree_and_target(self):
+        self.base["unmapped.txt"] = b"unchanged\n"
         repo = self.root / "repo"
         repo.mkdir()
         tasks = self.root / "tasks"
@@ -195,18 +196,38 @@ class ZoneTests(unittest.TestCase):
                                     cwd=repo, capture_output=True, text=True)
             self.assertNotIn("Traceback", result.stderr)
             return result.returncode, json.loads(result.stdout)
+        def assert_snapshot(target_sha=None):
+            states, _ = self.zones.git_inputs(repo, target_sha, self.card["base"], "release",
+                diff.read_text(encoding="utf-8"), guard.git_read, guard.git_tree, guard.git_blobs, guard.parse_diff)
+            self.assertEqual(set(states[0]), set(self.base))
+            self.assertEqual(set(states[1]), set(target))
+            self.assertIsNone(states[0]["unmapped.txt"])
+            self.assertIsNone(states[1]["unmapped.txt"])
+            self.assertEqual(states[1]["orders/a.py"], target["orders/a.py"])
+        assert_snapshot()
         code, result = run("--repo", str(repo))
         self.assertEqual(code, 1, result)
         self.assertIn("CLEAN_ZONE_ISOLATION", self.codes(result))
+        self.assertIn("UNMAPPED_PATH", self.codes(result))
 
         diff.write_bytes(self.inventory.full_diff(self.base, {**self.base, "orders/a.py": target["orders/a.py"]}).encode())
         self.assertIn("INPUT", self.codes(run("--repo", str(repo))[1]))  # Untracked path cannot be omitted.
         diff.write_bytes(self.inventory.full_diff(self.base, target).encode())
         git("add", ".")
         git("commit", "-m", "target")
+        assert_snapshot(git("rev-parse", "HEAD"))
         code, result = run("--repo", str(repo), "--target", git("rev-parse", "HEAD"))
         self.assertEqual(code, 1, result)
         self.assertIn("CLEAN_ZONE_ISOLATION", self.codes(result))
+        self.assertIn("UNMAPPED_PATH", self.codes(result))
+
+        cycle = {**target, "billing/b.py": b"import orders.a\n"}
+        write("billing/b.py", cycle["billing/b.py"])
+        card.write_text(json.dumps({**self.card, "changed_files": ["billing/b.py", "orders/a.py", "orders/new.py"]}),
+                        encoding="utf-8")
+        diff.write_bytes(self.inventory.full_diff(self.base, cycle).encode())
+        self.assertIn("TANGLE", self.codes(run("--repo", str(repo))[1]))
+        write("billing/b.py", self.base["billing/b.py"])
 
         with self.subTest("release base with a plus sign protects a deleted zone file"):
             base = "origin/release/v1+build"
@@ -298,7 +319,7 @@ class ZoneTests(unittest.TestCase):
             path = f"app/{segment}/page.js"
             self.assertEqual(self.zones.path_parts(path), ["app", segment, "page.js"])
             target = {**self.base, path: b"pass\n"}
-            self.assertFalse(self.codes(self.check_zones(target, extra_allowed_paths=[path])))
+            self.assertIn("UNMAPPED_PATH", self.codes(self.check_zones(target, extra_allowed_paths=[path])))
             self.assertIn("UNMAPPED_PATH", self.codes(self.check_zones(
                 target, extra_allowed_paths=["app/[other]/page.js"])))
         self.assertTrue(self.zones.matches("app/s/page.js", "app/[slug]/page.js"))
@@ -310,7 +331,8 @@ class ZoneTests(unittest.TestCase):
                 self.zones.path_parts(path)
 
     def test_inventory_cli_uses_base_policy(self):
-        target = {**self.base, "orders/a.py": b"import billing.b\n"}
+        self.base["unmapped.txt"] = b"unchanged\n"
+        target = {**self.base, "orders/a.py": b"import billing.b\n", "billing/b.py": b"import orders.a\n"}
         roots, manifests = [], []
         for label, files in (("base", self.base), ("target", target)):
             root = self.root / label
@@ -333,7 +355,7 @@ class ZoneTests(unittest.TestCase):
                           "updated_at": self.card["updated_at"]}}
         card = self.root / "card.json"
         card.write_text(json.dumps({**self.card, "base": base_sha, "runtime_sha": base_sha, "main_sha": base_sha,
-                                    "changed_files": ["orders/a.py"], "closed_inventory": config}), encoding="utf-8")
+                                    "changed_files": ["billing/b.py", "orders/a.py"], "closed_inventory": config}), encoding="utf-8")
         diff = self.root / "change.diff"
         diff.write_bytes(self.inventory.full_diff(self.base, target).encode())
         tasks = self.root / "tasks"
@@ -343,7 +365,237 @@ class ZoneTests(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("CLEAN_ZONE_ISOLATION", self.codes(json.loads(result.stdout)))
+        self.assertTrue({"CLEAN_ZONE_ISOLATION", "TANGLE"} <= self.codes(json.loads(result.stdout)))
+        self.assertIn("UNMAPPED_PATH", self.codes(json.loads(result.stdout)))
+
+    def test_complete_coverage_and_candidate_policy(self):
+        self.base["unmapped.txt"] = b"unchanged\n"
+        self.assertIn("UNMAPPED_PATH", self.codes(self.check_zones(
+            {**self.base, "orders/a.py": b"changed\n"}, extra_allowed_paths=["unmapped.txt"])))
+        self.assertNotIn("UNMAPPED_PATH", self.codes(self.check_zones(self.base, "plan")))
+
+        base_policy = json.loads(self.base["cux-zones.json"])
+        base_policy["zones"]["orders"]["clean_zone"].append("unmapped.txt")
+        base_policy["zones"]["billing"]["legacy_freeze"].append("unmapped.txt")
+        self.base["cux-zones.json"] = json.dumps(base_policy).encode()
+        self.assertIn("AMBIGUOUS_ZONE", self.codes(self.check_zones({**self.base, "orders/a.py": b"changed\n"})))
+
+        base_policy["zones"]["billing"]["legacy_freeze"].remove("unmapped.txt")
+        self.base["cux-zones.json"] = json.dumps(base_policy).encode()
+        candidate = json.loads(self.base["cux-zones.json"])
+        candidate["zones"]["billing"]["clean_zone"].append("orders/a.py")
+        target = {**self.base, "cux-zones.json": json.dumps(candidate).encode()}
+        self.assertIn("AMBIGUOUS_ZONE", self.codes(self.check_zones(target, allow_zones_edit=True)))
+        candidate["zones"]["billing"]["clean_zone"].remove("orders/a.py")
+        candidate["zones"]["orders"]["clean_zone"].remove("unmapped.txt")
+        target["cux-zones.json"] = json.dumps(candidate).encode()
+        self.assertIn("UNMAPPED_PATH", self.codes(self.check_zones(target, allow_zones_edit=True)))
+
+        candidate["zones"]["orders"]["clean_zone"].extend(["unmapped.txt", "cux-zones.json"])
+        target["cux-zones.json"] = json.dumps(candidate).encode() + b"\n" * 801
+        self.assertIn("CLEAN_LOC", self.codes(self.check_zones(target, allow_zones_edit=True)))
+
+    def test_text_limits_and_frozen_paths(self):
+        lines = lambda n: b"pass\n" * n
+        for path, count, expected in (("orders/new.py", 800, set()),
+                                      ("orders/new.py", 801, {"CLEAN_LOC"}),
+                                      ("orders/a.py", 801, {"CLEAN_LOC"}),
+                                      ("old.py", 1, set()), ("old.py", 3, {"LEGACY_RATCHET"})):
+            with self.subTest(path=path, count=count):
+                result = self.check_zones({**self.base, path: lines(count)})
+                self.assertEqual(self.codes(result), expected)
+        self.assertIsNone(self.zones.text_lines(b"binary\0data"))
+        self.assertIsNone(self.zones.text_lines(b"\xff"))
+        self.assertEqual(self.zones.text_lines(b"\xef\xbb\xbfline\r\nlast"), 2)
+        _, issues = self.zones.check_zones(self.card, "release", self.base,
+            {**self.base, "orders/image.bin": b"\0" * 801},
+            [{"old": None, "new": "orders/image.bin"}], guard.dependency_graph)
+        self.assertFalse(issues)
+        policy = json.loads(self.base["cux-zones.json"])
+        policy["zones"]["orders"]["legacy_freeze"].append("frozen/**")
+        base = {**self.base, "cux-zones.json": json.dumps(policy).encode()}
+        def issues(old, new, old_path, new_path):
+            return {i["code"] for i in self.zones.check_zones(
+                {**self.card, "extra_allowed_paths": [p for p in (old_path, new_path) if p]},
+                "release", old, new, [{"old": old_path, "new": new_path}], guard.dependency_graph)[1]}
+        renamed = {p: d for p, d in base.items() if p != "old.py"}
+        self.assertNotIn("LEGACY_RATCHET", issues(base, {**renamed, "orders/m.py": lines(2)}, "old.py", "orders/m.py"))
+        self.assertIn("LEGACY_RATCHET", issues(base, {**renamed, "orders/m.py": lines(3)}, "old.py", "orders/m.py"))
+        self.assertIn("LEGACY_RATCHET", issues(base, {**base, "frozen/new.py": lines(1)}, "old.py", "frozen/new.py"))
+        self.assertIn("LEGACY_RATCHET", issues(base, {**base, "frozen/new.py": lines(1)}, None, "frozen/new.py"))
+        self.assertIn("CLEAN_LOC", issues(base, {**base, "orders/copy.py": lines(801)}, "old.py", "orders/copy.py"))
+        invalid_base = {**base, "old.py": b"one\0\ntwo\n"}
+        self.assertIn("ANALYSIS_GAP", issues(invalid_base, base, "old.py", "old.py"))
+        self.assertIn("ANALYSIS_GAP", issues(base, {**base, "orders/source": "pass\n".encode("utf-16")},
+                                            None, "orders/source"))
+
+    def test_git_and_inventory_encoding_and_cycle_parity(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        tasks = self.root / "tasks"
+        tasks.mkdir()
+        self.policy["zones"]["orders"]["clean_zone"].append(".gitattributes")
+        self.policy["zones"]["orders"]["legacy_freeze"].append("old.psm1")
+        base = {**self.base, "cux-zones.json": json.dumps(self.policy).encode(),
+                ".gitattributes": b"old.psm1 -diff\n", "orders/clean.ps1": b"Write-Host 'ok'\n",
+                "old.psm1": b"Write-Host 'ok'\n", "orders/a.py": b"import b\n", "orders/b.py": b"import a\n"}
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(repo), "-c", "core.hooksPath=" + str(self.root / "no-hooks"),
+                                   "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                                  check=True, capture_output=True).stdout
+
+        def write(root, path, data):
+            file = root / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data)
+
+        git("init")
+        for path, data in base.items():
+            write(repo, path, data)
+        git("add", ".")
+        git("commit", "-m", "base")
+        base_sha = git("rev-parse", "HEAD").decode().strip()
+        git("update-ref", "refs/remotes/origin/main", base_sha)
+        card_path, diff_path = self.root / "card.json", self.root / "change.diff"
+
+        def changed(target):
+            return sorted(p for p in base.keys() | target.keys() if base.get(p) != target.get(p))
+
+        def run(card, diff, stage, *args):
+            card_path.write_text(json.dumps(card), encoding="utf-8")
+            diff_path.write_bytes(diff)
+            result = subprocess.run([sys.executable, "-I", "-B", str(Path(guard.__file__)), "--stage", stage,
+                                     "--card", str(card_path), "--tasks-dir", str(tasks), "--diff", str(diff_path),
+                                     *args], cwd=repo, capture_output=True, text=True)
+            self.assertNotIn("Traceback", result.stderr)
+            return result.returncode, json.loads(result.stdout)
+
+        def git_diff(*revs):
+            return git("diff", "--no-ext-diff", "--no-textconv", "--find-renames", base_sha, *revs, "--")
+
+        def run_git(target, stage, sha=None):
+            return run({**self.card, "changed_files": changed(target)}, git_diff(*((sha,) if sha else ())),
+                       stage, "--repo", str(repo), *(("--target", sha) if sha else ()))
+
+        def run_inventory(target, label, diff, stage):
+            roots, manifests = [], []
+            for side, files in (("base", base), ("target", target)):
+                root = self.root / (label + "-" + side)
+                root.mkdir()
+                roots.append(root)
+                for path, data in files.items():
+                    write(root, path, data)
+                manifest = self.root / (label + "-" + side + ".json")
+                manifest.write_text(json.dumps({"project": "p", "component": "orders",
+                    "files": {p: self.inventory.digest(data) for p, data in files.items()}}), encoding="utf-8")
+                manifests.append(manifest)
+            old_sha, new_sha = (self.inventory.digest(p.read_bytes()) for p in manifests)
+            config = {"project": "p", "component": "orders", "no_clean_git_base": True,
+                      "base_root": str(roots[0]), "target_root": str(roots[1]),
+                      "base_manifest": str(manifests[0]), "target_manifest": str(manifests[1]),
+                      "consent": {"approved": True, "project": "p", "component": "orders", "base_sha256": old_sha},
+                      "wip": {"owner": "o", "version": "v", "reference": new_sha,
+                              "updated_at": self.card["updated_at"]}}
+            return run({**self.card, "base": old_sha, "runtime_sha": old_sha, "main_sha": old_sha,
+                        "changed_files": changed(target), "closed_inventory": config}, diff, stage)
+
+        # A pre-existing cycle neither blocks unrelated valid text nor forgives a changed cyclic edge.
+        clean = {**base, "orders/clean.ps1": b"Write-Host 'updated'\n"}
+        write(repo, "orders/clean.ps1", clean["orders/clean.ps1"])
+        for stage in ("pre-install", "release"):
+            code, result = run_git(clean, stage)
+            self.assertEqual(code, 0, result)
+        code, result = run_inventory(clean, "clean", self.inventory.full_diff(base, clean).encode(), "release")
+        self.assertEqual(code, 0, result)
+        write(repo, "orders/clean.ps1", base["orders/clean.ps1"])
+
+        image = "orders/image.png"
+        png = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c02"
+                            "0000000b4944415478da6364f80f00010501012718e3660000000049454e44ae426082")
+        write(repo, image, png)
+        git("add", "--", image)
+        code, result = run_git({**base, image: png}, "release")
+        self.assertEqual(code, 0, result)
+        git("rm", "-f", "--", image)
+
+        invalid_cases = (("orders/clean.ps1", ("Write-Host 'x'\n" * 801).encode("utf-16")),
+                         ("old.psm1", ("Write-Host 'x'\n" * 2).encode("utf-16")),
+                         ("orders/clean.ps1", b"Write-Host\0 'x'\n"), ("old.psm1", b"Write-Host '\xff'\n"))
+        for index, (path, data) in enumerate(invalid_cases):
+            with self.subTest(path=path, index=index):
+                target = {**base, path: data}
+                write(repo, path, data)
+                for stage in ("pre-install", "release"):
+                    code, result = run_git(target, stage)
+                    self.assertEqual(code, 1, result)
+                    self.assertIn({"code": "ANALYSIS_GAP", "message": f"{path}: unsupported text encoding for LOC"},
+                                  result["errors"])
+                code, result = run_inventory(target, f"invalid-{index}", git_diff(), "release")
+                self.assertEqual(code, 1, result)
+                self.assertIn("INPUT", self.codes(result))
+                self.assertIn(path, result["errors"][0]["message"])
+                write(repo, path, base[path])
+
+        path, data = invalid_cases[1]
+        write(repo, path, data)
+        git("commit", "-am", "unsupported encoding in frozen source")
+        invalid_sha = git("rev-parse", "HEAD").decode().strip()
+        code, result = run_git({**base, path: data}, "release", invalid_sha)
+        self.assertEqual(code, 1, result)
+        self.assertIn("ANALYSIS_GAP", self.codes(result))
+        git("checkout", "--detach", base_sha)
+
+        renamed = dict(base)
+        renamed["orders/renamed.py"] = renamed.pop("orders/a.py")
+        renamed["orders/b.py"] = b"import renamed\n"
+        git("mv", "orders/a.py", "orders/renamed.py")
+        write(repo, "orders/b.py", renamed["orders/b.py"])
+        self.assertIn(b"rename from orders/a.py", git_diff())
+        code, result = run_git(renamed, "pre-install")
+        self.assertEqual(code, 1, result)
+        self.assertIn("TANGLE", self.codes(result))
+        git("commit", "-am", "rename cycled source and update import")
+        sha = git("rev-parse", "HEAD").decode().strip()
+        expected = [["orders/b.py", "orders/renamed.py"], ["orders/renamed.py", "orders/b.py"]]
+        code, result = run_git(renamed, "release", sha)
+        self.assertEqual(code, 1, result)
+        self.assertEqual([entry["message"] for entry in result["errors"] if entry["code"] == "TANGLE"],
+                         [f"new cyclic dependency: {src} -> {dst}" for src, dst in expected])
+        self.assertEqual(guard.tangle_report(repo, base_sha, sha)["new_cyclic_edges"], expected)
+        code, result = run_inventory(renamed, "cycle", self.inventory.full_diff(base, renamed).encode(), "release")
+        self.assertEqual(code, 1, result)
+        self.assertIn("TANGLE", self.codes(result))
+        self.assertEqual(result["tangle"]["new_cyclic_edges"], expected)
+
+    def test_unique_owner_and_extra_path_constraints(self):
+        policy = json.loads(self.base["cux-zones.json"])
+        policy["zones"]["billing"]["legacy_freeze"].append("orders/a.py")
+        self.base["cux-zones.json"] = json.dumps(policy).encode()
+        target = {**self.base, "orders/a.py": b"changed\n"}
+        self.assertIn("AMBIGUOUS_ZONE", self.codes(self.check_zones(target, extra_allowed_paths=["orders/a.py"])))
+        self.assertIn("UNMAPPED_PATH", self.codes(self.check_zones(
+            {**self.base, "unknown.py": b"pass\n"}, extra_allowed_paths=["unknown.py"])))
+
+    def test_sibling_cycles_loaders_gaps_and_shared(self):
+        policy = {"mode": "enforce", "zones": {
+            "orders": {"clean_zone": ["tools/a.py"], "legacy_freeze": []},
+            "billing": {"clean_zone": ["tools/b.py"], "legacy_freeze": []},
+            "common": {"clean_zone": ["tools/shared.py"], "legacy_freeze": [], "shared": True}}}
+        base = {"cux-zones.json": json.dumps(policy).encode(), "tools/a.py": b"import b\n",
+                "tools/b.py": b"pass\n", "tools/shared.py": b"pass\n"}
+        target = {**base, "tools/a.py": b'import b\nimport shared\n',
+                  "tools/b.py": b'from pathlib import Path\nimport importlib.util\n'
+                                b'importlib.util.spec_from_file_location("a", Path(__file__).with_name("a.py"))\n'}
+        files = [{"old": p, "new": p} for p in ("tools/a.py", "tools/b.py")]
+        issues = self.zones.check_zones(self.card, "release", base, target, files,
+                                        guard.dependency_graph, guard.cyclic_edges)[1]
+        self.assertTrue({"TANGLE", "CLEAN_ZONE_ISOLATION"} <= {i["code"] for i in issues})
+        self.assertFalse(any("shared.py" in i["message"] for i in issues))
+        broken = {**base, "tools/a.py": b'from .missing import value\n'}
+        issues = self.zones.check_zones(self.card, "release", base, broken, files[:1],
+                                        guard.dependency_graph, guard.cyclic_edges)[1]
+        self.assertIn("ANALYSIS_GAP", {i["code"] for i in issues})
 
 
 if __name__ == "__main__":

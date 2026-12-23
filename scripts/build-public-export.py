@@ -21,6 +21,8 @@ BUILDER_RELATIVE_PATH = "scripts/build-public-export.py"
 OVERRIDES_NAME = "public-overrides"
 KIT_VERSION = "3.0.0"
 REQUIRED_TASK_ASSETS = frozenset({
+    "cux-zones.json",
+    "docs/ARCHITECTURE_MAP.md",
     "cux-v3/policies/TASK_SEPARATION.md",
     "cux-v3/templates/TASK_CARD.md",
     "cux-v3/templates/FEATURE_FLAGS_AND_SHADOW.md",
@@ -35,6 +37,7 @@ ROOT_FILES = frozenset(
         "INSTALL.md",
         "MANUAL_MODE.md",
         "README.md",
+        "cux-zones.json",
         "developer-instructions.txt",
     }
 )
@@ -158,7 +161,7 @@ def _run_git(root: Path, *args: str, allow_failure: bool = False) -> str:
 
 
 def _is_allowed_source_path(relative: str) -> bool:
-    if relative in ROOT_FILES or relative == "cux-v3/registry.json":
+    if relative in ROOT_FILES or relative in {"cux-v3/registry.json", "docs/ARCHITECTURE_MAP.md"}:
         return True
     if relative.startswith("agents/"):
         return relative.endswith(".toml")

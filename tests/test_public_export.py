@@ -84,12 +84,39 @@ class PublicExportScanTests(unittest.TestCase):
         for value in (token, private_key):
             self.assertIn("secret_value", [rule for _, rule, _ in self.scan(f"x = {value!r}")])
 
+    def test_architecture_paths_are_exactly_allowlisted(self):
+        for path in ("cux-zones.json", "docs/ARCHITECTURE_MAP.md"):
+            with self.subTest(path=path):
+                self.assertTrue(EXPORT._is_allowed_source_path(path))
+                self.assertTrue(EXPORT._is_allowed_override_path(path))
+        for path in ("docs/OTHER.md", "docs/nested/ARCHITECTURE_MAP.md", "cux-zones.example.json"):
+            with self.subTest(path=path):
+                self.assertFalse(EXPORT._is_allowed_source_path(path))
+                self.assertFalse(EXPORT._is_allowed_override_path(path))
+
+    def test_architecture_overrides_are_preserved_and_applied(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            stage = Path(directory) / "stage"
+            for relative in ("cux-zones.json", "docs/ARCHITECTURE_MAP.md"):
+                path = output / "public-overrides" / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(relative.encode())
+            EXPORT._copy_overrides(output, stage)
+            for relative in ("cux-zones.json", "docs/ARCHITECTURE_MAP.md"):
+                self.assertEqual((stage / relative).read_bytes(), relative.encode())
+                self.assertEqual((stage / "public-overrides" / relative).read_bytes(), relative.encode())
+
     def test_manifest_has_one_row_per_file(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "agents").mkdir()
             (root / "agents" / "a.toml").write_text("a", encoding="utf-8")
             (root / "agents" / "б.toml").write_text("б", encoding="utf-8")
+            (root / "docs").mkdir()
+            (root / "docs" / "ARCHITECTURE_MAP.md").write_text("map", encoding="utf-8")
+            (root / "docs" / "OTHER.md").write_text("excluded", encoding="utf-8")
+            (root / "cux-zones.json").write_text("{}", encoding="utf-8")
             (root / "unsupported.txt").write_text("excluded", encoding="utf-8")
             EXPORT._write_manifest(root, "2026-12-22T00:00:00Z")
             text = (root / "manifest.json").read_text(encoding="utf-8")
@@ -98,7 +125,8 @@ class PublicExportScanTests(unittest.TestCase):
                     if line.startswith("    {")]
             self.assertEqual([json.loads(row) for row in rows], manifest["files"])
             paths = [entry["path"] for entry in manifest["files"]]
-            self.assertEqual(paths, ["agents/a.toml", "agents/б.toml"])
+            self.assertEqual(paths, ["agents/a.toml", "agents/б.toml", "cux-zones.json", "docs/ARCHITECTURE_MAP.md"])
+            self.assertNotIn("docs/OTHER.md", paths)
             self.assertNotIn("unsupported.txt", paths)
             self.assertTrue(all(set(entry) == {"path", "sha256", "size"}
                                 for entry in manifest["files"]))

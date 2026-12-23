@@ -464,7 +464,7 @@ class StreamGuardTests(unittest.TestCase):
         result = subprocess.run([sys.executable, "-I", "-B", str(Path(guard.__file__)),
                                  "--stage", stage, "--tasks-dir", str(self.tasks),
                                  "--card", str(card_path), "--diff", str(diff_path)],
-                                capture_output=True, text=True)
+                                cwd=self.tasks, capture_output=True, text=True)
         self.assertEqual(result.stderr, "")
         return result.returncode, json.loads(result.stdout)
 
@@ -640,7 +640,7 @@ class StreamGuardTests(unittest.TestCase):
         card = self.tasks / "card.txt"
         for value in ("{", json.dumps({**self.card, "status": []})):
             card.write_text(value, encoding="utf-8")
-            result = subprocess.run([sys.executable, "-I", "-B", script, "--stage", "plan", "--tasks-dir", str(self.tasks), "--card", str(card)], capture_output=True, text=True)
+            result = subprocess.run([sys.executable, "-I", "-B", script, "--stage", "plan", "--tasks-dir", str(self.tasks), "--card", str(card)], cwd=self.tasks, capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(json.loads(result.stdout)["ok"])
             self.assertNotIn("Traceback", result.stderr)

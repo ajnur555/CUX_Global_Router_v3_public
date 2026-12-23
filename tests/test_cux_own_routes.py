@@ -34,3 +34,19 @@ class ProjectRoutesTest(unittest.TestCase):
                 self.assertFalse(routes.allowed("GET", path, "coordinator"))
         self.assertFalse(routes.allowed("GET", "/api/project", "issuer"))
         self.assertFalse(routes.allowed("get", "/api/project", "reader"))
+
+    def test_exact_intake_search_only(self):
+        path = "/api/project/intake"
+        for profile in routes.PROFILES:
+            with self.subTest(profile=profile):
+                self.assertTrue(routes.allowed("GET", path, profile, q=" Тема & q=другая #1 "))
+                self.assertFalse(routes.allowed("GET", path, profile))
+        for q in (None, "", "  ", 1, False, [], {}, "a\nb", "a\x7fb", "a\x85b", "\ud800"):
+            with self.subTest(q=repr(q)):
+                self.assertFalse(routes.allowed("GET", path, "author", q=q))
+        for method, other in (("POST", path), ("GET", "/api/project"),
+                              ("GET", path + "?q=x"), ("GET", path + "#x"),
+                              ("GET", "/api/project/center/requests")):
+            with self.subTest(method=method, path=other):
+                self.assertFalse(routes.allowed(method, other, "author", q="x"))
+        self.assertFalse(routes.allowed("GET", path, "issuer", q="x"))

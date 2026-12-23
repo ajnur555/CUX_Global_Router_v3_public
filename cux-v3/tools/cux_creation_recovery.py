@@ -6,8 +6,15 @@ The caller must validate the source identity and perform the fresh local scan.
 from __future__ import annotations
 
 from copy import deepcopy
+from pathlib import Path
+import sys
 import time
 from uuid import UUID, uuid5
+
+if sys.flags.isolated:
+    _tools_dir = str(Path(__file__).resolve().parent)
+    if _tools_dir not in sys.path:
+        sys.path.insert(0, _tools_dir)
 
 
 def terminal_empty_ready(receipt: dict, now_ms: int, *, freshness_ms: int) -> bool:

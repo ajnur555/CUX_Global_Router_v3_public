@@ -433,7 +433,7 @@ def check(card, tasks_dir, stage, diff=None, now=None, *, inventory_verification
     if zone_data is not None and stage != "wip":
         zones = sibling_module("cux_zones")
         files = parse_diff(diff) if diff and stage in ("pre-install", "release") else []
-        scope, issues = zones.check_zones(card, stage, *zone_data, files, dependency_graph)
+        scope, issues = zones.check_zones(card, stage, *zone_data, files, dependency_graph, cyclic_edges)
         if scope is not None:
             result["zone_scope"] = scope
             (warnings if scope["mode"] == "warn" else errors).extend(issues)
@@ -552,72 +552,7 @@ def git_blobs(repo, trees, paths):
 
 
 def dependency_graph(files, contents, gaps, revision):
-    """Resolve static local imports to tracked files without loading project code."""
-    graph = {p: set() for p in files if p.endswith(PY_EXT + JS_EXT)}
-    py_names = {}
-    for path in sorted(graph):
-        if path.endswith(PY_EXT):
-            name = path[:-3].replace("/", ".")
-            if name.endswith(".__init__"):
-                name = name[:-9]
-            py_names.setdefault(name, set()).add(path)
-            if name.startswith("src."):
-                py_names.setdefault(name[4:], set()).add(path)
-
-    def python_target(name):
-        matches = py_names.get(name, set())
-        return next(iter(matches)) if len(matches) == 1 else None
-
-    for path in sorted(graph):
-        source = contents.get(path)
-        if source is None:
-            continue
-        if path.endswith(PY_EXT):
-            try:
-                nodes = ast.walk(ast.parse(source, filename=path))
-            except (SyntaxError, ValueError, UnicodeError):
-                gaps.append({"revision": revision, "path": path, "reason": "python_parse"})
-                continue
-            for node in nodes:
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        target = python_target(alias.name)
-                        if target and target != path:
-                            graph[path].add(target)
-                elif isinstance(node, ast.ImportFrom):
-                    parts = path.split("/")[:-1]
-                    if node.level:
-                        if node.level > len(parts):
-                            gaps.append({"revision": revision, "path": path, "reason": "relative_python_import"})
-                            continue
-                        prefix = parts[:len(parts) - node.level + 1]
-                        name = ".".join(prefix + ([node.module] if node.module else []))
-                    else:
-                        name = node.module or ""
-                    for alias in node.names:
-                        child = python_target(name + "." + alias.name) if name else python_target(alias.name)
-                        target = child or python_target(name)
-                        if target and target != path:
-                            graph[path].add(target)
-                    if node.level and not python_target(name) and not any(
-                        python_target(name + "." + a.name) for a in node.names
-                    ):
-                        gaps.append({"revision": revision, "path": path, "reason": "unresolved_python_import"})
-        else:
-            for spec in js_imports(source):
-                if not spec.startswith("."):
-                    continue
-                base = posixpath.normpath(posixpath.join(posixpath.dirname(path), spec))
-                candidates = [base] + [base + ext for ext in JS_EXT]
-                if base.endswith((".js", ".mjs", ".cjs")):
-                    candidates += [posixpath.splitext(base)[0] + ext for ext in JS_EXT]
-                candidates += [base + "/index" + ext for ext in JS_EXT]
-                target = next((p for p in candidates if p in graph), None)
-                if target and target != path:
-                    graph[path].add(target)
-                elif target is None:
-                    gaps.append({"revision": revision, "path": path, "reason": "unresolved_js_import", "specifier": spec})
-    return graph
+    return sibling_module("cux_stream_guard_graph").dependency_graph(files, contents, gaps, revision, js_imports)
 
 
 def cyclic_edges(graph):

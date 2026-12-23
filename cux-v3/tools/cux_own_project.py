@@ -5,7 +5,7 @@ import json
 import re
 import sys
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request
 
 if sys.flags.isolated:
@@ -45,9 +45,11 @@ class _OwnTransport(core._Transport):
             raise OwnProjectError("private project origin is unavailable")
         super().__init__(project_id, secret)
 
-    def route(self, method, path, profile, body=None):
-        if not routes.allowed(method, path, profile):
+    def route(self, method, path, profile, body=None, *, q=routes.NO_QUERY):
+        if not routes.allowed(method, path, profile, q=q):
             raise OwnProjectError("route is not permitted")
+        if q is not routes.NO_QUERY and _contains(q, self._secret):
+            raise OwnProjectError("credential cannot be sent in a request query")
         if method in ("GET", "DELETE") and body is not None:
             raise OwnProjectError("request body is not permitted")
         if _contains(body, self._secret):
@@ -60,7 +62,8 @@ class _OwnTransport(core._Transport):
         headers = {"X-Panel-Project-ID": self._project_id, "X-Panel-Project-Key": self._secret}
         if data is not None:
             headers["Content-Type"] = "application/json"
-        request = Request(core._ORIGIN + path, data=data, headers=headers, method=method)
+        query = "" if q is routes.NO_QUERY else "?" + urlencode({"q": q}, encoding="utf-8", errors="strict")
+        request = Request(core._ORIGIN + path + query, data=data, headers=headers, method=method)
         try:
             with self._opener.open(request, timeout=15) as response:
                 status = response.status
@@ -159,13 +162,16 @@ class OwnProjectClient:
             core.compare_project_context(data, self._identity)
         self._check_actor()
 
-    def request(self, method, path, body=None):
-        if not routes.allowed(method, path, self._identity.profile):
+    def request(self, method, path, body=None, *, q=routes.NO_QUERY):
+        if not routes.allowed(method, path, self._identity.profile, q=q):
             raise OwnProjectError("route is not permitted")
         if method != "GET" and self._write_uncertain:
             raise WriteUncertain("previous write outcome unknown; reconcile using a read")
         self._verify()
-        status, data, valid = self._transport.route(method, path, self._identity.profile, body)
+        if q is routes.NO_QUERY:
+            status, data, valid = self._transport.route(method, path, self._identity.profile, body)
+        else:
+            status, data, valid = self._transport.route(method, path, self._identity.profile, body, q=q)
         if method != "GET" and (status is None or status >= 500 or status == 408
                                  or 300 <= status < 400 or (200 <= status < 300 and not valid)):
             self._write_uncertain = True

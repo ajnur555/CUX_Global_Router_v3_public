@@ -13,6 +13,8 @@ import zipfile
 
 BUILDER = Path(__file__).resolve().parents[1] / "scripts" / "build-distributions.py"
 REQUIRED = (
+    "cux-zones.json",
+    "docs/ARCHITECTURE_MAP.md",
     "cux-v3/policies/TASK_SEPARATION.md",
     "cux-v3/templates/TASK_CARD.md",
     "cux-v3/templates/FEATURE_FLAGS_AND_SHADOW.md",
@@ -72,6 +74,17 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         for name in ("CUX-Windows.zip", "CUX-macOS.tar.gz"):
             self.assertEqual((self.output / name).read_bytes(), (other / name).read_bytes())
+
+    def test_requires_architecture_assets_in_manifest(self):
+        original = list(self.manifest["files"])
+        for missing in ("cux-zones.json", "docs/ARCHITECTURE_MAP.md"):
+            with self.subTest(missing=missing):
+                self.manifest["files"] = [entry for entry in original if entry["path"] != missing]
+                self.write_manifest()
+                result = self.run_builder()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(missing, result.stderr)
+                self.assertFalse(self.output.exists())
 
     def test_rejects_bad_inventory_before_output(self):
         original = list(self.manifest["files"])

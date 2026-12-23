@@ -27,6 +27,8 @@ class PacketTests(unittest.TestCase):
                          environment_digest='env-v1', conditions_digest='criteria-v1', source_root=str(self.root),
                          invariants=['preserve'], criteria=['check'], non_goals=['publish'], read_budget=2,
                          files=[dict(path='source.txt', sha256=p.digest(self.source))],
+                         reviewer_delivery=dict(path='proof.txt', sha256=p.digest(self.proof),
+                                                available_chars=100, available_lines=10),
                          evidence=[dict(path='proof.txt', sha256=p.digest(self.proof), scope='test', status='pass')])
 
     def save(self):
@@ -253,6 +255,7 @@ class PacketTests(unittest.TestCase):
                     self.save()
 
     def truncation_packet(self):
+        self.proof.write_text('earlier line\nREC-01 fix', encoding='utf-8')
         self.data['evidence'] = [dict(path='proof.txt', sha256=p.digest(self.proof), scope='test', status='pass')]
         ledger = self.extended_packet()
         previous = self.data['read_budget_extension']
@@ -268,13 +271,13 @@ class PacketTests(unittest.TestCase):
         compact = self.root / 'compact.txt'
         compact.write_text('REC-01 fix')
         compact_ref = dict(path=compact.name, sha256=p.digest(compact))
-        self.data['reviewer_delivery'] = dict(path=compact.name, available_chars=10, available_lines=1)
+        self.data['reviewer_delivery'] = dict(compact_ref, available_chars=10, available_lines=1)
         self.data['evidence'].append(dict(compact_ref, scope='REC-01', status='partial'))
         proof = dict(binding, source_kind='tool_delivery', source_ref='tool-response-21', quote='output truncated',
                      truncated=True, read_number=21, source_read=previous['allowed_read'], allowed_read=compact_ref,
                      previous_extension_sha256=p.extension_hash(previous),
                      open_defect_ids=['REC-01'],
-                     missing_ranges=[dict(start=1, end=1, defect_ids=['REC-01'])])
+                     missing_ranges=[dict(start=1, end=1, source_start=2, source_end=2, defect_ids=['REC-01'])])
         proof_path = self.root / 'truncation.json'
         proof_path.write_text(json.dumps(proof))
         proof_ref = dict(path=proof_path.name, sha256=p.digest(proof_path))
@@ -357,15 +360,15 @@ class PacketTests(unittest.TestCase):
                 ledger, _, _ = self.truncation_packet()
                 packet = self.save()
                 before = ledger.read_bytes()
-                original_read_text = Path.read_text
+                original_read_bytes = Path.read_bytes
 
                 def delivered(path, *args, **kwargs):
                     if path == self.root / 'compact.txt':
-                        return changed
-                    return original_read_text(path, *args, **kwargs)
+                        return changed.encode('utf-8')
+                    return original_read_bytes(path, *args, **kwargs)
 
-                with mock.patch.object(Path, 'read_text', delivered):
-                    with self.assertRaisesRegex(p.PacketError, 'delivery allowance'):
+                with mock.patch.object(Path, 'read_bytes', delivered):
+                    with self.assertRaises(p.PacketError):
                         p.reserve_read(packet, ledger)
                 self.assertEqual(ledger.read_bytes(), before)
 
@@ -407,14 +410,25 @@ class PacketTests(unittest.TestCase):
         with self.assertRaisesRegex(p.PacketError, '32 KiB'):
             self.save()
 
-    def test_truncation_accepts_report_ids_without_original_output_ranges(self):
+    def test_truncation_report_requires_original_output_ranges(self):
         ledger, path, proof = self.truncation_packet()
         proof.update(source_kind='reviewer_final_report', quote='REC-01 remains open after output truncation')
+        del proof['missing_ranges'][0]['source_start']
+        del proof['missing_ranges'][0]['source_end']
         path.write_text(json.dumps(proof))
         sha = p.digest(path)
         self.data['evidence'][-1]['sha256'] = sha
         self.data['read_budget_truncation_extension']['truncation_evidence']['sha256'] = sha
-        self.assertEqual(p.reserve_read(self.save(), ledger), 22)
+        before = ledger.read_bytes()
+        with self.assertRaises(p.PacketError):
+            p.reserve_read(self.save(), ledger)
+        self.assertEqual(ledger.read_bytes(), before)
+        proof['missing_ranges'][0].update(source_start=2, source_end=2)
+        path.write_text(json.dumps(proof))
+        sha = p.digest(path)
+        self.data['evidence'][-1]['sha256'] = sha
+        self.data['read_budget_truncation_extension']['truncation_evidence']['sha256'] = sha
+        self.save()
         proof['quote'] = 'output truncated'
         path.write_text(json.dumps(proof))
         sha = p.digest(path)
@@ -422,6 +436,75 @@ class PacketTests(unittest.TestCase):
         self.data['read_budget_truncation_extension']['truncation_evidence']['sha256'] = sha
         with self.assertRaisesRegex(p.PacketError, 'quote must identify'):
             self.save()
+
+    def test_truncation_maps_all_compact_lines_to_original_ranges(self):
+        ledger, path, proof = self.truncation_packet()
+        self.proof.write_bytes(b'ignored\nREC-01 fix\nskipped\nREC-02 fix\n')
+        source_ref = dict(path='proof.txt', sha256=p.digest(self.proof))
+        self.data['evidence'][0]['sha256'] = source_ref['sha256']
+        previous = self.data['read_budget_extension']
+        previous['allowed_read'] = source_ref
+        state = json.loads(ledger.read_text())
+        state['read_budget_extension'].update(sha256=p.extension_hash(previous), allowed_read=source_ref)
+        ledger.write_text(json.dumps(state))
+        extension = self.data['read_budget_truncation_extension']
+        extension.update(source_read=source_ref, ledger=dict(path=ledger.name, sha256_before=p.digest(ledger)))
+        compact = self.root / 'compact.txt'
+        compact.write_bytes(b'REC-01 fix\nREC-02 fix\n')
+        target = dict(path=compact.name, sha256=p.digest(compact))
+        extension['allowed_read'] = target
+        self.data['evidence'][-2]['sha256'] = target['sha256']
+        self.data['reviewer_delivery'] = dict(target, available_chars=100, available_lines=2)
+        proof.update(source_read=source_ref, allowed_read=target, previous_extension_sha256=p.extension_hash(previous),
+                     open_defect_ids=['REC-01', 'REC-02'], missing_ranges=[
+                         dict(start=1, end=1, source_start=2, source_end=2, defect_ids=['REC-01']),
+                         dict(start=2, end=2, source_start=4, source_end=4, defect_ids=['REC-02'])])
+        path.write_text(json.dumps(proof))
+        self.data['evidence'][-1]['sha256'] = p.digest(path)
+        extension['truncation_evidence']['sha256'] = p.digest(path)
+        self.assertEqual(p.reserve_read(self.save(), ledger), 22)
+
+    def test_truncation_rejects_bad_source_mappings_without_debit(self):
+        for case in ('wrong_source', 'unknown_bound', 'overlap_source', 'overlap_compact', 'extra_compact', 'uncovered_defect'):
+            with self.subTest(case=case):
+                ledger, path, proof = self.truncation_packet()
+                before = ledger.read_bytes()
+                item = proof['missing_ranges'][0]
+                if case == 'wrong_source':
+                    item.update(source_start=1, source_end=1)
+                elif case == 'unknown_bound':
+                    item['source_end'] = 3
+                elif case == 'overlap_source':
+                    proof['missing_ranges'].append(dict(item))
+                elif case == 'overlap_compact':
+                    proof['missing_ranges'].append(dict(item, source_start=1, source_end=1))
+                elif case == 'extra_compact':
+                    compact = self.root / 'compact.txt'
+                    compact.write_bytes(b'earlier line\nextra')
+                    item.update(source_start=1, source_end=1)
+                    ref = self.data['read_budget_truncation_extension']['allowed_read']
+                    ref['sha256'] = p.digest(compact)
+                    self.data['evidence'][-2]['sha256'] = ref['sha256']
+                    self.data['reviewer_delivery'].update(sha256=ref['sha256'], available_chars=100, available_lines=2)
+                    proof['allowed_read'] = ref
+                else:
+                    proof['open_defect_ids'].append('REC-02')
+                path.write_text(json.dumps(proof))
+                sha = p.digest(path)
+                self.data['evidence'][-1]['sha256'] = sha
+                self.data['read_budget_truncation_extension']['truncation_evidence']['sha256'] = sha
+                with self.assertRaises(p.PacketError):
+                    p.reserve_read(self.save(), ledger)
+                self.assertEqual(ledger.read_bytes(), before)
+
+    def test_truncation_rechecks_source_before_debit(self):
+        ledger, _, _ = self.truncation_packet()
+        packet = self.save()
+        before = ledger.read_bytes()
+        self.proof.write_text('tampered source', encoding='utf-8')
+        with self.assertRaisesRegex(p.PacketError, 'hash mismatch'):
+            p.reserve_read(packet, ledger)
+        self.assertEqual(ledger.read_bytes(), before)
 
     def test_truncation_rejects_wrong_reporter_and_cap_above_22(self):
         ledger, _, _ = self.truncation_packet()
@@ -436,11 +519,56 @@ class PacketTests(unittest.TestCase):
             self.save()
 
     def test_reviewer_delivery_checks_tool_allowance_before_read(self):
-        self.data['reviewer_delivery'] = dict(path='proof.txt', available_chars=7, available_lines=1)
+        self.data['reviewer_delivery'] = dict(path='proof.txt', sha256=p.digest(self.proof), available_chars=7, available_lines=1)
         self.save()
         self.data['reviewer_delivery']['available_chars'] = 6
         with self.assertRaisesRegex(p.PacketError, 'delivery allowance'):
             self.save()
+
+    def test_delivery_required_only_for_reservation(self):
+        self.data.pop('reviewer_delivery')
+        packet = self.save()
+        ledger = self.root / 'ledger.json'
+        with self.assertRaisesRegex(p.PacketError, 'missing_context_request'):
+            p.reserve_read(packet, ledger)
+        self.assertFalse(ledger.exists())
+
+    def test_delivery_byte_boundary_and_hash_recheck(self):
+        self.proof.write_bytes(('é' * 16384).encode('utf-8'))
+        self.data['evidence'][0]['sha256'] = p.digest(self.proof)
+        self.data['reviewer_delivery'].update(sha256=p.digest(self.proof), available_chars=20000)
+        packet = self.save()
+        ledger = self.root / 'ledger.json'
+        self.assertEqual(p.reserve_read(packet, ledger), 1)
+        before = ledger.read_bytes()
+        self.proof.write_bytes(('é' * 16384 + 'x').encode('utf-8'))
+        with self.assertRaisesRegex(p.PacketError, 'missing_context_request'):
+            p.reserve_read(packet, ledger)
+        self.assertEqual(ledger.read_bytes(), before)
+        self.data['evidence'][0]['sha256'] = p.digest(self.proof)
+        self.data['reviewer_delivery']['sha256'] = p.digest(self.proof)
+        with self.assertRaisesRegex(p.PacketError, '32 KiB'):
+            self.save()
+
+    def test_delivery_mismatch_and_allowance_never_debit(self):
+        ledger = self.root / 'ledger.json'
+        ledger.write_text(json.dumps(dict(stage_id='stage-1', role='reviewer', reads=1, legacy='keep')))
+        before = ledger.read_bytes()
+        for field, value in (('path', 'source.txt'), ('sha256', '0' * 64),
+                             ('available_chars', 6), ('available_lines', 0)):
+            with self.subTest(field=field):
+                original = self.data['reviewer_delivery'][field]
+                self.data['reviewer_delivery'][field] = value
+                with self.assertRaisesRegex(p.PacketError, 'missing_context_request'):
+                    p.reserve_read(self.save(), ledger)
+                self.assertEqual(ledger.read_bytes(), before)
+                self.data['reviewer_delivery'][field] = original
+        self.assertEqual(p.reserve_read(self.save(), ledger), 2)
+        state = json.loads(ledger.read_text())
+        self.assertEqual(state['legacy'], 'keep')
+        self.assertEqual(state['reviewer_reads'][0]['read_number'], 2)
+        self.assertEqual(state['reviewer_reads'][0]['sha256'], p.digest(self.proof))
+        self.assertEqual(state['reviewer_reads'][0]['revision'], 'v1')
 
 
 if __name__ == '__main__':

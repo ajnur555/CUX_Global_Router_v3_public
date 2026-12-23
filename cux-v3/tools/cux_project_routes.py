@@ -4,15 +4,38 @@ The server additionally enforces record ownership and other object-level rights.
 This client-side check cannot grant those rights.
 """
 import re
+import unicodedata
+from pathlib import Path
+import sys
+
+if sys.flags.isolated:
+    _tools_dir = str(Path(__file__).resolve().parent)
+    if _tools_dir not in sys.path:
+        sys.path.insert(0, _tools_dir)
 
 PROFILES = frozenset(("author", "reader", "coordinator", "designer", "security"))
 ID = r"[0-9a-f]{32}"
+NO_QUERY = object()
 
 
-def allowed(method, path, profile):
+def _valid_search(q):
+    if type(q) is not str or not q.strip() or any(unicodedata.category(c) == "Cc" for c in q):
+        return False
+    try:
+        q.encode("utf-8", errors="strict")
+    except UnicodeError:
+        return False
+    return True
+
+
+def allowed(method, path, profile, *, q=NO_QUERY):
     if (type(profile) is not str or profile not in PROFILES or type(method) is not str
             or type(path) is not str or not re.fullmatch(r"/[A-Za-z0-9._~/-]*", path)
             or any(part in (".", "..", "capture", "captures") for part in path.split("/"))):
+        return False
+    if method == "GET" and path == "/api/project/intake":
+        return _valid_search(q)
+    if q is not NO_QUERY:
         return False
     if re.fullmatch(r"/api/project/center(?:/.*)?", path):
         if method == "GET":
@@ -38,7 +61,7 @@ def allowed(method, path, profile):
                 r"/api/project/workflow", r"/api/project/preflight", r"/api/project/source", r"/api/project/responsibility",
                 r"/api/project/handoffs", rf"/api/project/handoffs/{ID}", r"/api/project/directions",
                 rf"/api/project/directions/{ID}", rf"/api/project/directions/receipts/{ID}",
-                r"/api/project/identifiers", r"/api/project/resolve", r"/api/project/intake", r"/api/project/modules",
+                r"/api/project/identifiers", r"/api/project/resolve", r"/api/project/modules",
                 r"/api/project/ready", r"/api/project/policy", r"/api/project/releases", rf"/api/project/releases/{ID}",
                 rf"/api/project/records/{ID}/context", rf"/api/project/operations/receipts/{ID}",
                 r"/api/project/work-hygiene", r"/api/project/work-hygiene/scopes", r"/api/project/work-hygiene/modules",

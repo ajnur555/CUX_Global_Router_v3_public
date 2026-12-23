@@ -5,9 +5,15 @@ from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
+import sys
 import time
 from urllib.parse import quote
 from uuid import UUID
+
+if sys.flags.isolated:
+    _tools_dir = str(Path(__file__).resolve().parent)
+    if _tools_dir not in sys.path:
+        sys.path.insert(0, _tools_dir)
 
 from cux_creation_recovery import require_fresh_inventory
 

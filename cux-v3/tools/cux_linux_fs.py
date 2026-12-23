@@ -3,6 +3,12 @@ import os
 from pathlib import Path
 import pwd
 import stat
+import sys
+
+if sys.flags.isolated:
+    _tools_dir = str(Path(__file__).resolve().parent)
+    if _tools_dir not in sys.path:
+        sys.path.insert(0, _tools_dir)
 
 
 class LinuxPathError(OSError):

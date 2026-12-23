@@ -1,5 +1,12 @@
 """Windows CurrentUser DPAPI adapter for protected credentials."""
 import os
+import sys
+from pathlib import Path
+
+if sys.flags.isolated:
+    _tools_dir = str(Path(__file__).resolve().parent)
+    if _tools_dir not in sys.path:
+        sys.path.insert(0, _tools_dir)
 
 
 def local_appdata(*, error):

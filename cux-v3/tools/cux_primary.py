@@ -10,9 +10,15 @@ import json
 import os
 import re
 import secrets
+import sys
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+if sys.flags.isolated:
+    _tools_dir = str(Path(__file__).resolve().parent)
+    if _tools_dir not in sys.path:
+        sys.path.insert(0, _tools_dir)
 
 import cux_routine_client as core
 import cux_routine_evidence as evidence

@@ -6,6 +6,7 @@ import sys
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
+from urllib.parse import parse_qsl, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cux-v3" / "tools"))
 import cux_own_project as own
@@ -171,6 +172,70 @@ class OwnProjectTests(unittest.TestCase):
                 own.OwnProjectClient(identity(), "2" * 32, kind="primary")
         with self.assertRaises(ValueError):
             cli.execute({"action": "get", "path": "/api/project", "binding": {}, "headers": {}})
+
+    @patch.object(core, "_ORIGIN", "https://example.invalid")
+    def test_exact_intake_search_transport_and_refusals(self):
+        transport = own._OwnTransport("project", SECRET)
+        response = Mock(status=200)
+        response.read.return_value = b'{"ok":true}'
+        opener = MagicMock()
+        opener.open.return_value.__enter__ = Mock(return_value=response)
+        opener.open.return_value.__exit__ = Mock(return_value=False)
+        transport._opener = opener
+        client = object.__new__(own.OwnProjectClient)
+        client._identity = identity("reader")
+        client._transport = transport
+        q = "  Тема & q=другая #1 + %2F  "
+        path = "/api/project/intake"
+        with patch.object(client, "_verify") as verify:
+            self.assertEqual(client.request("GET", path, q=q), {"ok": True})
+            request = opener.open.call_args.args[0]
+            url = urlsplit(request.full_url)
+            self.assertEqual((url.scheme, url.netloc, url.path, url.fragment),
+                             ("https", "example.invalid", path, ""))
+            self.assertEqual(parse_qsl(url.query, strict_parsing=True), [("q", q)])
+            self.assertEqual(request.get_method(), "GET")
+            self.assertIsNone(request.data)
+            verify.reset_mock()
+            opener.reset_mock()
+            for method, target, value in (("GET", path, None), ("GET", path, ""),
+                                          ("GET", path, "\ud800"), ("GET", path, "x\ny"),
+                                          ("POST", path, q), ("GET", "/api/project", q),
+                                          ("GET", path + "?q=x", q), ("GET", path + "#x", q)):
+                with self.subTest(method=method, target=target, value=repr(value)):
+                    with self.assertRaises(own.OwnProjectError):
+                        client.request(method, target, q=value)
+                    with self.assertRaises(own.OwnProjectError):
+                        transport.route(method, target, "reader", q=value)
+            with self.assertRaises(own.OwnProjectError):
+                client.request("GET", path)
+            verify.assert_not_called()
+            with self.assertRaises(own.OwnProjectError):
+                transport.route("GET", path, "reader", q="prefix " + SECRET)
+            opener.open.assert_not_called()
+
+    def test_cli_exact_search_and_duplicate_fields(self):
+        binding = {"identity": {}, "direction": "direction", "kind": "legacy"}
+        document = {"action": "get", "path": "/api/project/intake", "binding": binding, "q": "Тема & 1"}
+        with patch.object(cli, "_identity", return_value=identity()), \
+             patch.object(own, "OwnProjectClient") as client:
+            cli.execute(document)
+            client.return_value.request.assert_called_once_with("GET", document["path"], None, q=document["q"])
+            client.reset_mock()
+            for changes in ({"q": None}, {"q": ""}, {"q": 1}, {"action": "post"},
+                            {"path": "/api/project"}, {"path": "/api/project/intake?q=x"},
+                            {"query": {"q": "x"}}):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    cli.execute(dict(document, **changes))
+            missing = dict(document)
+            del missing["q"]
+            with self.assertRaises(ValueError):
+                cli.execute(missing)
+            client.assert_not_called()
+        with patch.object(sys, "argv", ["cux_project_cli.py"]), \
+             patch.object(sys, "stdin", io.StringIO('{"q":"one","q":"two"}')), \
+             patch.object(sys, "stdout", new_callable=io.StringIO):
+            self.assertEqual(cli.main(), 1)
 
     def test_redacted_origin_is_refused_without_network(self):
         with patch.object(core, "_ORIGIN", "https://dev.<PRIVATE_DOMAIN>"), \

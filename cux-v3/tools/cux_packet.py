@@ -130,12 +130,16 @@ def validate_truncation_evidence(packet, directory):
     if extension is None:
         return
     target = directory / extension['allowed_read']['path']
+    source = directory / extension['source_read']['path']
     proof_path = directory / extension['truncation_evidence']['path']
-    if digest(target) != extension['allowed_read']['sha256'] or digest(proof_path) != extension['truncation_evidence']['sha256']:
+    source_bytes, target_bytes, proof_bytes = source.read_bytes(), target.read_bytes(), proof_path.read_bytes()
+    if (hashlib.sha256(source_bytes).hexdigest() != extension['source_read']['sha256'] or
+            hashlib.sha256(target_bytes).hexdigest() != extension['allowed_read']['sha256'] or
+            hashlib.sha256(proof_bytes).hexdigest() != extension['truncation_evidence']['sha256']):
         raise PacketError('truncation evidence or target hash mismatch')
-    if target.stat().st_size > 32768:
+    if len(target_bytes) > 32768:
         raise PacketError('truncation read exceeds 32 KiB')
-    proof = json.loads(proof_path.read_text(encoding='utf-8-sig'))
+    proof = json.loads(proof_bytes.decode('utf-8-sig'))
     if not isinstance(proof, dict) or proof.get('source_kind') not in ('tool_delivery', 'reviewer_final_report'):
         raise PacketError('truncation requires actual tool delivery or explicit reviewer final report')
     if proof.get('truncated') is not True or type(proof.get('read_number')) is not int or proof['read_number'] != 21:
@@ -158,17 +162,32 @@ def validate_truncation_evidence(packet, directory):
     ranges = proof.get('missing_ranges')
     if not isinstance(ranges, list) or not ranges:
         raise PacketError('truncation requires exact missing ranges and defect IDs')
-    line_count = len(target.read_text(encoding='utf-8-sig').splitlines())
+    source_lines = source_bytes.splitlines(keepends=True)
+    compact_lines = target_bytes.splitlines(keepends=True)
     covered = set()
+    source_used = set()
+    compact_used = set()
     for item in ranges:
-        if (not isinstance(item, dict) or type(item.get('start')) is not int or type(item.get('end')) is not int or
-                not 1 <= item['start'] <= item['end'] <= line_count or
+        if (not isinstance(item, dict) or set(item) != {'start', 'end', 'source_start', 'source_end', 'defect_ids'} or
+                any(type(item[k]) is not int for k in ('start', 'end', 'source_start', 'source_end')) or
+                not 1 <= item['start'] <= item['end'] <= len(compact_lines) or
+                not 1 <= item['source_start'] <= item['source_end'] <= len(source_lines) or
                 not isinstance(item.get('defect_ids'), list) or not item['defect_ids'] or
                 any(not isinstance(d, str) or d not in ids for d in item['defect_ids'])):
             raise PacketError('truncation requires exact missing ranges and defect IDs')
+        compact_range = set(range(item['start'], item['end'] + 1))
+        source_range = set(range(item['source_start'], item['source_end'] + 1))
+        if (compact_used.intersection(compact_range) or source_used.intersection(source_range) or
+                compact_lines[item['start'] - 1:item['end']] !=
+                source_lines[item['source_start'] - 1:item['source_end']]):
+            raise PacketError('compact ranges must map to identical non-overlapping source lines')
+        compact_used.update(compact_range)
+        source_used.update(source_range)
         covered.update(item['defect_ids'])
     if covered != set(ids):
         raise PacketError('compact ranges must cover the reported open defect IDs')
+    if compact_used != set(range(1, len(compact_lines) + 1)):
+        raise PacketError('compact read contains lines outside the missing ranges')
 
 
 def validate_packet(path):
@@ -269,25 +288,49 @@ def validate_packet(path):
     return packet
 
 
-def validate_reviewer_delivery(packet, directory):
-    """Check a declared tool response allowance before consuming a read."""
+def validate_reviewer_delivery(packet, directory, required=False):
+    """Check one exact evidence target against the remaining tool allowance."""
     delivery = packet.get('reviewer_delivery')
     if delivery is None:
-        if packet.get('read_budget_truncation_extension') is not None:
-            raise PacketError('truncation requires reviewer delivery allowance')
+        if required or packet.get('read_budget_truncation_extension') is not None:
+            raise PacketError('missing_context_request: reviewer delivery allowance required')
         return
-    if not isinstance(delivery, dict) or set(delivery) != {'path', 'available_chars', 'available_lines'}:
-        raise PacketError('invalid reviewer delivery allowance')
-    if not any(e['path'] == delivery['path'] for e in packet['evidence']):
-        raise PacketError('reviewer delivery must name packet evidence')
-    truncation = packet.get('read_budget_truncation_extension')
-    if truncation is not None and delivery['path'] != truncation['allowed_read']['path']:
-        raise PacketError('truncation delivery must name the allowed read')
+    if not isinstance(delivery, dict) or set(delivery) != {'path', 'sha256', 'available_chars', 'available_lines'}:
+        raise PacketError('missing_context_request: invalid reviewer delivery allowance')
+    target = {key: delivery[key] for key in ('path', 'sha256')}
+    matches = [e for e in packet['evidence'] if all(e.get(k) == v for k, v in target.items())]
+    if len(matches) != 1 or not isinstance(matches[0].get('scope'), str) or not matches[0]['scope'].strip():
+        raise PacketError('missing_context_request: reviewer delivery must bind one evidence path, hash and scope')
+    for extension_key in ('read_budget_extension', 'read_budget_truncation_extension'):
+        extension = packet.get(extension_key)
+        if extension is not None and extension['allowed_read'] != target:
+            # At read 22 the compact target supersedes the read 21 target.
+            if extension_key == 'read_budget_extension' and packet.get('read_budget_truncation_extension') is not None:
+                continue
+            raise PacketError('missing_context_request: delivery must match the allowed read')
     if any(type(delivery[k]) is not int or delivery[k] < 1 for k in ('available_chars', 'available_lines')):
-        raise PacketError('invalid reviewer delivery allowance')
-    content = (directory / delivery['path']).read_text(encoding='utf-8-sig')
+        raise PacketError('missing_context_request: invalid reviewer delivery allowance')
+    try:
+        rel = Path(delivery['path'])
+        actual = (directory / rel).resolve(strict=True)
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        raise PacketError('missing_context_request: reviewer delivery unavailable') from exc
+    if rel.is_absolute() or not actual.is_relative_to(directory) or not actual.is_file():
+        raise PacketError('missing_context_request: reviewer delivery escapes packet directory')
+    try:
+        data = actual.read_bytes()
+    except OSError as exc:
+        raise PacketError('missing_context_request: reviewer delivery unavailable') from exc
+    if len(data) > 32768 or hashlib.sha256(data).hexdigest() != target['sha256']:
+        raise PacketError('missing_context_request: reviewer delivery allowance size or hash mismatch (32 KiB maximum)')
+    try:
+        content = data.decode('utf-8-sig')
+    except UnicodeError as exc:
+        raise PacketError('missing_context_request: reviewer delivery must be UTF-8') from exc
     if len(content) > delivery['available_chars'] or len(content.splitlines()) > delivery['available_lines']:
-        raise PacketError('reviewer evidence exceeds declared tool delivery allowance; prepare compact evidence first')
+        raise PacketError('missing_context_request: reviewer evidence exceeds declared tool delivery allowance')
+    return dict(target, scope=matches[0]['scope'], available_chars=delivery['available_chars'],
+                available_lines=delivery['available_lines'])
 
 
 def reserve_read(packet, ledger_path):
@@ -310,20 +353,19 @@ def reserve_read(packet, ledger_path):
         ledger = Path(ledger_path).resolve()
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         raise PacketError('ledger path is invalid') from exc
-    if extension is not None:
-        # An extended packet must come from validate_packet and still be exact.
+    if extension is not None or packet['role'] == 'reviewer':
+        # Reservations must use the unchanged validated packet.
         packet_path = Path(packet.get('_packet_path', ''))
         if not packet_path.is_file():
-            raise PacketError('extension requires the unchanged validated packet')
+            raise PacketError('missing_context_request: unchanged validated packet required')
         packet_bytes = packet_path.read_bytes()
         public_packet = {k: v for k, v in packet.items() if not k.startswith('_')}
         if (hashlib.sha256(packet_bytes).hexdigest() != packet.get('_packet_sha256') or
                 json.loads(packet_bytes.decode('utf-8-sig')) != public_packet):
-            raise PacketError('extension requires the unchanged validated packet')
+            raise PacketError('missing_context_request: unchanged validated packet required')
+    if extension is not None:
         validate_truncation_evidence(packet, packet_path.parent)
         truncation = packet.get('read_budget_truncation_extension')
-        if truncation is not None:
-            validate_reviewer_delivery(packet, packet_path.parent)
         ledger_binding = truncation['ledger'] if truncation is not None else extension['ledger']
         actual = (packet_path.parent / ledger_binding['path']).resolve(strict=True)
         if not actual.is_relative_to(packet_path.parent) or actual != ledger or not ledger.is_file():
@@ -381,6 +423,15 @@ def reserve_read(packet, ledger_path):
         if state['reads'] >= budget:
             label = 'publication' if packet['role'] == 'publisher' else 'review'
             raise PacketError(f'missing_context_request: {label} read budget exhausted; not PASS')
+        if packet['role'] == 'reviewer':
+            # Check under the ledger lock immediately before debiting the read.
+            delivery = validate_reviewer_delivery(packet, packet_path.parent, required=True)
+            records = state.setdefault('reviewer_reads', [])
+            if not isinstance(records, list):
+                raise PacketError('stage ledger reviewer history is invalid')
+            records.append(dict(delivery, read_number=state['reads'] + 1,
+                                stage_id=packet['stage_id'], revision=packet['revision'],
+                                packet_sha256=packet['_packet_sha256']))
         state['reads'] += 1
         temp = ledger.with_name(ledger.name + '.tmp')
         with temp.open('x', encoding='utf-8') as out:
