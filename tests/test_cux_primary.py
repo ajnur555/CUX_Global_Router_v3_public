@@ -63,16 +63,82 @@ class PrimaryTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return patcher.start()
 
-    def binding(self, profile="author"):
-        return routine.PrimaryPreGrantBinding("project", self.project["project_id"],
+    def binding(self, profile="author", project_id="project"):
+        return routine.PrimaryPreGrantBinding(project_id, self.project["project_id"],
                                               self.actor, "own-device", profile)
 
-    def prepare(self, profile="author", mode=None):
-        binding = self.binding(profile)
+    def prepare(self, profile="author", mode=None, *, approved_direction=True,
+                workspace_id=None, include_native_id=True, include_courier_false=False):
+        approved_name = "Проверяемая задача " + uuid.uuid4().hex[:8] if mode == "approved_name" else None
+        if approved_name is not None:
+            self.native["read_thread"]["title"] = " ".join(approved_name.split())
+        binding = self.binding(profile, workspace_id or "project")
         verifier = primary.PrimaryPreGrant(binding).prepare_verifier(native=self.native)
         self.assertRegex(verifier, r"^[0-9a-f]{64}$")
         native = binding.native_project_id
         client, grant, token, principal, direction = (uuid.uuid4().hex for _ in range(5))
+        if mode == "approved_name":
+            approval_id = uuid.uuid4().hex
+            name = approved_name
+            approved = dict(approval_id=approval_id, name=name, thread_id=self.actor,
+                            native_project_id=native, host_id=binding.device_id,
+                            direction_id=direction if approved_direction else None,
+                            profile=profile, created_epoch=self.epoch,
+                            human_request=dict(actor="human", source="owner", at="2026-01-01T04:05:06Z",
+                                               quote="Первичная регистрация"))
+            if workspace_id is not None:
+                approved["workspace_id"] = workspace_id
+            approval_record = dict(version=1, approval=approved,
+                                   principal_user=principal if approved_direction else None,
+                                   created_at="2026-01-01T04:05:06Z", previous_approval_id=None)
+            direction_id = direction if approved_direction else hashlib.sha256(
+                ("issuer-named-approval-v1:direction:" + approval_id).encode("ascii")).hexdigest()[:32]
+            client = hashlib.sha256(
+                ("issuer-named-approval-v1:grant:" + approval_id).encode("ascii")).hexdigest()[:32]
+            identity = routine.AssignmentIdentity(binding.project_id, native, self.actor,
+                binding.device_id, direction_id, principal, token, profile, self.epoch,
+                True, False, True, None, grant)
+            stamp = "2026-01-01T04:05:06Z"
+            human = approved["human_request"]
+            shared = dict(native_project_id=native, thread_id=self.actor, host_id=binding.device_id,
+                          profile=profile, human_request=human)
+            body = dict(shared, title=" ".join(name.split()), created_epoch=self.epoch,
+                        project_token_hash=verifier, mode="approved_name", direction_id=direction_id)
+            if approved_direction:
+                body["principal_user"] = principal
+            receipt = dict(shared, version=1, mode="approved_name", approval_id=approval_id,
+                           client_id=client, grant_id=grant, token_id=token,
+                           principal_user=principal,
+                           direction_id=direction_id, confirmation_required=True, created_at=stamp,
+                           namespace_receipt_sha256=hashlib.sha256(b"namespace receipt").hexdigest())
+            if workspace_id is not None:
+                receipt.update(project_id=workspace_id, api_only=True, courier_continuity=False)
+            request = dict(mode="approved_name", name=name, project_token_hash=verifier)
+            if include_native_id:
+                request["native_project_id"] = native
+            if include_courier_false:
+                request["courier_transport"] = False
+            endpoint = dict(native_project_id=native, thread_id=self.actor, device_id=binding.device_id,
+                            token_id=token, direction_id=direction_id, created_epoch=self.epoch,
+                            api_only=True, courier_continuity=False, current=1, confirmed=1,
+                            issuer_grant_id=grant)
+            self.context = dict(project_id=binding.project_id, author_thread=self.actor, profile=profile,
+                                routing=dict(host_id=binding.device_id), native_binding=endpoint,
+                                issuer_grant_id=grant)
+            self.confirmation = dict(confirmed=True, grant_id=grant)
+            canonical = json.dumps(body, sort_keys=True, ensure_ascii=False,
+                                   separators=(",", ":")).encode()
+            row = dict(client_id=client, request_hash=hashlib.sha256(canonical).hexdigest(),
+                       issuer_thread=str(uuid.uuid4()), target_thread=self.actor,
+                       native_project_id=native, host_id=binding.device_id,
+                       direction_id=direction_id, project_token_id=token, profile=profile,
+                       receipt=receipt, created_at=stamp)
+            self.options = dict(native=self.native, issuer_request=request, entry=row,
+                                issuer_receipt_sha256=routine._document_hash(receipt),
+                                scopes=list(routine._NAMED_SCOPES[profile]),
+                                approved_name_approval=approval_record)
+            self.item = identity
+            return verifier
         identity = routine.AssignmentIdentity(binding.project_id, native, self.actor, binding.device_id,
             direction, principal, token, profile, self.epoch, bool(mode), not mode, True, None, grant if mode else None)
         stamp = "2026-01-01T04:05:06Z"
@@ -145,15 +211,100 @@ class PrimaryTests(unittest.TestCase):
 
     def test_primary_to_source_all_profiles_and_grant_forms(self):
         for profile in ("reader", "author", "designer", "security", "coordinator"):
-            for mode in (None, "existing_direction", "registered_direction"):
+            for mode in (None, "existing_direction", "registered_direction", "approved_name"):
                 with self.subTest(profile=profile, mode=mode):
                     self.actor = str(uuid.uuid4())
                     self.native["read_thread"]["thread_id"] = os.environ["CODEX_THREAD_ID"] = self.actor
-                    verifier = self.prepare(profile, mode)
+                    verifier = (self.prepare(profile, mode, approved_direction=False,
+                                             include_courier_false=True)
+                                if mode == "approved_name" else self.prepare(profile, mode))
                     self.confirm_and_reopen(verifier)
                     final, proof = evidence.primary_paths(self.item, routine)
                     for path in (final, proof):
                         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_approved_name_preserves_exact_direction_and_principal(self):
+        verifier = self.prepare("author", "approved_name", approved_direction=True,
+                                include_native_id=False)
+        approval = self.options["approved_name_approval"]["approval"]
+        self.assertEqual(self.item.direction_id, approval["direction_id"])
+        self.assertEqual(self.item.principal_user_id,
+                         self.options["approved_name_approval"]["principal_user"])
+        self.assertNotIn("principal_user", self.options["issuer_request"])
+        self.assertNotIn("courier_transport", self.options["entry"]["receipt"])
+        self.confirm_and_reopen(verifier)
+
+    def test_approved_name_workspace_flags_and_new_direction_hash(self):
+        workspace = "workspace-" + uuid.uuid4().hex
+        verifier = self.prepare("author", "approved_name", approved_direction=False,
+                                workspace_id=workspace, include_courier_false=True)
+        approval = self.options["approved_name_approval"]["approval"]
+        receipt = self.options["entry"]["receipt"]
+        expected_direction = hashlib.sha256(
+            ("issuer-named-approval-v1:direction:" + approval["approval_id"]).encode("ascii")
+        ).hexdigest()[:32]
+        self.assertEqual(self.item.direction_id, expected_direction)
+        self.assertIsNone(self.options["approved_name_approval"]["principal_user"])
+        self.assertEqual(receipt["project_id"], workspace)
+        self.assertIs(receipt["api_only"], True)
+        self.assertIs(receipt["courier_continuity"], False)
+        self.assertEqual(self.item.project_id, workspace)
+        self.confirm_and_reopen(verifier)
+
+    def test_approved_name_rejects_mismatched_request_approval_and_receipt(self):
+        self.prepare("security", "approved_name", approved_direction=True)
+        bad_requests = (
+            {"name": "Другая задача"},
+            {"project_token_hash": "0" * 64},
+            {"native_project_id": str(uuid.uuid4())},
+            {"courier_transport": True},
+            {"extra": "unsupported"},
+        )
+        for change in bad_requests:
+            options = deepcopy(self.options)
+            options["issuer_request"].update(change)
+            with self.subTest(change=change), self.assertRaises(routine.RoutineError):
+                primary.PrimaryRecipient(self.item, **options)
+        for field, value in (("approval_id", uuid.uuid4().hex), ("name", "Другая задача"),
+                             ("thread_id", str(uuid.uuid4())), ("native_project_id", str(uuid.uuid4())),
+                             ("host_id", "other-device"), ("profile", "coordinator"),
+                             ("created_epoch", self.epoch + 1), ("created_epoch", float(self.epoch)),
+                             ("direction_id", uuid.uuid4().hex)):
+            options = deepcopy(self.options)
+            options["approved_name_approval"]["approval"][field] = value
+            with self.subTest(approval_field=field), self.assertRaises(routine.RoutineError):
+                primary.PrimaryRecipient(self.item, **options)
+        options = deepcopy(self.options)
+        options["approved_name_approval"]["principal_user"] = uuid.uuid4().hex
+        with self.assertRaises(routine.RoutineError):
+            primary.PrimaryRecipient(self.item, **options)
+        options = deepcopy(self.options)
+        options["entry"]["request_hash"] = "0" * 64
+        with self.assertRaises(routine.RoutineError):
+            primary.PrimaryRecipient(self.item, **options)
+        for field, value in (("client_id", "0" * 32), ("approval_id", uuid.uuid4().hex),
+                             ("direction_id", uuid.uuid4().hex),
+                             ("principal_user", uuid.uuid4().hex),
+                             ("expected_predecessor_token_id", uuid.uuid4().hex),
+                             ("courier_transport", True), ("project_id", "different-project"),
+                             ("api_only", False), ("courier_continuity", True)):
+            options = deepcopy(self.options)
+            options["entry"]["receipt"][field] = value
+            options["issuer_receipt_sha256"] = routine._document_hash(options["entry"]["receipt"])
+            with self.subTest(receipt_field=field), self.assertRaises(routine.RoutineError):
+                primary.PrimaryRecipient(self.item, **options)
+        options = deepcopy(self.options)
+        options["approved_name_approval"]["previous_approval_id"] = uuid.uuid4().hex
+        with self.assertRaises(routine.RoutineError):
+            primary.PrimaryRecipient(self.item, **options)
+        options = deepcopy(self.options)
+        options["approved_name_approval"]["approval"]["predecessor_thread_id"] = str(uuid.uuid4())
+        with self.assertRaises(routine.RoutineError):
+            primary.PrimaryRecipient(self.item, **options)
+        options = deepcopy(self.options)
+        del options["approved_name_approval"]
+        with self.assertRaises(routine.RoutineError):
+            primary.PrimaryRecipient(self.item, **options)
 
     def test_local_pregrant_is_stable_and_bound_before_issuance(self):
         binding = self.binding()
@@ -266,7 +417,7 @@ class PrimaryTests(unittest.TestCase):
             return records[data]
 
         with patch.object(routine, "_dpapi", side_effect=dpapi):
-            self.confirm_and_reopen(self.prepare(mode="existing_direction"))
+            self.confirm_and_reopen(self.prepare(mode="approved_name", approved_direction=False))
             path, _ = evidence.primary_paths(self.item, routine)
             self.assertEqual(path.suffix, ".dpapi")
             self.assertIn(path.read_bytes(), records)
@@ -287,7 +438,7 @@ class PrimaryTests(unittest.TestCase):
 
         with patch.object(mac, "root", return_value=self.root), patch.object(mac, "_no_acl"), \
                 patch.object(routine, "_keychain", side_effect=keychain) as lookup:
-            verifier = self.prepare()
+            verifier = self.prepare(mode="approved_name", approved_direction=False)
             lookup.reset_mock()
             changed = primary.PrimaryPreGrant(replace(self.binding(), device_id="other"))
             with self.assertRaises(routine.RoutineError):

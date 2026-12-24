@@ -318,7 +318,7 @@ class Journal:
         self._path = context.root / ("routine-" + context.receipt["operation_id"] + "-" + context.role + ".json")
         handoff._assert_under_root(self._path, context.root, "Routine intent")
 
-    def claim(self, expected, *, pending=None):
+    def claim(self, expected, *, pending=None, r4=False):
         context = self._context
         with _before_write(context):
             binding = _expected_binding(context, expected)
@@ -326,15 +326,22 @@ class Journal:
                 checked_receipt(pending, binding, "pending")
             elif pending is not None:
                 raise RoutineError("source cannot claim a confirmation")
+            if type(r4) is not bool or (r4 and context.role != "successor"):
+                raise RoutineError("invalid Routine intent version")
             for event in ("result", "readback-pending", "readback-confirmed", "readback-unavailable"):
                 if _guard_path(self._event_path(event), missing=True):
                     raise RoutineError("prior evidence exists; only exact-operation readback is allowed")
-            _write_record(self._path, {"role": context.role, "actor": context.actor, "binding": binding})
+            record = {"role": context.role, "actor": context.actor, "binding": binding}
+            if r4:
+                record["r4"] = True
+            _write_record(self._path, record)
 
     def _binding(self):
         context = self._context
         record = _read_record(self._path)
-        if (set(record) != {"role", "actor", "binding"} or record["role"] != context.role
+        if (set(record) not in ({"role", "actor", "binding"}, {"role", "actor", "binding", "r4"})
+                or ("r4" in record and (record["r4"] is not True or context.role != "successor"))
+                or record["role"] != context.role
                 or record["actor"] != context.actor):
             raise RoutineError("Routine intent does not belong to this actor")
         binding = _expected_binding(context, record["binding"])
@@ -420,6 +427,7 @@ class Journal:
 
 @dataclass(frozen=True)
 class PreviousAssignment:
+    # Legacy receipts use their succession ID; R4 atomic receipts use the CUX operation ID.
     id: str
     predecessor_thread: str
     source_host: str
@@ -455,88 +463,7 @@ class PrimaryPreGrantBinding:
 
 
 def compare_project_context(response: dict, identity: AssignmentIdentity) -> None:
-    """Compare a project read with independently established facts.
-
-    This comparison cannot establish authority or resolve a protected assignment.
-    """
-    def require(actual, expected):
-        if type(actual) is not type(expected) or actual != expected:
-            raise RoutineError("project context does not match independent registration")
-
-    if not isinstance(identity, AssignmentIdentity):
-        raise RoutineError("independent assignment required")
-    strings = (identity.project_id, identity.native_project_id, identity.thread_id,
-               identity.device_id, identity.direction_id, identity.principal_user_id,
-               identity.token_id, identity.profile)
-    if (any(type(value) is not str or not value.strip() for value in strings)
-            or identity.profile not in ("author", "reader", "coordinator", "designer", "security")
-            or type(identity.created_epoch) is not int or not 1 <= identity.created_epoch <= 2**53 - 1
-            or type(identity.api_only) is not bool
-            or identity.courier_continuity is not (not identity.api_only)
-            or identity.previous_known is not True
-            or not isinstance(response, dict)):
-        raise RoutineError("ordinary independent assignment required")
-    try:
-        binding = response["native_binding"]
-        routing = response["routing"]
-        if not isinstance(binding, dict) or not isinstance(routing, dict):
-            raise RoutineError("project context is incomplete")
-        grant = identity.issuer_grant_id
-        if grant is not None:
-            if type(grant) is not str or not grant.strip():
-                raise RoutineError("independent ordinary grant required")
-            require(response["issuer_grant_id"], grant)
-            require(binding["issuer_grant_id"], grant)
-            if ("access_succession" in response or "scopes" in response
-                    or any(key in routing for key in ("thread_id", "ready", "api_only", "courier_continuity"))
-                    or identity.previous is not None):
-                raise RoutineError("mixed or unverified grant context")
-        elif "issuer_grant_id" in response or binding.get("issuer_grant_id") is not None:
-            raise RoutineError("unexpected grant context")
-        for key, value in (("project_id", identity.project_id), ("author_thread", identity.thread_id),
-                           ("profile", identity.profile)):
-            require(response[key], value)
-        require(routing["host_id"], identity.device_id)
-        for key in ("native_project_id", "thread_id", "device_id", "direction_id", "token_id",
-                    "created_epoch", "api_only", "courier_continuity"):
-            require(binding[key], getattr(identity, key))
-        for key in ("current", "confirmed"):
-            if type(binding[key]) not in (int, bool) or binding[key] != 1:
-                raise RoutineError("project binding is not current and confirmed")
-        if grant is not None:
-            previous = None
-        elif identity.api_only:
-            require(routing["thread_id"], identity.thread_id)
-            require(routing["api_only"], True)
-            require(routing["courier_continuity"], False)
-            previous = response["access_succession"]
-        else:
-            if "access_succession" in response:
-                raise RoutineError("unexpected succession receipt")
-            previous = None
-        expected = identity.previous
-        if expected is None:
-            if previous is not None:
-                raise RoutineError("unexpected previous succession")
-        else:
-            if (not identity.api_only or not isinstance(expected, PreviousAssignment)
-                    or any(type(value) is not str or not value.strip() for value in
-                           (expected.id, expected.predecessor_thread, expected.source_host,
-                            expected.predecessor_token_id)) or not isinstance(previous, dict)):
-                raise RoutineError("previous succession proof required")
-            fields = {"version": 1, "id": expected.id, "project_id": identity.project_id,
-                      "native_project_id": identity.native_project_id, "direction_id": identity.direction_id,
-                      "principal_user_id": identity.principal_user_id, "profile": identity.profile,
-                      "predecessor_thread": expected.predecessor_thread, "source_host": expected.source_host,
-                      "predecessor_token_id": expected.predecessor_token_id, "successor_thread": identity.thread_id,
-                      "target_host": identity.device_id, "successor_token_id": identity.token_id,
-                      "created_epoch": identity.created_epoch, "state": "confirmed", "principal_preserved": True,
-                      "history_rewritten": False, "old_credential_revoked": True,
-                      "api_only": identity.api_only, "courier_continuity": identity.courier_continuity}
-            for key, value in fields.items():
-                require(previous[key], value)
-    except KeyError:
-        raise RoutineError("project context is incomplete") from None
+    return source_evidence.compare_project_context(response, identity, core=sys.modules[__name__])
 
 
 def source_authority():
@@ -548,7 +475,7 @@ def _dpapi(data, *, protect):
     return windows_dpapi.dpapi(data, protect=protect, error=RoutineError)
 
 
-def _storage_account(identity, purpose, operation=None):
+def _storage_account(identity, purpose, operation=None, *, unassigned_recipient=False):
     if purpose == "primary-pregrant":
         if (not isinstance(identity, PrimaryPreGrantBinding) or operation is not None
                 or identity.profile not in ("author", "reader", "coordinator", "designer", "security")
@@ -569,7 +496,10 @@ def _storage_account(identity, purpose, operation=None):
     # Validate independent facts before constructing any protected-store lookup.
     strings = (identity.project_id, identity.native_project_id, identity.thread_id,
                identity.device_id, identity.direction_id, identity.principal_user_id,
-               identity.token_id, identity.profile)
+               identity.profile)
+    if not (purpose == "recipient" and unassigned_recipient is True and identity.token_id is None) and (
+            type(identity.token_id) is not str or not identity.token_id.strip()):
+        raise RoutineError("invalid independent storage token")
     if (any(type(v) is not str or not v.strip() for v in strings)
             or identity.profile not in ("author", "reader", "coordinator", "designer", "security")
             or identity.previous_known is not True or type(identity.created_epoch) is not int
@@ -599,8 +529,8 @@ def _keychain(account, *, value=None, delete_matching=None):
 class ProtectedStorage:
     """One exact source or recipient item in the operating system's own store."""
 
-    def __init__(self, identity, purpose, *, operation=None, path=None):
-        self._account = _storage_account(identity, purpose, operation)
+    def __init__(self, identity, purpose, *, operation=None, path=None, unassigned_recipient=False):
+        self._account = _storage_account(identity, purpose, operation, unassigned_recipient=unassigned_recipient)
         self._purpose = purpose
         self._identity = identity
         self._path = Path(path) if path is not None else None
@@ -726,6 +656,8 @@ class RecipientStore:
         if (type(context.created_epoch) is not int or context.created_epoch <= 0
                 or type(identity.created_epoch) is not int or identity.created_epoch != context.created_epoch):
             raise RoutineError("recipient creation epoch does not match local CUX context")
+        if identity.token_id is None and (named_bound or identity.issuer_grant_id is not None):
+            raise RoutineError("incomplete identity is allowed only for Routine recipient")
         _revalidate(context)
         _uuid(context.actor)
         _uuid(context.receipt.get("operation_id"))
@@ -733,7 +665,7 @@ class RecipientStore:
         self._path = self._recipient_path() if sys.platform != "darwin" else None
         self._storage = ProtectedStorage(identity, "named-bound" if named_bound else "recipient",
                                          operation=context.receipt["operation_id"],
-                                         path=self._path)
+                                         path=self._path, unassigned_recipient=identity.token_id is None)
 
     def _recipient_path(self):
         return _recipient_path(self._context.actor, self._context.receipt["operation_id"])
@@ -761,6 +693,9 @@ class RecipientStore:
     def prepare_verifier(self):
         with _before_write(self._context):
             path = self._checked_path()
+            if self._storage._identity.token_id is None:
+                source_evidence.recipient_marker(self._context, self._storage._identity,
+                                                create=True, core=sys.modules[__name__])
             _named_check(not _guard_path(_named_path(self._context, "pregrant"), missing=True))
             _ensure_recipient_directory(path)
             if self._storage.exists():
@@ -866,7 +801,8 @@ def _accepted_recipient(identity, direction, predecessor, operation):
     path = root / ("routine-" + operation + "-successor.json")
     handoff._assert_under_root(path, root, "Routine intent")
     record = _read_record(path)
-    if (set(record) != {"role", "actor", "binding"} or record["role"] != "successor"
+    if (set(record) not in ({"role", "actor", "binding"}, {"role", "actor", "binding", "r4"})
+            or ("r4" in record and record["r4"] is not True) or record["role"] != "successor"
             or record["actor"] != identity.thread_id or not isinstance(record["binding"], dict)):
         raise RoutineError("previous recipient intent does not belong to this actor")
     binding = record["binding"]
@@ -909,6 +845,8 @@ def _accepted_recipient(identity, direction, predecessor, operation):
             confirmed = True
     if not confirmed:
         raise RoutineError("previous recipient confirmation is missing")
+    source_evidence.check_recipient_pin(root, binding, identity, r4=record.get("r4") is True,
+                                        core=sys.modules[__name__])
     return binding
 
 
@@ -994,7 +932,7 @@ class SourceClient:
 class RecipientClient:
     """Recipient reads and confirms only its own created operation."""
 
-    def __init__(self, source_id, native_project_id, direction, identity, expected):
+    def __init__(self, source_id, native_project_id, direction, identity, expected, *, predecessor_token_id=None):
         context = created_context(source_id, native_project_id, direction, "successor")
         binding = _expected_binding(context, expected)
         _identity_binding(identity, binding, successor=True)
@@ -1003,7 +941,18 @@ class RecipientClient:
         if hashlib.sha256(secret.encode("ascii")).hexdigest() != binding["project_token_hash"]:
             raise RoutineError("recipient verifier mismatch")
         self._context, self._binding, self._identity = context, binding, identity
+        self._predecessor_token_id = predecessor_token_id
         self._transport = _Transport(identity.project_id, secret)
+
+    def _checked_r4(self):
+        core = sys.modules[__name__]
+        r4 = source_evidence.recipient_marker(self._context, self._identity, core=core)
+        if self._identity.token_id is None and not r4:
+            raise RoutineError("Routine pre-stage marker is missing")
+        if r4:
+            source_evidence.r4_predecessor_id(self._context, self._identity,
+                                              self._predecessor_token_id, core=core)
+        return r4
 
     def confirm_once(self):
         context = self._context
@@ -1014,24 +963,39 @@ class RecipientClient:
         if status != 200:
             raise RoutineError("pending operation unavailable; do not confirm")
         checked_receipt(pending, binding, "pending")
+        r4 = self._checked_r4()
         journal = Journal(context)
-        journal.claim(binding, pending=pending)
+        journal.claim(binding, pending=pending, r4=r4)
         _revalidate(context)
         status, response = self._transport._request("confirm", binding["operation_id"],
             body={key: binding[key] for key in _CONFIRM_FIELDS})
         proof = journal.record_result(status, response)
-        _project_check(self._transport, self._identity)
-        return proof
+        return self._confirmed(proof, r4)
+
+    def _confirmed(self, proof, r4):
+        if not r4:
+            _project_check(self._transport, self._identity)
+            return proof
+        status, response = self._transport._request("context")
+        if status != 200:
+            raise RoutineError("own project context is unavailable")
+        self._identity = source_evidence.pin_recipient(self._context, self._binding,
+            self._identity, response, self._predecessor_token_id, core=sys.modules[__name__])
+        return dict(proof, identity=asdict(self._identity))
 
     def readback(self):
         _revalidate(self._context)
         journal = Journal(self._context)
         if journal.status()["binding"] != self._binding:
             raise RoutineError("operation binding changed")
+        intent = _read_record(journal._path)
+        r4 = intent.get("r4") is True
+        if self._checked_r4() != r4:
+            raise RoutineError("Routine pre-stage marker is missing or unexpected")
         status, response = self._transport._request("read", self._binding["operation_id"])
         proof = journal.record_readback(status, response)
         if proof["state"] == "confirmed":
-            _project_check(self._transport, self._identity)
+            return self._confirmed(proof, r4)
         return proof
 
 

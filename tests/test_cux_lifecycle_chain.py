@@ -5,6 +5,7 @@ import sys
 import unittest
 import uuid
 from contextlib import ExitStack
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,22 +26,20 @@ def uid():
 
 def context_for(item):
     result = routine_tests.OrdinaryRolesTests.grant_context(item)
-    if item.previous:
+    if item.issuer_grant_id is None:
         result.pop("issuer_grant_id")
         result["native_binding"].pop("issuer_grant_id")
+    if item.previous:
         prev = item.previous
+        result["scopes"] = list(core._NAMED_SCOPES[item.profile])
         result["routing"].update(thread_id=item.thread_id, ready=False, api_only=True,
                                  courier_continuity=False)
         result["access_succession"] = dict(
-            version=1, id=prev.id, project_id=item.project_id,
+            operation_id=prev.id, project_id=item.project_id,
             native_project_id=item.native_project_id, direction_id=item.direction_id,
-            principal_user_id=item.principal_user_id, profile=item.profile,
-            predecessor_thread=prev.predecessor_thread, source_host=prev.source_host,
-            predecessor_token_id=prev.predecessor_token_id, successor_thread=item.thread_id,
-            target_host=item.device_id, successor_token_id=item.token_id,
-            created_epoch=item.created_epoch, state="confirmed", principal_preserved=True,
-            history_rewritten=False, old_credential_revoked=True, api_only=True,
-            courier_continuity=False)
+            profile=item.profile, source_thread_id=prev.predecessor_thread,
+            successor_thread_id=item.thread_id, device_id=item.device_id,
+            current=True, confirmed=True, courier_continuity=False)
     return result
 
 
@@ -51,13 +50,33 @@ class LifecycleChainTests(unittest.TestCase):
         client = own.OwnProjectClient(item, item.direction_id, kind=kind, **options)
         self.assertEqual(client.request("GET", "/api/project"), {"ok": True})
 
+    def assert_r4_context_drift_refused(self, contexts, verifier, check):
+        for field in ("scopes", "ready"):
+            invalid = deepcopy(contexts[verifier])
+            if field == "scopes":
+                invalid["scopes"].append(invalid["scopes"][0])
+            else:
+                invalid["routing"]["ready"] = True
+            with self.subTest(field=field), patch.dict(contexts, {verifier: invalid}):
+                with self.assertRaisesRegex(core.RoutineError, "permissions or routing mismatch"):
+                    check()
+
     def test_primary_two_routine_rotations_all_profiles(self):
+        self.run_primary_two_routine_rotations("registered_direction")
+
+    def test_approved_name_two_routine_rotations_all_profiles(self):
+        self.run_primary_two_routine_rotations("approved_name")
+
+    def test_native_two_routine_rotations_all_profiles(self):
+        self.run_primary_two_routine_rotations(None)
+
+    def run_primary_two_routine_rotations(self, mode):
         for profile in PROFILES:
             with self.subTest(profile=profile), ExitStack() as stack:
                 fixture = primary_tests.PrimaryTests()
                 fixture.setUp()
                 stack.callback(fixture.doCleanups)
-                verifier = fixture.prepare(profile, "registered_direction")
+                verifier = fixture.prepare(profile, mode)
                 fixture.confirm_and_reopen(verifier)
                 item = fixture.item
                 actor = [item.thread_id]
@@ -78,14 +97,19 @@ class LifecycleChainTests(unittest.TestCase):
                 stack.enter_context(patch.object(core, "prepared_source",
                     side_effect=lambda *args: {k: active[0].receipt[k]
                                                for k in ("operation_id", "handoff_sha256")}))
-                expected = [None]
+                expected, is_confirmed, actions = [None], [False], []
                 def request(transport, action, *args, **kwargs):
+                    actions.append(action)
                     if action == "context":
                         digest = hashlib.sha256(transport._secret.encode("ascii")).hexdigest()
                         return 200, contexts[digest]
-                    if action == "stage" or action == "read":
+                    if action == "stage":
+                        is_confirmed[0] = False
                         return 200, dict(expected[0], state="pending", old_credential_revoked=False)
-                    if action == "confirm":
+                    if action == "read" and not is_confirmed[0]:
+                        return 200, dict(expected[0], state="pending", old_credential_revoked=False)
+                    if action == "confirm" or action == "read":
+                        is_confirmed[0] = True
                         return 200, dict(expected[0], state="confirmed", old_credential_revoked=True)
                     raise AssertionError(action)
 
@@ -93,6 +117,9 @@ class LifecycleChainTests(unittest.TestCase):
                 stack.enter_context(patch.object(own._OwnTransport, "route",
                                                  return_value=(200, {"ok": True}, True)))
                 self.assert_working(item, "primary")
+                previous_source = previous_operation = previous_verifier = None
+                check_r4_failures = mode == "approved_name" and profile == "reader"
+                check_courier_failure = mode is None and profile == "reader"
                 for generation in range(2):
                     successor = uid()
                     digest = str(generation + 1) * 64
@@ -110,15 +137,31 @@ class LifecycleChainTests(unittest.TestCase):
                     (root / "CREATION-RECEIPT.json").write_text(json.dumps(receipt), encoding="utf-8")
                     active[0] = core.LocalContext(root, "source", item.thread_id, receipt, item.created_epoch + 1)
                     options = dict(source_kind="primary") if generation == 0 else dict(
-                        source_kind="routine", previous_source_id=item.previous.predecessor_thread,
-                        previous_operation_id=item.previous.id)
-                    source = core.SourceClient(item.thread_id, item.native_project_id, item.direction_id,
-                                               item, **options)
+                        source_kind="routine", previous_source_id=previous_source,
+                        previous_operation_id=previous_operation)
+                    def source_client():
+                        return core.SourceClient(item.thread_id, item.native_project_id, item.direction_id,
+                                                 item, **options)
+                    source = source_client()
+                    if check_r4_failures and generation == 1:
+                        self.assert_r4_context_drift_refused(contexts, previous_verifier, source_client)
                     actor[0] = successor
                     target = replace(item, thread_id=successor, created_epoch=active[0].created_epoch,
-                        issuer_grant_id=None, token_id=uuid.uuid4().hex,
-                        previous=core.PreviousAssignment(operation, item.thread_id, item.device_id, item.token_id))
+                        issuer_grant_id=None, token_id=None,
+                        previous=core.PreviousAssignment(operation, item.thread_id, item.device_id, item.token_id)
+                            if item.api_only else None)
                     successor_ctx = replace(active[0], role="successor", actor=successor)
+                    marker = root / ("routine-" + operation + "-successor-r4.json")
+                    if check_r4_failures and generation == 0:
+                        for previous in (None, replace(target.previous, predecessor_token_id="invalid"),
+                                         replace(target.previous, id=uid()),
+                                         replace(target.previous, predecessor_thread=uid()),
+                                         replace(target.previous, source_host="different-device")):
+                            store = core.RecipientStore(successor_ctx, replace(target, previous=previous))
+                            with self.assertRaisesRegex(core.RoutineError, "predecessor does not match"):
+                                store.prepare_verifier()
+                            self.assertFalse(marker.exists())
+                            self.assertFalse(store._storage.exists())
                     fingerprint = core.RecipientStore(successor_ctx, target).prepare_verifier()
                     binding = dict(operation_id=operation, creation_attempt=1, handoff_sha256=digest,
                         project_id=target.project_id, native_project_id=target.native_project_id,
@@ -126,17 +169,82 @@ class LifecycleChainTests(unittest.TestCase):
                         device_id=target.device_id, predecessor_thread_id=item.thread_id,
                         successor_thread_id=successor, successor_title=receipt["successor_title"],
                         created_epoch=target.created_epoch, project_token_hash=fingerprint, profile=profile,
-                        api_only=True, courier_continuity=False)
+                        api_only=target.api_only, courier_continuity=target.courier_continuity)
                     expected[0] = binding
-                    contexts[fingerprint] = context_for(target)
                     actor[0] = item.thread_id
+                    if check_r4_failures and generation == 1:
+                        before = actions.count("stage")
+                        self.assert_r4_context_drift_refused(contexts, previous_verifier,
+                                                             lambda: source.stage_once(binding))
+                        self.assertEqual(actions.count("stage"), before)
                     self.assertEqual(source.stage_once(binding)["state"], "pending")
+                    target_complete = replace(target, token_id=uuid.uuid4().hex)
+                    contexts[fingerprint] = context_for(target_complete)
                     actor[0] = successor
+                    before = actions.count("confirm")
+                    if check_r4_failures and generation == 0:
+                        for candidate, predecessor_id in (
+                                (replace(target, previous=None), item.token_id),
+                                (replace(target, previous=replace(target.previous, id=uid())), item.token_id),
+                                (target, uuid.uuid4().hex), (target, "")):
+                            rejected = core.RecipientClient(item.thread_id, item.native_project_id,
+                                item.direction_id, candidate, binding, predecessor_token_id=predecessor_id)
+                            error = "pre-stage marker mismatch|predecessor token id mismatch"
+                            with self.assertRaisesRegex(core.RoutineError, error):
+                                rejected.confirm_once()
+                            self.assertEqual(actions.count("confirm"), before)
+                            self.assertFalse((root / ("routine-" + operation + "-successor.json")).exists())
+                    if check_courier_failure and generation == 0:
+                        rejected = core.RecipientClient(item.thread_id, item.native_project_id,
+                            item.direction_id, target, binding)
+                        with self.assertRaisesRegex(core.RoutineError, "predecessor token id mismatch"):
+                            rejected.confirm_once()
+                        self.assertEqual(actions.count("confirm"), before)
                     recipient = core.RecipientClient(item.thread_id, item.native_project_id,
-                                                     item.direction_id, target, binding)
-                    self.assertEqual(recipient.confirm_once()["state"], "confirmed")
-                    self.assert_working(target, "routine", predecessor=item.thread_id, operation=operation)
-                    item = target
+                                                     item.direction_id, target, binding,
+                                                     predecessor_token_id=None if check_r4_failures else item.token_id)
+                    confirmed = recipient.confirm_once()
+                    self.assertEqual(confirmed["state"], "confirmed")
+                    self.assertEqual(confirmed["identity"]["token_id"], target_complete.token_id)
+                    self.assertEqual(recipient.readback()["identity"]["token_id"], target_complete.token_id)
+                    for mutation in ("missing", "changed", "reused", "operation"):
+                        invalid = deepcopy(contexts[fingerprint])
+                        if mutation == "missing":
+                            del invalid["native_binding"]["token_id"]
+                        elif mutation == "changed":
+                            invalid["native_binding"]["token_id"] = uuid.uuid4().hex
+                        elif mutation == "reused":
+                            invalid["native_binding"]["token_id"] = item.token_id
+                        elif target.api_only:
+                            invalid["access_succession"]["operation_id"] = uid()
+                        else:
+                            invalid["native_binding"]["direction_id"] = uuid.uuid4().hex
+                        with self.subTest(mutation=mutation), self.assertRaises(core.RoutineError):
+                            core.source_evidence.pin_recipient(successor_ctx, binding, target_complete,
+                                invalid, item.token_id, core=core)
+                    with self.assertRaises(core.RoutineError):
+                        core.ProtectedStorage(target, "source")
+                    with self.assertRaises(core.RoutineError):
+                        recipient.confirm_once()
+                    self.assertEqual(actions.count("confirm"), before + 1)
+                    pin = root / ("routine-" + operation + "-successor-token-pin.json")
+                    marker_bytes, pin_bytes = marker.read_bytes(), pin.read_bytes()
+                    pin.unlink()
+                    with self.assertRaises(core.RoutineError):
+                        self.assert_working(target_complete, "routine", predecessor=item.thread_id, operation=operation)
+                    marker.unlink()
+                    with self.assertRaises(core.RoutineError):
+                        recipient.readback()
+                    marker.write_bytes(marker_bytes)
+                    pin.write_bytes(pin_bytes)
+                    client = own.OwnProjectClient(target_complete, item.direction_id, kind="routine",
+                                                  predecessor=item.thread_id, operation=operation)
+                    if check_r4_failures and generation == 0:
+                        self.assert_r4_context_drift_refused(contexts, fingerprint,
+                            lambda: client.request("GET", "/api/project"))
+                    self.assertEqual(client.request("GET", "/api/project"), {"ok": True})
+                    previous_source, previous_operation, previous_verifier = item.thread_id, operation, fingerprint
+                    item = target_complete
 
     def test_named_becomes_source_all_profiles(self):
         for profile in PROFILES:

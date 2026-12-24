@@ -150,11 +150,117 @@ class PrimaryPreGrant:
         return verifier
 
 
-def _issuer(identity, thread, request, entry, pin, scopes, verifier):
+def _approved_name_issuer(identity, thread, request, entry, pin, verifier, approval_record):
+    """Expand one independently supplied first-assignment approval like the R4 issuer."""
+    required = {"approval_id", "name", "thread_id", "native_project_id", "host_id",
+                "direction_id", "profile", "created_epoch", "human_request"}
+    _check(identity.api_only is True and identity.courier_continuity is False
+           and type(approval_record) is dict
+           and set(approval_record) == {"version", "approval", "principal_user", "created_at",
+                                       "previous_approval_id"}
+           and type(approval_record["version"]) is int and approval_record["version"] == 1
+           and type(approval_record["created_at"]) is str and approval_record["created_at"].strip()
+           and approval_record["previous_approval_id"] is None)
+    approved = approval_record["approval"]
+    _check(type(approved) is dict
+           and set(approved) in (required, required | {"workspace_id"})
+           and core._hex_id(approved["approval_id"])
+           and type(approved["name"]) is str and 0 < len(approved["name"]) <= 240
+           and approved["name"].strip()
+           and approved["thread_id"] == identity.thread_id
+           and approved["native_project_id"] == identity.native_project_id
+           and approved["host_id"] == identity.device_id
+           and approved["profile"] == identity.profile
+           and type(approved["created_epoch"]) is int
+           and approved["created_epoch"] == identity.created_epoch
+           and type(approved["human_request"]) is dict
+           and set(approved["human_request"]) == {"actor", "source", "quote", "at"}
+           and approved["human_request"]["actor"] == "human"
+           and all(type(value) is str and value.strip() for value in approved["human_request"].values()))
+    if "workspace_id" in approved:
+        _check(identity.profile == "author" and type(approved["workspace_id"]) is str
+               and approved["workspace_id"] == identity.project_id)
+    direction = approved["direction_id"]
+    principal = approval_record["principal_user"]
+    if direction is None:
+        _check(principal is None)
+        direction = hashlib.sha256(("issuer-named-approval-v1:direction:" +
+                                    approved["approval_id"]).encode("ascii")).hexdigest()[:32]
+    else:
+        _check(core._hex_id(direction) and core._hex_id(principal)
+               and principal == identity.principal_user_id)
+    client = hashlib.sha256(("issuer-named-approval-v1:grant:" +
+                             approved["approval_id"]).encode("ascii")).hexdigest()[:32]
+    issued = entry["receipt"]
+    grant, stamp = issued.get("grant_id"), issued.get("created_at")
+    _check(core._hex_id(client) and core._hex_id(grant) and grant != identity.token_id
+           and core._uuid(entry.get("issuer_thread"))
+           and entry["issuer_thread"] != identity.thread_id
+           and grant == identity.issuer_grant_id and core._hex_id(identity.principal_user_id)
+           and direction == identity.direction_id
+           and type(request) is dict
+           and {"mode", "name", "project_token_hash"} <= set(request)
+           and set(request) <= {"mode", "name", "project_token_hash", "native_project_id",
+                               "courier_transport"}
+           and request["mode"] == "approved_name"
+           and request["name"] == approved["name"]
+           and request["project_token_hash"] == verifier
+           and ("native_project_id" not in request
+                or request["native_project_id"] == approved["native_project_id"])
+           and ("courier_transport" not in request
+                or type(request["courier_transport"]) is bool
+                and request["courier_transport"] is False)
+           and type(stamp) is str and stamp.strip())
+    _check(type(thread) is dict
+           and thread.get("title") == " ".join(approved["name"].split()))
+    raw_request = dict(mode="approved_name", name=approved["name"],
+                       project_token_hash=verifier)
+    if "native_project_id" in request:
+        raw_request["native_project_id"] = approved["native_project_id"]
+    if "courier_transport" in request:
+        raw_request["courier_transport"] = False
+    _exact(request, raw_request)
+    shared = dict(native_project_id=identity.native_project_id, thread_id=identity.thread_id,
+                  host_id=identity.device_id, profile=identity.profile,
+                  human_request=approved["human_request"])
+    body = dict(**shared, title=" ".join(approved["name"].split()),
+                created_epoch=identity.created_epoch, project_token_hash=verifier,
+                mode="approved_name", direction_id=direction)
+    if approved["direction_id"] is not None:
+        body["principal_user"] = principal
+    receipt = dict(**shared, version=1, client_id=client, grant_id=grant,
+                   principal_user=identity.principal_user_id, token_id=identity.token_id,
+                   direction_id=direction, created_at=stamp,
+                   confirmation_required=True, mode="approved_name",
+                   approval_id=approved["approval_id"])
+    if "workspace_id" in approved:
+        receipt.update(project_id=approved["workspace_id"], api_only=True,
+                       courier_continuity=False)
+    namespace_receipt = issued.get("namespace_receipt_sha256")
+    _check(namespace_receipt is not None
+           or approved["direction_id"] is not None and "workspace_id" not in approved)
+    if namespace_receipt is not None:
+        _check(core._hex_id(namespace_receipt, 64))
+        receipt["namespace_receipt_sha256"] = namespace_receipt
+    _check(core._hex_id(pin, 64) and core._document_hash(issued) == pin)
+    _exact(issued, receipt)
+    _exact(entry, dict(client_id=client, request_hash=core._document_hash(body),
+                       issuer_thread=entry["issuer_thread"], target_thread=identity.thread_id,
+                       native_project_id=identity.native_project_id, host_id=identity.device_id,
+                       direction_id=direction, project_token_id=identity.token_id,
+                       profile=identity.profile, created_at=stamp, receipt=receipt))
+
+
+def _issuer(identity, thread, request, entry, pin, scopes, verifier, *, approved_name_approval=None):
     """Check one owner-supplied /issuer/grants row and the original non-secret request."""
     _check(type(request) is dict and type(entry) is dict and type(entry.get("receipt")) is dict
            and type(scopes) in (list, tuple) and tuple(scopes) == core._NAMED_SCOPES[identity.profile])
     issued = entry["receipt"]
+    if issued.get("mode") == "approved_name":
+        _approved_name_issuer(identity, thread, request, entry, pin, verifier,
+                              approved_name_approval)
+        return
+    _check(approved_name_approval is None)
     _check(core._hex_id(pin, 64) and core._document_hash(issued) == pin
            and core._uuid(entry.get("issuer_thread")) != identity.thread_id)
     client, grant = issued.get("client_id"), issued.get("grant_id")
@@ -213,7 +319,8 @@ def _endpoint(identity):
 class PrimaryRecipient:
     """Bind the owner-verified assignment, confirm once, then verify its own project."""
 
-    def __init__(self, identity, *, native, issuer_request, entry, issuer_receipt_sha256, scopes):
+    def __init__(self, identity, *, native, issuer_request, entry, issuer_receipt_sha256, scopes,
+                 approved_name_approval=None):
         _check(type(identity) is core.AssignmentIdentity and identity.previous is None)
         core._storage_account(identity, "primary")
         binding = PrimaryPreGrantBinding(identity.project_id, identity.native_project_id,
@@ -222,7 +329,8 @@ class PrimaryRecipient:
         thread = self._local.native["read_thread"]
         _check(identity.created_epoch == thread["created_epoch"])
         self._verifier = self._local.verifier()
-        _issuer(identity, thread, issuer_request, entry, issuer_receipt_sha256, scopes, self._verifier)
+        _issuer(identity, thread, issuer_request, entry, issuer_receipt_sha256, scopes, self._verifier,
+                approved_name_approval=approved_name_approval)
         self._identity = identity
         path, self._proof_path = evidence.primary_paths(identity, core)
         self._final = core.ProtectedStorage(identity, "primary", path=path)
