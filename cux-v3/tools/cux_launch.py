@@ -24,8 +24,45 @@ from cux_packet import PacketError, reserve_read, validate_packet
 from cux_runner import RequestError, attach_rotation, reuse_requested, run_request
 
 
+_SOLO_CALLER_ROLES = {'coordinator', 'architect', 'consultant', 'security_officer'}
+_ROLE_ALIASES = {
+    'coordinator': 'coordinator', 'координатор': 'coordinator',
+    'architect': 'architect', 'архитектор': 'architect',
+    'consultant': 'consultant', 'консультант': 'consultant',
+    'security_officer': 'security_officer', 'security-officer': 'security_officer',
+    'security officer': 'security_officer', 'security': 'security_officer', 'безопасность': 'security_officer',
+    'executor': 'executor', 'исполнитель': 'executor',
+    'publisher': 'publisher', 'github': 'publisher',
+}
+_SUBAGENT_TASKS = {'code', 'review', 'dev_qa', 'safe_analysis', 'capability', 'publisher'}
+_LAUNCH_ROLE_TASKS = {'reviewer': 'review'}
+
+
 def _is_windows():
     return os.name == 'nt'
+
+
+def _check_subagent_caller(request, task, error_type):
+    if not isinstance(task, str):
+        return
+    task = _LAUNCH_ROLE_TASKS.get(task, task)
+    if task not in _SUBAGENT_TASKS:
+        return
+    supplied = []
+    for field in ('caller_role', 'main_role'):
+        raw = request.get(field)
+        if raw is None:
+            continue
+        if not isinstance(raw, str) or not raw.strip():
+            raise error_type('subagent caller role is invalid')
+        role = _ROLE_ALIASES.get(raw.strip().casefold())
+        if role is None:
+            raise error_type('subagent caller role must be executor or publisher')
+        supplied.append((field, role))
+    if any(role in _SOLO_CALLER_ROLES for _, role in supplied):
+        raise error_type('solo_role_subagents_forbidden')
+    if len({role for _, role in supplied}) > 1:
+        raise error_type('conflicting caller_role and main_role')
 
 
 def _preflight_transient_paths(request):
@@ -76,6 +113,9 @@ def bind_request(request, packet):
 
 def launch(request):
     role = request.get('role')
+    role_task = _LAUNCH_ROLE_TASKS.get(role, role) if isinstance(role, str) else role
+    for task in (request.get('task'), role_task):
+        _check_subagent_caller(request, task, RequestError)
     if role is not None:
         if role not in ('reviewer', 'publisher', 'capability') or not request.get('packet'):
             if role == 'publisher' and not request.get('packet'):
@@ -197,6 +237,7 @@ def select_route(request):
     """
     if not isinstance(request, dict):
         raise RequestError('route request must be an object')
+    _check_subagent_caller(request, request.get('task'), RequestError)
     model, effort = request.get('main_model'), request.get('main_effort')
     allowed = {'gpt-6.2-sol': ('xhigh', 'max'),
                'gpt-6.3-astra': ('xhigh', 'max', 'persistent')}

@@ -74,6 +74,114 @@ class PacketTests(unittest.TestCase):
         self.assertEqual(p.reserve_read(self.save(), ledger), 2)
         self.assertEqual(json.loads(ledger.read_text())['role'], 'reviewer')
 
+    def test_rotation_continuity_records_once_and_keeps_same_ledger(self):
+        self.data.update(reviewer_profile='cux_v3_astra_high_release_review', read_budget=4)
+        ledger = self.root / 'review-read-budget.json'
+        self.assertEqual(p.reserve_read(self.save(), ledger), 1)
+        continuity = dict(
+            stage_id='stage-1', reviewer_profile='cux_v3_astra_high_release_review',
+            previous_reviewer_id='reviewer-old', successor_reviewer_id='reviewer-new',
+            previous_parent_id='parent-old', successor_parent_id='parent-new',
+            reason='notLoaded', used=1, budget=4, modelsteps=17,
+            ledger=dict(path=ledger.name, sha256_before=p.digest(ledger)))
+        self.data['reviewer_rotation_continuity'] = continuity
+        packet = self.save()
+        self.assertEqual(p.reserve_read(packet, ledger), 2)
+        self.assertEqual(p.reserve_read(self.save(), ledger), 3)
+        state = json.loads(ledger.read_text())
+        self.assertEqual(state['read_budget'], 4)
+        self.assertEqual(state['reviewer_profile'], 'cux_v3_astra_high_release_review')
+        self.assertEqual(state['reviewer_rotation_continuity'], continuity)
+        self.assertEqual(state['reviewer_rotation_continuity_history'], [])
+        self.assertEqual(state['reviewer_rotation_continuity']['modelsteps'], 17)
+
+    def test_rotation_continuity_links_next_rotation_and_preserves_history(self):
+        self.data.update(reviewer_profile='cux_v3_sol_high_coordinator', read_budget=5)
+        ledger = self.root / 'review-read-budget.json'
+        self.assertEqual(p.reserve_read(self.save(), ledger), 1)
+        first = dict(
+            stage_id='stage-1', reviewer_profile='cux_v3_sol_high_coordinator',
+            previous_reviewer_id='reviewer-a', successor_reviewer_id='reviewer-b',
+            previous_parent_id='parent-a', successor_parent_id='parent-b',
+            reason='agent not found', used=1, budget=5, modelsteps=12,
+            ledger=dict(path=ledger.name, sha256_before=p.digest(ledger)))
+        self.data['reviewer_rotation_continuity'] = first
+        self.assertEqual(p.reserve_read(self.save(), ledger), 2)
+        self.assertEqual(p.reserve_read(self.save(), ledger), 3)
+        second = dict(
+            stage_id='stage-1', reviewer_profile='cux_v3_sol_high_coordinator',
+            previous_reviewer_id='reviewer-b', successor_reviewer_id='reviewer-c',
+            previous_parent_id='parent-b', successor_parent_id='parent-c',
+            reason='notLoaded', used=3, budget=5, modelsteps=14,
+            ledger=dict(path=ledger.name, sha256_before=p.digest(ledger)))
+        self.data['reviewer_rotation_continuity'] = second
+        self.assertEqual(p.reserve_read(self.save(), ledger), 4)
+        state = json.loads(ledger.read_text())
+        self.assertEqual(state['reviewer_rotation_continuity_history'], [first])
+        self.assertEqual(state['reviewer_rotation_continuity'], second)
+        self.assertEqual(state['reads'], 4)
+
+    def test_rotation_continuity_rejects_reset_or_wrong_ledger_without_writes(self):
+        self.data.update(reviewer_profile='cux_v3_astra_high_release_review', read_budget=4)
+        ledger = self.root / 'review-read-budget.json'
+        self.assertEqual(p.reserve_read(self.save(), ledger), 1)
+        continuity = dict(
+            stage_id='stage-1', reviewer_profile='cux_v3_astra_high_release_review',
+            previous_reviewer_id='reviewer-old', successor_reviewer_id='reviewer-new',
+            previous_parent_id='parent-old', successor_parent_id='parent-new',
+            reason='notLoaded', used=1, budget=4, modelsteps=17,
+            ledger=dict(path=ledger.name, sha256_before='0' * 64))
+        self.data['reviewer_rotation_continuity'] = continuity
+        self.assert_reservation_rejected(ledger, 'ledger hash mismatch')
+        self.data['reviewer_rotation_continuity']['used'] = 0
+        self.data['reviewer_rotation_continuity']['ledger']['sha256_before'] = p.digest(ledger)
+        self.assert_reservation_rejected(ledger, 'does not match the existing stage ledger')
+
+    def test_rotation_continuity_requires_existing_ledger_and_high_profile_below_cap(self):
+        self.data.update(reviewer_profile='cux_v3_astra_high_release_review', read_budget=4)
+        ledger = self.root / 'missing-review-read-budget.json'
+        self.data['reviewer_rotation_continuity'] = dict(
+            stage_id='stage-1', reviewer_profile='cux_v3_astra_high_release_review',
+            previous_reviewer_id='reviewer-old', successor_reviewer_id='reviewer-new',
+            previous_parent_id='parent-old', successor_parent_id='parent-new',
+            reason='notLoaded', used=0, budget=4, modelsteps=17,
+            ledger=dict(path=ledger.name, sha256_before='1' * 64))
+        with self.assertRaisesRegex(p.PacketError, 'requires the existing stage ledger'):
+            p.reserve_read(self.save(), ledger)
+        self.assertFalse(ledger.exists())
+        for profile, steps in (('cux_v3_astra_high_release_review', 40),
+                               ('cux_v3_sol_high_coordinator', 30),
+                               ('cux_v3_astra_xhigh_release_review', 17),
+                               ('unknown_reviewer', 17)):
+            with self.subTest(profile=profile, steps=steps):
+                self.data['reviewer_profile'] = profile
+                self.data['reviewer_rotation_continuity'].update(
+                    reviewer_profile=profile, modelsteps=steps)
+                with self.assertRaises(p.PacketError):
+                    self.save()
+
+    def test_rotation_continuity_cannot_change_profile_or_budget_without_extension(self):
+        self.data.update(reviewer_profile='cux_v3_astra_high_release_review', read_budget=4)
+        ledger = self.root / 'review-read-budget.json'
+        self.assertEqual(p.reserve_read(self.save(), ledger), 1)
+        continuity = dict(
+            stage_id='stage-1', reviewer_profile='cux_v3_astra_high_release_review',
+            previous_reviewer_id='reviewer-old', successor_reviewer_id='reviewer-new',
+            previous_parent_id='parent-old', successor_parent_id='parent-new',
+            reason='notLoaded', used=1, budget=4, modelsteps=17,
+            ledger=dict(path=ledger.name, sha256_before=p.digest(ledger)))
+        self.data['reviewer_rotation_continuity'] = continuity
+        self.assertEqual(p.reserve_read(self.save(), ledger), 2)
+        before = ledger.read_bytes()
+        self.data['reviewer_profile'] = 'cux_v3_sol_high_coordinator'
+        with self.assertRaises(p.PacketError):
+            self.save()
+        self.data['reviewer_profile'] = 'cux_v3_astra_high_release_review'
+        self.data['read_budget'] = 5
+        with self.assertRaisesRegex(p.PacketError, 'budget changed without the approved extension'):
+            self.save()
+        self.assertEqual(ledger.read_bytes(), before)
+
     def test_changed_source_blocks(self):
         self.save()
         self.source.write_text('changed')
@@ -146,9 +254,7 @@ class PacketTests(unittest.TestCase):
         with self.assertRaises(p.PacketError):
             self.save()
 
-    def extended_packet(self):
-        ledger = self.root / 'review-ledger.json'
-        ledger.write_text(json.dumps({'stage_id': 'stage-1', 'role': 'reviewer', 'reads': 20}))
+    def add_read_budget_extension(self, ledger):
         self.data.update(read_budget=21, reviewer_profile='cux_v3_astra_high_release_review')
         extension = {key: self.data[key] for key in (
             'stage_id', 'revision', 'environment_digest', 'conditions_digest', 'reviewer_profile')}
@@ -158,6 +264,12 @@ class PacketTests(unittest.TestCase):
                          allowed_read=dict(path='proof.txt', sha256=p.digest(self.proof)),
                          ledger=dict(path=ledger.name, sha256_before=p.digest(ledger)))
         self.data['read_budget_extension'] = extension
+        return extension
+
+    def extended_packet(self):
+        ledger = self.root / 'review-ledger.json'
+        ledger.write_text(json.dumps({'stage_id': 'stage-1', 'role': 'reviewer', 'reads': 20}))
+        self.add_read_budget_extension(ledger)
         return ledger
 
     def test_extension_is_one_read_without_reset_across_resume(self):
@@ -170,6 +282,112 @@ class PacketTests(unittest.TestCase):
             p.reserve_read(self.save(), ledger)
         self.assertEqual(json.loads(ledger.read_text())['reads'], 21)
         self.assertFalse(ledger.with_suffix('.json.lock').exists())
+
+    def test_rotation_continuity_keeps_approved_20_to_21_to_22_budget(self):
+        ledger = self.root / 'review-ledger.json'
+        ledger.write_text(json.dumps({'stage_id': 'stage-1', 'role': 'reviewer', 'reads': 0}))
+        self.proof.write_text('earlier line\nREC-01 fix', encoding='utf-8')
+        proof_ref = dict(path='proof.txt', sha256=p.digest(self.proof))
+        self.data.update(read_budget=20, reviewer_profile='cux_v3_astra_high_release_review',
+                         reviewer_delivery=dict(proof_ref, available_chars=100, available_lines=10),
+                         evidence=[dict(proof_ref, scope='test', status='pass')])
+        for read_number in range(1, 19):
+            self.assertEqual(p.reserve_read(self.save(), ledger), read_number)
+        continuity = dict(
+            stage_id='stage-1', reviewer_profile='cux_v3_astra_high_release_review',
+            previous_reviewer_id='reviewer-runtime-1', successor_reviewer_id='reviewer-runtime-2',
+            previous_parent_id='parent-old', successor_parent_id='parent-new',
+            reason='agent not found', used=18, budget=20, modelsteps=39,
+            ledger=dict(path=ledger.name, sha256_before=p.digest(ledger)))
+        self.data['reviewer_rotation_continuity'] = continuity
+        self.assertEqual(p.reserve_read(self.save(), ledger), 19)
+        self.assertEqual(p.reserve_read(self.save(), ledger), 20)
+        self.add_read_budget_extension(ledger)
+        self.data['reviewer_rotation_continuity'] = continuity
+        self.assertEqual(p.reserve_read(self.save(), ledger), 21)
+        state = json.loads(ledger.read_text())
+        self.assertEqual(state['reviewer_rotation_continuity'], continuity)
+        self.assertEqual(state['read_budget'], 21)
+        self.configure_truncation_packet(ledger)
+        self.assertEqual(p.reserve_read(self.save(), ledger), 22)
+        state = json.loads(ledger.read_text())
+        self.assertEqual(state['reviewer_rotation_continuity'], continuity)
+        self.assertEqual(state['read_budget'], 22)
+        self.assertEqual(state['reads'], 22)
+        self.assertEqual(state['read_budget_extension']['human_message_ref'], 'human-message-21')
+        self.assertEqual(state['read_budget_truncation_extension']['human_message_ref'], 'human-message-22')
+
+    def set_rotation(self, ledger, used, previous, current, previous_parent, current_parent):
+        self.data['reviewer_rotation_continuity'] = dict(
+            stage_id='stage-1', reviewer_profile=self.data['reviewer_profile'], reason='agent not found',
+            previous_reviewer_id=previous, successor_reviewer_id=current,
+            previous_parent_id=previous_parent, successor_parent_id=current_parent,
+            used=used, budget=used, modelsteps=used, ledger=dict(path=ledger.name, sha256_before=p.digest(ledger)))
+
+    def assert_reservation_rejected(self, ledger, message=''):
+        before = ledger.read_bytes()
+        with self.assertRaisesRegex(p.PacketError, message):
+            p.reserve_read(self.save(), ledger)
+        self.assertEqual(ledger.read_bytes(), before)
+
+    def reserve_after_rotation(self, ledger):
+        rotation = self.data['reviewer_rotation_continuity']
+        used = rotation['used']
+        for key, bad in (('budget', used + 1), ('used', used - 1), ('sha256_before', '0' * 64)):
+            target = rotation['ledger'] if key == 'sha256_before' else rotation
+            original = target[key]
+            target[key] = bad
+            self.assert_reservation_rejected(ledger)
+            target[key] = original
+        self.assertEqual(p.reserve_read(self.save(), ledger), used + 1)
+        state = json.loads(ledger.read_text())
+        self.assertEqual((state['reads'], state['read_budget']), (used + 1, used + 1))
+        self.assertEqual(state['reviewer_rotation_continuity'], rotation)
+        return state
+
+    def test_rotation_at_each_extended_budget_boundary(self):
+        self.proof.write_text('earlier line\nREC-01 fix', encoding='utf-8')
+        ref = dict(path='proof.txt', sha256=p.digest(self.proof))
+        packet = dict(self.data, read_budget=20, reviewer_profile='cux_v3_astra_high_release_review',
+                      reviewer_delivery=dict(ref, available_chars=100, available_lines=10))
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.data = dict(packet, evidence=[dict(ref, scope='test', status='pass')])
+                ledger = self.root / ('legacy.json' if legacy else 'review-ledger.json')
+                if legacy:
+                    ledger.write_text(json.dumps(dict(stage_id='stage-1', role='reviewer', reads=20)))
+                else:
+                    for number in range(1, 21):
+                        self.assertEqual(p.reserve_read(self.save(), ledger), number)
+                self.set_rotation(ledger, 20, 'reviewer-runtime-1', 'reviewer-runtime-2', 'parent-1', 'parent-2')
+                self.assert_reservation_rejected(ledger)
+                self.add_read_budget_extension(ledger)
+                first = self.reserve_after_rotation(ledger)
+                self.assertEqual(len(first['reviewer_reads']), 1 if legacy else 21)
+                self.set_rotation(ledger, 21, 'reviewer-runtime-2', 'reviewer-runtime-3', 'parent-2', 'parent-3')
+                self.assert_reservation_rejected(ledger)
+                self.configure_truncation_packet(ledger, 'reviewer-runtime-2', 'reviewer-runtime-3')
+                state = self.reserve_after_rotation(ledger)
+                self.assertEqual(state['reviewer_rotation_continuity_history'], [first['reviewer_rotation_continuity']])
+                self.assertEqual(len(state['reviewer_reads']), 2 if legacy else 22)
+                self.assertEqual(state['read_budget_extension'], first['read_budget_extension'])
+                self.assertEqual(state['read_budget_extension']['human_message_ref'], 'human-message-21')
+                self.assertEqual(state['read_budget_truncation_extension']['human_message_ref'], 'human-message-22')
+
+    def test_legacy_21_to_22_first_rotation(self):
+        ledger, _, _ = self.truncation_packet()
+        self.set_rotation(ledger, 21, 'reviewer-runtime-1', 'reviewer-runtime-2', 'parent-1', 'parent-2')
+        state = self.reserve_after_rotation(ledger)
+        self.assertEqual(len(state['reviewer_reads']), 1)
+        self.assertEqual(state['reviewer_rotation_continuity_history'], [])
+        self.assertEqual(state['read_budget_extension']['human_message_ref'], 'human-message-21')
+
+    def test_explicit_conflicting_budget_is_not_replaced(self):
+        ledger = self.root / 'review-ledger.json'
+        ledger.write_text(json.dumps(dict(stage_id='stage-1', role='reviewer', reads=20, read_budget=19)))
+        self.add_read_budget_extension(ledger)
+        self.set_rotation(ledger, 20, 'reviewer-runtime-1', 'reviewer-runtime-2', 'parent-1', 'parent-2')
+        self.assert_reservation_rejected(ledger)
 
     def test_extension_rejects_fresh_wrong_or_rewritten_ledger(self):
         for variant in ('missing', 'new-path', 'wrong-stage', 'reset', 'changed-bytes', 'wrong-role'):
@@ -254,17 +472,9 @@ class PacketTests(unittest.TestCase):
                 with self.assertRaisesRegex(p.PacketError, 'relative and contained'):
                     self.save()
 
-    def truncation_packet(self):
-        self.proof.write_text('earlier line\nREC-01 fix', encoding='utf-8')
-        self.data['evidence'] = [dict(path='proof.txt', sha256=p.digest(self.proof), scope='test', status='pass')]
-        ledger = self.extended_packet()
+    def configure_truncation_packet(self, ledger, previous_id='reviewer-runtime-1', current_id='reviewer-runtime-2'):
         previous = self.data['read_budget_extension']
-        ledger.write_text(json.dumps({
-            'stage_id': 'stage-1', 'role': 'reviewer', 'reads': 21, 'reported_by': 'reviewer-runtime-1',
-            'read_budget_extension': {'sha256': p.extension_hash(previous), 'previous_reads': 20,
-                                      'new_total_cap': 21, 'allowed_read': previous['allowed_read'],
-                                      'human_message_ref': 'human-message-21'}}))
-        self.data.update(read_budget=22, reviewer_identity='reviewer-runtime-2', previous_reviewer_identity='reviewer-runtime-1')
+        self.data.update(read_budget=22, reviewer_identity=current_id, previous_reviewer_identity=previous_id)
         binding = {key: self.data[key] for key in ('stage_id', 'revision', 'environment_digest',
                                                    'conditions_digest', 'reviewer_profile', 'reviewer_identity',
                                                    'previous_reviewer_identity')}
@@ -288,6 +498,20 @@ class PacketTests(unittest.TestCase):
             human_approval=dict(role='reviewer', message_ref='human-message-22', quote='One read after truncation',
             scope='missing REC-01 lines only'), source_read=previous['allowed_read'], allowed_read=compact_ref,
             ledger=dict(path=ledger.name, sha256_before=p.digest(ledger)), truncation_evidence=proof_ref)
+        return proof_path, proof
+
+    def truncation_packet(self):
+        self.proof.write_text('earlier line\nREC-01 fix', encoding='utf-8')
+        proof_ref = dict(path='proof.txt', sha256=p.digest(self.proof))
+        self.data['evidence'] = [dict(proof_ref, scope='test', status='pass')]
+        ledger = self.extended_packet()
+        previous = self.data['read_budget_extension']
+        ledger.write_text(json.dumps({
+            'stage_id': 'stage-1', 'role': 'reviewer', 'reads': 21, 'reported_by': 'reviewer-runtime-1',
+            'read_budget_extension': {'sha256': p.extension_hash(previous), 'previous_reads': 20,
+                                      'new_total_cap': 21, 'allowed_read': previous['allowed_read'],
+                                      'human_message_ref': 'human-message-21'}}))
+        proof_path, proof = self.configure_truncation_packet(ledger)
         return ledger, proof_path, proof
 
     def test_truncation_preserves_history_and_allows_only_read_22(self):

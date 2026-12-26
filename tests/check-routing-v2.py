@@ -370,16 +370,32 @@ for policy_name, policy_text in (
 ):
     for requirement in (
         'Если в проекте есть действующий Координатор или его подтверждённый преемник',
-        'фиксирует готовый пакет и ссылку на `HANDOFF.md` в своём `CHECKPOINT.md`',
+        'фиксирует готовый пакет и ссылку на \u0060HANDOFF.md\u0060 в своём \u0060CHECKPOINT.md\u0060',
         'однострочный пинг Координатору',
         'Только Координатор ставит пакет в план выпуска по приоритетам',
-        'Исполнитель может передать пакет напрямую в `GitHub` только по прямому указанию Координатора в поручении',
-        'Если в проекте нет Координатора',
-        'Если в проекте нет Координатора и подтверждённого преемника, исполнитель по-прежнему передаёт пакет напрямую в подтверждённый `GitHub`-чат своего проекта на staging/review',
-        'обратный отчёт из `GitHub` Координатору',
+        'обратный отчёт из \u0060GitHub\u0060 Координатору',
     ):
-        assert requirement in policy_text, f'{policy_name}: {requirement}'
-    assert 'автоматически передай в подтверждённый `GitHub`-чат' not in policy_text, f'{policy_name}: obsolete route'
+        assert requirement in policy_text, policy_name + ': ' + requirement
+    assert 'автоматически передай в подтверждённый \u0060GitHub\u0060-чат' not in policy_text, policy_name + ': obsolete route'
+
+legacy_direct_routes = (
+    'Исполнитель может передать пакет напрямую в \u0060GitHub\u0060 только по прямому указанию Координатора в поручении',
+    'Если в проекте нет Координатора',
+    'Если в проекте нет Координатора и подтверждённого преемника, исполнитель по-прежнему передаёт пакет напрямую в подтверждённый \u0060GitHub\u0060-чат своего проекта на staging/review',
+)
+for requirement in legacy_direct_routes:
+    assert requirement in execution_approvals, requirement
+    assert requirement not in routing, 'ROUTING.md retains a legacy horizontal route: ' + requirement
+
+for requirement in (
+    'работают строго Solo',
+    'solo_role_subagents_forbidden',
+    'Все межролевые поручения, возвраты и вопросы внутри проекта идут через подтверждённого действующего Координатора',
+    'исполнитель участка ↔ исполнитель другого участка',
+    'bootstrap собственной штатной ротации',
+    'Правило Solo и звезды в ROUTING.md имеет приоритет над прежними исключениями прямой передачи',
+):
+    assert requirement in routing, 'ROUTING.md missing Solo/star rule: ' + requirement
 
 dot_heading = '## Роль Dot — межпроектный ассистент'
 assert routing.count(dot_heading) == 1

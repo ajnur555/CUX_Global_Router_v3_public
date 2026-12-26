@@ -62,6 +62,45 @@ class LaunchTests(unittest.TestCase):
             self.assertEqual(launch.launch({'argv': ['test']})['status'], 'completed')
             run.assert_called_once()
 
+    def test_solo_role_blocks_subagent_launch_before_packet_or_runner(self):
+        cases = (
+            ({'role': 'publisher', 'packet': 'packet'}, 'caller_role'),
+            ({'role': 'reviewer', 'packet': 'packet'}, 'caller_role'),
+            ({'task': 'code', 'argv': ['test']}, 'caller_role'),
+            ({'task': 'dev_qa', 'argv': ['test']}, 'main_role'),
+        )
+        for base, field in cases:
+            request = {**base, field: 'coordinator'}
+            with self.subTest(request=base, field=field), patch.object(launch, 'validate_packet') as validate, \
+                    patch.object(launch, 'run_request') as run:
+                with self.assertRaisesRegex(launch.RequestError, 'solo_role_subagents_forbidden'):
+                    launch.launch(request)
+                validate.assert_not_called()
+                run.assert_not_called()
+
+    def test_conflicting_role_aliases_cannot_authorize_subagent_launch(self):
+        request = {'role': 'publisher', 'packet': 'packet',
+                   'caller_role': 'executor', 'main_role': 'Координатор'}
+        with patch.object(launch, 'validate_packet') as validate, patch.object(launch, 'run_request') as run:
+            with self.assertRaisesRegex(launch.RequestError, 'solo_role_subagents_forbidden'):
+                launch.launch(request)
+            validate.assert_not_called()
+            run.assert_not_called()
+
+    def test_same_publisher_aliases_can_launch_subagent(self):
+        packet = {'role': 'publisher', '_packet_sha256': 'same-packet'}
+        request = {'role': 'publisher', 'packet': 'packet',
+                   'caller_role': 'GitHub', 'main_role': 'publisher'}
+        with patch.object(launch, 'validate_packet', return_value=packet), \
+                patch.object(launch, 'bind_request'), \
+                patch.object(launch, 'run_request', return_value={'status': 'completed'}):
+            self.assertEqual(launch.launch(request)['status'], 'completed')
+
+    def test_solo_role_can_run_standalone_action(self):
+        with patch.object(launch, 'run_request', return_value={'status': 'completed'}) as run:
+            self.assertEqual(launch.launch({'caller_role': 'coordinator', 'argv': ['test']})['status'], 'completed')
+            run.assert_called_once()
+
     def test_missing_packet_blocks_before_process(self):
         with patch.object(launch, 'run_request') as run:
             with self.assertRaises(PacketError):
@@ -369,6 +408,34 @@ class RouteTests(unittest.TestCase):
                 self.assertEqual(self.route(model, task='capability', capability_effort='max',
                                             advantage_approved=True, base_class='critical')['profile'],
                                  'cux_v3_astra_max_capability_worker')
+
+    def test_solo_roles_cannot_select_any_subagent_scope(self):
+        solo_roles = ('coordinator', 'architect', 'consultant', 'security_officer',
+                      'Координатор', 'Архитектор', 'Консультант', 'Безопасность')
+        tasks = ('code', 'review', 'dev_qa', 'safe_analysis', 'capability', 'publisher')
+        for field in ('caller_role', 'main_role'):
+            for role in solo_roles:
+                for task in tasks:
+                    with self.subTest(field=field, role=role, task=task):
+                        request = dict(main_model='gpt-6.3-astra', main_effort='xhigh', task=task,
+                                       **{field: role})
+                        with self.assertRaisesRegex(launch.RequestError, 'solo_role_subagents_forbidden'):
+                            launch.select_route(request)
+
+    def test_role_aliases_conflicts_and_missing_role_compatibility(self):
+        self.assertEqual(self.route(task='code')['profile'], 'cux_v3_luna_max_code_worker')
+        self.assertEqual(self.route(task='publisher', caller_role='GitHub')['profile'],
+                         'cux_v3_astra_max_release_worker')
+        self.assertEqual(self.route(task='code', caller_role='executor', main_role='executor')['profile'],
+                         'cux_v3_luna_max_code_worker')
+        with self.assertRaisesRegex(launch.RequestError, 'conflicting caller_role and main_role'):
+            self.route(task='code', caller_role='executor', main_role='publisher')
+        with self.assertRaisesRegex(launch.RequestError, 'solo_role_subagents_forbidden'):
+            self.route(task='code', caller_role='executor', main_role='coordinator')
+        with self.assertRaisesRegex(launch.RequestError, 'must be executor or publisher'):
+            self.route(task='code', caller_role='unknown')
+        self.assertEqual(self.route(task='coordinator', main_role='coordinator')['profile'],
+                         'cux_v3_astra_xhigh_coordinator')
 
 
 if __name__ == '__main__':

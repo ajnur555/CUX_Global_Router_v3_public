@@ -26,6 +26,13 @@ class PacketError(ValueError):
     pass
 
 
+_ROTATION_REVIEWER_STEP_CAPS = {
+    'cux_v3_astra_high_release_review': 40,
+    'cux_v3_sol_high_coordinator': 30,
+    'cux_v3_sol_high_worker': 30,
+}
+
+
 def _is_windows():
     return os.name == 'nt'
 
@@ -83,6 +90,54 @@ def reviewer_budget(packet):
     if truncation is not None:
         validate_truncation_extension(packet, extension, truncation)
     return budget, extension
+
+
+def validate_reviewer_rotation_continuity(packet, budget):
+    continuity = packet.get('reviewer_rotation_continuity')
+    if continuity is None:
+        return None
+    keys = {'stage_id', 'reviewer_profile', 'previous_reviewer_id', 'successor_reviewer_id',
+            'previous_parent_id', 'successor_parent_id', 'reason', 'used', 'budget',
+            'modelsteps', 'ledger'}
+    if packet.get('role') != 'reviewer' or not isinstance(continuity, dict) or set(continuity) != keys:
+        raise PacketError('invalid reviewer rotation continuity record')
+    for key in ('stage_id', 'reviewer_profile'):
+        value = continuity.get(key)
+        if not isinstance(value, str) or not value.strip() or value != packet.get(key):
+            raise PacketError('reviewer rotation continuity binding mismatch: ' + key)
+    cap = _ROTATION_REVIEWER_STEP_CAPS.get(continuity['reviewer_profile'])
+    if cap is None:
+        raise PacketError('reviewer rotation continuity requires an approved High reviewer profile')
+    for key in ('previous_reviewer_id', 'successor_reviewer_id', 'previous_parent_id', 'successor_parent_id'):
+        if not isinstance(continuity.get(key), str) or not continuity[key].strip():
+            raise PacketError('reviewer rotation continuity missing ' + key)
+    if (continuity['previous_reviewer_id'] == continuity['successor_reviewer_id'] or
+            continuity['previous_parent_id'] == continuity['successor_parent_id']):
+        raise PacketError('reviewer rotation continuity must name a new reviewer and parent')
+    if continuity.get('reason') not in ('notLoaded', 'agent not found'):
+        raise PacketError('reviewer rotation continuity requires a confirmed unavailable-agent reason')
+    if (type(continuity.get('used')) is not int or type(continuity.get('budget')) is not int or
+            type(continuity.get('modelsteps')) is not int or continuity['used'] < 0 or
+            continuity['budget'] < 1 or continuity['used'] > continuity['budget'] or
+            continuity['budget'] > budget or not 1 <= continuity['modelsteps'] < cap):
+        raise PacketError('reviewer rotation continuity counters are invalid')
+    ledger = continuity.get('ledger')
+    if not isinstance(ledger, dict) or set(ledger) != {'path', 'sha256_before'}:
+        raise PacketError('reviewer rotation continuity requires the existing ledger binding')
+    rel = ledger.get('path')
+    sha = ledger.get('sha256_before')
+    if (not isinstance(rel, str) or not rel or Path(rel).is_absolute() or '..' in Path(rel).parts or
+            not isinstance(sha, str) or len(sha) != 64 or any(c not in '0123456789abcdef' for c in sha)):
+        raise PacketError('reviewer rotation continuity ledger binding is invalid')
+    extension = packet.get('read_budget_extension')
+    truncation = packet.get('read_budget_truncation_extension')
+    same_budget = continuity['budget'] == budget
+    extended_budget = (continuity['budget'] == 20 and budget == 21 and extension is not None and truncation is None) or (
+        continuity['budget'] == 20 and budget == 22 and extension is not None and truncation is not None) or (
+        continuity['budget'] == 21 and budget == 22 and extension is not None and truncation is not None)
+    if not same_budget and not extended_budget:
+        raise PacketError('reviewer rotation continuity budget changed without the approved extension')
+    return continuity
 
 
 def validate_truncation_extension(packet, previous, extension):
@@ -252,7 +307,8 @@ def validate_packet(path):
         if digest(actual) != entry.get('sha256') or not isinstance(entry.get('scope'), str) or not entry['scope'].strip():
             raise PacketError('evidence hash/scope mismatch')
     if role == 'reviewer':
-        reviewer_budget(packet)
+        budget, _ = reviewer_budget(packet)
+        validate_reviewer_rotation_continuity(packet, budget)
         validate_truncation_evidence(packet, packet_path.parent)
         validate_reviewer_delivery(packet, packet_path.parent)
         if packet.get('reviewer_profile') == 'cux_v3_astra_max_review':
@@ -334,6 +390,84 @@ def validate_reviewer_delivery(packet, directory, required=False):
                 available_lines=delivery['available_lines'])
 
 
+def bind_reviewer_rotation_ledger(packet, ledger, continuity):
+    packet_path = Path(packet.get('_packet_path', ''))
+    root = packet_path.parent.resolve(strict=True)
+    expected = (root / continuity['ledger']['path']).resolve(strict=True)
+    actual = ledger.resolve(strict=True)
+    if not expected.is_relative_to(root) or expected != actual:
+        raise PacketError('reviewer rotation continuity must use the existing stage ledger')
+
+
+def record_reviewer_stage_contract(packet, state, budget):
+    profile = packet.get('reviewer_profile')
+    if 'reviewer_profile' in state:
+        if state['reviewer_profile'] != profile:
+            raise PacketError('stage ledger reviewer profile mismatch')
+    elif profile is not None:
+        state['reviewer_profile'] = profile
+    previous_budget = state.get('read_budget')
+    if previous_budget is not None:
+        if type(previous_budget) is not int:
+            raise PacketError('stage ledger reviewer budget is invalid')
+        if previous_budget != budget:
+            extension = packet.get('read_budget_extension')
+            truncation = packet.get('read_budget_truncation_extension')
+            allowed = ((previous_budget == 20 and budget == 21 and extension is not None and truncation is None) or
+                       (previous_budget == 21 and budget == 22 and extension is not None and truncation is not None))
+            if not allowed:
+                raise PacketError('stage ledger reviewer budget changed without the approved extension')
+    state['read_budget'] = budget
+
+
+def record_reviewer_rotation_continuity(packet, ledger, state, continuity, budget):
+    current = state.get('reviewer_rotation_continuity')
+    history = state.get('reviewer_rotation_continuity_history', [])
+    if not isinstance(history, list) or any(not isinstance(item, dict) for item in history):
+        raise PacketError('stage ledger reviewer rotation history is invalid')
+    if current is None:
+        if ('reviewer_rotation_continuity_history' in state or history or
+                state['reads'] != continuity['used'] or continuity['budget'] != budget):
+            raise PacketError('reviewer rotation continuity does not match the existing stage ledger')
+        if digest(ledger) != continuity['ledger']['sha256_before']:
+            raise PacketError('reviewer rotation continuity ledger hash mismatch')
+        state['reviewer_rotation_continuity_history'] = history
+        state['reviewer_rotation_continuity'] = continuity
+        return
+    if not isinstance(current, dict):
+        raise PacketError('stage ledger reviewer rotation continuity is invalid')
+    if 'reviewer_rotation_continuity_history' not in state:
+        raise PacketError('stage ledger reviewer rotation history is invalid')
+    try:
+        prior_budget = current.get('budget')
+        if type(prior_budget) is not int:
+            raise PacketError('invalid prior continuity budget')
+        validate_reviewer_rotation_continuity(
+            {'role': 'reviewer', 'stage_id': current.get('stage_id'),
+             'reviewer_profile': current.get('reviewer_profile'),
+             'reviewer_rotation_continuity': current}, prior_budget)
+    except PacketError as exc:
+        raise PacketError('stage ledger reviewer rotation continuity is invalid') from exc
+    if current == continuity:
+        if state['reads'] < continuity['used']:
+            raise PacketError('reviewer rotation continuity ledger counters moved backwards')
+        return
+    if (continuity['budget'] != budget or state['reads'] != continuity['used'] or
+            continuity['used'] < current['used'] or continuity['budget'] < current['budget'] or
+            continuity['stage_id'] != current['stage_id'] or
+            continuity['reviewer_profile'] != current['reviewer_profile'] or
+            continuity['ledger']['path'] != current['ledger']['path'] or
+            continuity['previous_reviewer_id'] != current['successor_reviewer_id'] or
+            continuity['previous_parent_id'] != current['successor_parent_id'] or
+            continuity['modelsteps'] < current['modelsteps']):
+        raise PacketError('reviewer rotation continuity does not continue the existing reviewer stage')
+    if digest(ledger) != continuity['ledger']['sha256_before']:
+        raise PacketError('reviewer rotation continuity ledger hash mismatch')
+    history.append(current)
+    state['reviewer_rotation_continuity_history'] = history
+    state['reviewer_rotation_continuity'] = continuity
+
+
 def reserve_read(packet, ledger_path):
     if packet['role'] not in ('reviewer', 'publisher'):
         raise PacketError('read budget is only for reviewer or publisher')
@@ -342,9 +476,12 @@ def reserve_read(packet, ledger_path):
     extension = None
     if packet['role'] == 'reviewer':
         budget, extension = reviewer_budget(packet)
+        continuity = validate_reviewer_rotation_continuity(packet, budget)
     elif ('read_budget_extension' in packet or 'read_budget_truncation_extension' in packet or
           type(budget) is not int or not 1 <= budget <= 25):
         raise PacketError('publisher additional-read budget must be 1..25 without extensions')
+    else:
+        continuity = None
     if _is_windows():
         try:
             validate_artifact_path(ledger_path)
@@ -354,6 +491,10 @@ def reserve_read(packet, ledger_path):
         ledger = Path(ledger_path).resolve()
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         raise PacketError('ledger path is invalid') from exc
+    if continuity is not None:
+        if not ledger.is_file():
+            raise PacketError('reviewer rotation continuity requires the existing stage ledger')
+        bind_reviewer_rotation_ledger(packet, ledger, continuity)
     if extension is not None or packet['role'] == 'reviewer':
         # Reservations must use the unchanged validated packet.
         packet_path = Path(packet.get('_packet_path', ''))
@@ -371,7 +512,8 @@ def reserve_read(packet, ledger_path):
         actual = (packet_path.parent / ledger_binding['path']).resolve(strict=True)
         if not actual.is_relative_to(packet_path.parent) or actual != ledger or not ledger.is_file():
             raise PacketError('extension cannot create or replace the stage ledger')
-    ledger.parent.mkdir(parents=True, exist_ok=True)
+    if continuity is None:
+        ledger.parent.mkdir(parents=True, exist_ok=True)
     # Never create a fresh ledger to reset the budget on continuation/restart.
     lock = ledger.with_name(ledger.name + '.lock')
     try:
@@ -380,6 +522,8 @@ def reserve_read(packet, ledger_path):
         raise PacketError('ledger busy; defer, do not poll or reset') from exc
     try:
         os.close(fd)
+        if continuity is not None and not ledger.is_file():
+            raise PacketError('reviewer rotation continuity requires the existing stage ledger')
         state = json.loads(ledger.read_text()) if ledger.exists() else {
             'stage_id': packet['stage_id'], 'role': packet['role'], 'reads': 0}
         if state.get('stage_id') != packet['stage_id'] or type(state.get('reads')) is not int or state['reads'] < 0:
@@ -425,6 +569,13 @@ def reserve_read(packet, ledger_path):
             label = 'publication' if packet['role'] == 'publisher' else 'review'
             raise PacketError(f'missing_context_request: {label} read budget exhausted; not PASS')
         if packet['role'] == 'reviewer':
+            previous_budget = state.get('read_budget', (truncation or extension)['previous_cap'] if extension else budget)
+            record_reviewer_stage_contract(packet, state, budget)
+            if continuity is not None:
+                record_reviewer_rotation_continuity(packet, ledger, state, continuity, previous_budget)
+            elif ('reviewer_rotation_continuity' in state or
+                  'reviewer_rotation_continuity_history' in state):
+                raise PacketError('stage ledger reviewer rotation continuity is required')
             # Check under the ledger lock immediately before debiting the read.
             delivery = validate_reviewer_delivery(packet, packet_path.parent, required=True)
             records = state.setdefault('reviewer_reads', [])
