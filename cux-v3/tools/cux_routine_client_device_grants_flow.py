@@ -1,0 +1,430 @@
+"""High-level R2 operations. One explicit POST at most per invocation."""
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+
+import cux_routine_client_device_grants_g9 as g9_reader
+import cux_routine_client_device_grants as wire
+from cux_routine_client_device_grants_storage import DeviceJournal
+
+
+def _check(condition, reason="device-grant evidence mismatch"):
+    if not condition:
+        raise wire.RoutineError(reason)
+
+
+def _owner(assignment):
+    return {key: assignment[key] for key in wire._B}
+
+
+def _identity(assignment):
+    return {key: assignment[key] for key in wire._KEYS}
+
+
+def _assignment(value):
+    wire._fields(value, wire._B | {"grant_id", "bindings"})
+    wire._identity(value, wire._B | {"grant_id"})
+    wire._uuid(value["thread_id"])
+    wire._uuid(value["native_project_id"])
+    bindings = value["bindings"]
+    _check(type(bindings) is list and bindings)
+    for binding in bindings:
+        wire._fields(binding, {"token_id", "profile", "scope", "restrictions"})
+        wire._text(binding["token_id"])
+        wire._bindings([binding], binding.keys(), "token_id", value)
+    _check(len({b["token_id"] for b in bindings}) == len(bindings))
+    return deepcopy(value)
+
+
+def _read_keys(core, owner, slots):
+    _check(type(slots) in (tuple, list) and slots)
+    _check(core.handoff._current_thread_id() == owner["thread_id"])
+    keys = []
+    for slot in slots:
+        _check(isinstance(slot, core.ProtectedStorage))
+        if slot._purpose == "device-grant":
+            _check(slot._identity.binding == core._document_hash(owner)
+                   and slot._identity.label.startswith("key:"))
+        else:
+            _check(all(getattr(slot._identity, key, None) == value for key, value in owner.items()))
+        raw = slot.read()
+        _check(type(raw) is bytes and wire._KEY_FORMAT.fullmatch(raw.decode("ascii", errors="replace")))
+        keys.append(raw.decode("ascii"))
+    _check(len(set(keys)) == len(keys))
+    return keys
+
+
+def _context(core, source, role):
+    return core.created_context(source["thread_id"], source["native_project_id"],
+                                source["direction_id"], role)
+
+
+def _target(source, context):
+    return dict(_owner(source), thread_id=context.receipt["successor_thread_id"])
+
+
+def _named_context(core, named, source, context, native):
+    _check(type(named) is core.NamedPreGrant)
+    target = _target(source, context)
+    _check(all(getattr(named, key) == value for key, value in target.items() if key != "thread_id"))
+    _check(named.target_thread_id == target["thread_id"] and named.source_thread_id == source["thread_id"])
+    named._checked_slot(context, native)
+
+
+def _target_slots(core, source, context):
+    owner = _target(source, context)
+    return [core.ProtectedStorage.device_key(owner, context.receipt["operation_id"], b["token_id"])
+            for b in source["bindings"]]
+
+
+def prepare_targets(core, source, *, named=None, native=None):
+    """Prepare real successor credentials once. Only ordered public verifier hashes leave here."""
+    source = _assignment(source)
+    context = _context(core, source, "successor")
+    if named is not None:
+        _named_context(core, named, source, context, native)
+    _check(not g9_reader.is_prepared(context), "G9 requires its existing preparation")
+    with core._before_write(context):
+        targets = [{"source_token_id": binding["token_id"], "new_token_hash": slot.prepare_device_key()}
+                   for binding, slot in zip(source["bindings"], _target_slots(core, source, context))]
+        _check(len({item["new_token_hash"] for item in targets}) == len(targets))
+        return targets
+
+
+
+
+class _Operation:
+    def _request(self, route, *, keys=None, identity=None, body=None):
+        self._validate()
+        args = {}
+        if body is None:
+            args["identity"] = identity or _identity(self.document)
+            if route == "registration":
+                args["request_id"] = self.document["request_id"]
+            elif route == "rotation":
+                args["operation_id"] = self.document["operation_id"]
+        else:
+            args["body"] = body
+        code, result = self.transport.request(route, keys if keys is not None else self.keys, **args)
+        self._validate()
+        return code, result
+
+    def _current(self, assignment):
+        identity = {key: assignment[key] for key in wire._B | {"grant_id"}}
+        _check(len(assignment["bindings"]) == len(self.keys))
+        for key, binding in zip(self.keys, assignment["bindings"]):
+            code, response = self._request("me", keys=[key], identity=_identity(assignment))
+            _check(code == 200, "individual device-grant readback failed")
+            wire.check_me(response, identity, binding)
+
+    def _get(self, *, allow_absent=False):
+        code, response = self._request(self.route)
+        if (allow_absent and self.sender and code == 404 and type(response) is dict
+                and response.get("code") == self.route + "_absent"
+                and not (set(response) - {"code", "correlation_id"})
+                and type(response.get("correlation_id", "")) is str):
+            return None
+        _check(code == 200 and type(response) is dict, "device-grant status not established")
+        result = self._check_response(response)
+        self._remember(result)
+        return result
+
+    def _remember(self, result):
+        status = result["status"]
+        if status == "pending":
+            _check(self.journal.load("confirmed") is None, "device-grant status regressed")
+            self.journal.save("pending", wire._encode(result))
+        elif not self.sender:
+            self._current(self._confirmed_assignment(result))
+            self.journal.save("confirmed", wire._encode(result))
+
+    def _post(self, route, body, expected_code, status, previous=None):
+        _check(self.journal.load("denied") is None, "device-grant rejection requires reconciliation")
+        self.journal.save(route, body)
+        code, response = self._request(route, body=body)
+        if code is not None and 400 <= code < 500:
+            self.journal.save("denied", wire._encode({"status": code}))
+            raise wire.RoutineError("device-grant request refused")
+        if code == expected_code and type(response) is dict:
+            try:
+                checked = self._check_response(response, status=status, previous=previous)
+            except wire.RoutineError:
+                checked = None
+        else:
+            checked = None
+        result = self._get()
+        if checked is not None:
+            _check(wire._same(checked, result), "device-grant POST and independent GET disagree")
+        _check(result["status"] == status or (self.sender and result["status"] == "confirmed"),
+               "device-grant transition not confirmed")
+        return result
+
+    def readback(self):
+        self._validate()
+        self._load()
+        return self._get()
+
+    def confirm_once(self):
+        _check(not self.sender, "only the recipient can confirm")
+        self._validate()
+        self._load()
+        pending = self._get()
+        if pending["status"] == "confirmed":
+            return pending
+        return self._post(self.confirm_route, self._confirmation(pending), 200, "confirmed", pending)
+
+
+class Registration(_Operation):
+    route = "registration"
+    confirm_route = "confirm"
+
+    def __init__(self, core, document, *, credentials, issuer=None):
+        self.core = core
+        self.document = deepcopy(document)
+        self.raw = wire.registration_bytes(self.document)
+        self.sender = issuer is not None
+        self.issuer = _assignment(issuer) if self.sender else None
+        if self.sender:
+            _check(len(self.issuer["bindings"]) == 1 and self.issuer["bindings"][0]["profile"] == "issuer")
+        self.owner = _owner(self.issuer if self.sender else self.document)
+        self.keys = _read_keys(core, self.owner, credentials)
+        if not self.sender:
+            wire.check_new_keys(self.raw, self.keys, rotation=False)
+        self.journal = DeviceJournal(core, self.owner, self.document["request_id"])
+        self.transport = wire.DeviceGrantTransport()
+
+    def _validate(self):
+        _check(self.core.handoff._current_thread_id() == self.owner["thread_id"])
+        _check(wire.registration_bytes(self.document) == self.raw)
+
+    def _load(self):
+        self.journal.save("I", self.raw)
+
+    def _check_response(self, response, *, status=None, previous=None):
+        prior = self.journal.load("pending")
+        if prior is not None and previous is None:
+            previous = json.loads(prior, object_pairs_hook=wire._unique_fields)
+        return wire.check_registration(response, self.raw, status=status or response.get("status"),
+                                       previous=previous)
+
+    def _confirmed_assignment(self, response):
+        return {key: response[key] for key in wire._B | {"grant_id", "bindings"}}
+
+    def _confirmation(self, pending):
+        return wire.registration_confirmation(self.raw, pending)
+
+    def register_once(self):
+        _check(self.sender, "only the issuer can register")
+        self._validate()
+        self._load()
+        result = self._get(allow_absent=True)
+        if result is not None:
+            return result
+        _check(self.journal.load("pending") is None, "established registration disappeared")
+        self._current(self.issuer)
+        return self._post("register", self.raw, 201, "pending")
+
+
+class Rotation(_Operation):
+    route = "rotation"
+    confirm_route = "rotate-confirm"
+
+    def __init__(self, core, source, targets, credentials, *, role, readback_only=False,
+                 named=None, native=None, g9=None):
+        self.core = core
+        self.source = _assignment(source)
+        self.context = _context(core, self.source, role)
+        self.sender = role == "source"
+        self.readback_only = readback_only
+        _check(type(readback_only) is bool)
+        if named is not None:
+            _named_context(core, named, self.source, self.context, native)
+        receipt = self.context.receipt
+        self.owner = _owner(self.source) if self.sender else _target(self.source, self.context)
+        self.document = dict(_identity(self.source), native_project_id=receipt["project_id"],
+                             grant_id=self.source["grant_id"], source_thread_id=receipt["source_thread_id"],
+                             successor_thread_id=receipt["successor_thread_id"],
+                             creation_attempt=receipt["creation_attempt"], operation_id=receipt["operation_id"],
+                             handoff_sha256=receipt["handoff_sha256"], bindings=deepcopy(targets))
+        self.raw = wire.stage_bytes(self.document)
+        _check([b["source_token_id"] for b in targets] == [b["token_id"] for b in self.source["bindings"]])
+        self.origin = DeviceJournal(core, _owner(self.source), receipt["operation_id"])
+        self.journal = DeviceJournal(core, self.owner, receipt["operation_id"])
+        self.transport = wire.DeviceGrantTransport()
+        self.migration = None
+        if g9 is not None:
+            self._g9_keys(g9, credentials)
+        else:
+            _check(not g9_reader.is_prepared(self.context), "G9 requires the original preparation")
+            if not self.sender and credentials is None:
+                credentials = _target_slots(core, self.source, self.context)
+            self.keys = _read_keys(core, self.owner, credentials)
+        _check(len(self.keys) == len(targets))
+        if not self.sender:
+            wire.check_new_keys(self.raw, self.keys, rotation=True)
+
+    def _g9_keys(self, evidence, credentials):
+        _check(len(self.source["bindings"]) == 1 and self.source["bindings"][0]["profile"] == "issuer")
+        if self.sender:
+            wire._fields(evidence, {"migration"})
+            self.migration = deepcopy(evidence["migration"])
+            g9_reader.check_migration(self.context, self.source, self.document, self.migration)
+            self.keys = _read_keys(self.core, self.owner, credentials)
+        else:
+            wire._fields(evidence, {"plan_bytes", "plan_sha", "ready_sha"})
+            _check(credentials is None)
+            self.keys = [g9_reader.read_existing(self.core, self.context, self.source, **evidence)]
+
+    def _validate(self):
+        self.core._revalidate(self.context)
+        _check(wire.stage_bytes(self.document) == self.raw)
+        _check(self.core.creation.known_binding_digest(self.context.receipt, self.document["handoff_sha256"]),
+               "device-grant stage revision is unproven")
+
+    def _load(self, *, create=False):
+        self._validate()
+        saved = self.origin.load("T")
+        if saved is None:
+            _check("device_grant_rotation" not in self.context.receipt,
+                   "recorded device-grant stage has lost its protected request")
+            inherited = self.migration and self.migration["stage_bytes"]
+            _check(self.sender and (create or inherited), "protected device-grant stage is missing")
+            saved = inherited or self.raw
+            _check(self.core.creation.known_binding_digest(
+                self.context.receipt, wire._saved(saved, wire.stage_bytes)["handoff_sha256"]))
+            with self.core._before_write(self.context):
+                self.origin.save("source", wire._encode(self.source))
+                self.origin.save("T", saved)
+        prior = wire._saved(saved, wire.stage_bytes)
+        _check(wire._same(prior, dict(self.document, handoff_sha256=prior["handoff_sha256"])))
+        _check(self.origin.load("source") == wire._encode(self.source))
+        self.document, self.raw = prior, saved
+        self._validate()
+        if self.sender:
+            self._bind_handoff()
+        else:
+            stage = self.context.receipt.get("device_grant_rotation")
+            _check(type(stage) is dict and stage.get("operation_id") == prior["operation_id"]
+                   and stage.get("stage_digest") == wire.request_digest(saved)
+                   and stage.get("stage_handoff_sha256") == prior["handoff_sha256"],
+                   "successor cannot prove the source stage")
+
+    def _bind_handoff(self, *, confirmed=False):
+        """Bind the existing creation receipt to the exact staged request and verified revision."""
+        receipt = self.context.receipt
+        previous = receipt.get("device_grant_rotation")
+        stage = {"operation_id": self.document["operation_id"],
+                 "stage_digest": wire.request_digest(self.raw),
+                 "stage_handoff_sha256": self.document["handoff_sha256"],
+                 "readback_sha256": None}
+        if previous is not None:
+            _check(type(previous) is dict and wire._same(previous, dict(
+                stage, readback_sha256=previous.get("readback_sha256"))))
+            _check(previous["readback_sha256"] is None or self.core.creation.known_binding_digest(
+                receipt, previous["readback_sha256"]))
+            stage["readback_sha256"] = previous["readback_sha256"]
+        if confirmed:
+            stage["readback_sha256"] = receipt["handoff_sha256"]
+        if wire._same(previous, stage):
+            return
+        with self.core._before_write(self.context):
+            updated = dict(receipt, device_grant_rotation=stage)
+            try:
+                updated["routine_device_grant_receipt_revisions"] = self.core.creation.remember_device_grant_receipt(
+                    receipt, self.context.root / "CREATION-RECEIPT.json", stage)
+            except ValueError as exc:
+                raise self.core.RoutineError(str(exc)) from exc
+            self.core.handoff._atomic_json(self.context.root / "CREATION-RECEIPT.json", updated)
+            self.context = self.core.replace(self.context, receipt=updated)
+        self._validate()
+
+    def readback_ref(self):
+        self._validate()
+        _check(self.sender and self.journal.load("confirmed") is not None)
+        return self.core.creation.device_grant_ref(self.context.receipt, wire.RoutineError)
+
+    def _check_response(self, response, *, status=None, previous=None):
+        status = status or response.get("status")
+        if previous is None:
+            pending = self.journal.load("pending")
+            if pending is not None:
+                previous = json.loads(pending, object_pairs_hook=wire._unique_fields)
+        return wire.check_rotation(response, self.raw, self.source["bindings"],
+                                   self.source["principal_user_id"], status=status,
+                                   revoked_source=self.sender and status == "confirmed",
+                                   previous=previous)
+
+    def _confirmed_assignment(self, response):
+        return dict(_target(self.source, self.context), grant_id=self.source["grant_id"],
+                    bindings=[{k: v for k, v in b.items() if k != "source_token_id"}
+                              for b in response["bindings"]])
+
+    def _confirmation(self, pending):
+        return wire.rotation_confirmation(self.raw, pending, self.source["bindings"],
+                                          self.source["principal_user_id"])
+
+    def _remember(self, result):
+        super()._remember(result)
+        if self.sender and result["status"] == "confirmed":
+            recipient = DeviceJournal(self.core, _target(self.source, self.context), self.document["operation_id"])
+            raw = recipient.load("confirmed")
+            _check(raw is not None, "successor confirmation and per-key readbacks required")
+            confirmed = json.loads(raw, object_pairs_hook=wire._unique_fields)
+            wire.check_rotation(confirmed, self.raw, self.source["bindings"],
+                                self.source["principal_user_id"], status="confirmed")
+            expected = {key: confirmed[key] for key in result if key != "bindings"}
+            expected["bindings"] = [{"source_token_id": b["source_token_id"], "token_id": b["token_id"]}
+                                    for b in confirmed["bindings"]]
+            _check(wire._same(result, expected), "revoked source and successor readbacks disagree")
+            self.journal.save("confirmed", wire._encode(result))
+            self._bind_handoff(confirmed=True)
+
+    def stage_once(self):
+        _check(self.sender and not self.readback_only, "only the active source can stage")
+        self._load(create=True)
+        result = self._get(allow_absent=True)
+        if result is not None:
+            return result
+        _check(self.migration is None or self.migration["legacy_status"] == "absent",
+               "previously migrated rotation cannot be staged again")
+        _check(self.journal.load("pending") is None and self.journal.load("confirmed") is None,
+               "established rotation disappeared")
+        self._current(self.source)
+        return self._post("rotate-stage", self.raw, 201, "pending")
+
+
+class SourceGrants:
+    @classmethod
+    def registration(cls, document, issuer, credential):
+        return Registration(cls._core, document, issuer=issuer, credentials=[credential])
+
+    @classmethod
+    def device_grants(cls, source, targets, credentials, *, readback_only=False, g9=None):
+        return Rotation(cls._core, source, targets, credentials, role="source",
+                        readback_only=readback_only, g9=g9)
+
+
+class RecipientGrants:
+    @classmethod
+    def registration(cls, document, credentials):
+        return Registration(cls._core, document, credentials=credentials)
+
+    @classmethod
+    def prepare_device_grants(cls, source):
+        return prepare_targets(cls._core, source)
+
+    @classmethod
+    def device_grants(cls, source, targets, credentials=None, *, g9=None):
+        return Rotation(cls._core, source, targets, credentials, role="successor", g9=g9)
+
+
+class NamedTarget:
+    def prepare_device_grants(self, source, *, native):
+        return prepare_targets(self._core, source, named=self, native=native)
+
+
+class NamedGrants:
+    @classmethod
+    def device_grants(cls, pregrant, source, targets, *, native):
+        return Rotation(cls._core, source, targets, None, role="successor", named=pregrant, native=native)

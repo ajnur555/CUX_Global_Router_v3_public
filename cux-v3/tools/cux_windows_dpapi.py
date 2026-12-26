@@ -97,7 +97,7 @@ def read_file(path, *, limit, error):
         close(handle)
 
 
-def dpapi(data, *, protect, error):
+def dpapi(data, *, protect, error, entropy=b""):
     """Use Windows CurrentUser DPAPI, never the machine-wide option."""
     if os.name != "nt":
         raise error("Windows CurrentUser DPAPI is required")
@@ -114,13 +114,18 @@ def dpapi(data, *, protect, error):
     free.restype = ctypes.c_void_p
     data_buffer = ctypes.create_string_buffer(data)
     input_blob = Blob(len(data), ctypes.cast(data_buffer, ctypes.POINTER(ctypes.c_ubyte)))
+    if type(entropy) is not bytes:
+        raise error("invalid Windows DPAPI optional entropy")
+    entropy_buffer = ctypes.create_string_buffer(entropy)
+    extra = Blob(len(entropy), ctypes.cast(entropy_buffer, ctypes.POINTER(ctypes.c_ubyte)))
     output_blob = Blob()
     function = crypt.CryptProtectData if protect else crypt.CryptUnprotectData
     function.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p,
                          ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD,
                          ctypes.POINTER(Blob)]
     function.restype = wintypes.BOOL
-    if not function(ctypes.byref(input_blob), None, None, None, None, 1, ctypes.byref(output_blob)):
+    if not function(ctypes.byref(input_blob), None, ctypes.byref(extra) if entropy else None,
+                    None, None, 1, ctypes.byref(output_blob)):
         raise error("Windows DPAPI operation failed")
     try:
         return ctypes.string_at(output_blob.pbData, output_blob.cbData)

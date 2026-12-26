@@ -14,6 +14,10 @@ import sys
 import time
 from typing import Optional
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cux_artifacts_telemetry as telemetry
+
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
@@ -320,6 +324,7 @@ def _reason_codes(result: dict) -> tuple[list[str], bool]:
     return reasons, unknown
 
 
+@telemetry.capture("cux_prompt_hook")
 def _status_record(result: dict, diagnostic: Optional[str], source_id: str) -> dict:
     rotation = result.get("rotation") if isinstance(result.get("rotation"), dict) else {}
     coverage = rotation.get("coverage") if isinstance(rotation.get("coverage"), dict) else {}
@@ -501,10 +506,12 @@ def run_status() -> int:
     return 0
 
 
+@telemetry.capture("cux_prompt_hook")
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(add_help=True)
     parser.add_argument("--status", action="store_true", help="print read-only status JSON for actual CODEX_THREAD_ID")
     args = parser.parse_args(argv)
+    telemetry.observe(stage="status" if args.status else "hook")
     return run_status() if args.status else run_hook()
 
 

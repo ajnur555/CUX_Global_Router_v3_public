@@ -27,6 +27,7 @@ if sys.flags.isolated:
     if _tools_dir not in sys.path:
         sys.path.insert(0, _tools_dir)
 
+import cux_routine_client_creation as routine_creation
 
 MAX_REQUEST_BYTES = 32_000
 MAX_HANDOFF_BYTES = 32_000
@@ -375,14 +376,10 @@ def _require_drained(data: dict, context: str) -> None:
         raise HandoffError(f"cannot {context}: pending_operations must be empty")
 
 def _successor_binding_valid(receipt: dict) -> bool:
-    attempts = receipt.get("creation_attempts")
     if "existing_successor_binding" in receipt:
         import cux_existing_successor as existing
         return existing.confirmed(receipt)
-    if not isinstance(attempts, list) or not attempts or not isinstance(attempts[-1], dict):
-        return True  # Legacy receipts have no durable successor binding.
-    attempt = attempts[-1]
-    return "successor_thread_id" not in attempt or attempt["successor_thread_id"] == receipt.get("successor_thread_id")
+    return routine_creation.successor_binding_valid(receipt)
 
 def _ownership_released(receipt: dict) -> bool:
     release = receipt.get("ownership_release")
@@ -3203,8 +3200,7 @@ def _correct_prepared_project(data: dict, receipt: dict, content: bytes,
     old_operation = receipt["operation_id"]
     if (_uuid(data["operation_id"], "operation_id") != old_operation
             or not isinstance(data["handoff_sha256"], str)
-            or data["handoff_sha256"].lower() != old_hash
-            or old_operation != str(uuid.uuid5(uuid.UUID(source_id), old_hash))):
+            or data["handoff_sha256"].lower() != old_hash or not routine_creation.operation_origin_valid(receipt)):
         raise HandoffError("project correction operation or checkpoint hash is stale")
     revisions = receipt.get("checkpoint_revisions")
     corrections = receipt.get("project_corrections", [])
@@ -3256,6 +3252,7 @@ def _correct_prepared_project(data: dict, receipt: dict, content: bytes,
             {key: proof["source_readback"][key] for key in ("host_id", "project_id", "cwd")}, current),
         project_readback_ref=new_ref or None, prepared_project_readback_ref=new_ref or None,
         checkpoint_revisions=[*revisions, old_hash], project_corrections=corrections,
+        routine_operation_checkpoint={"handoff_sha256": digest, "revision_count": len(revisions) + 1},
     )
     _atomic_json(receipt_path, receipt)
     return {"status": "prepared", "corrected": True, "handoff_sha256": digest, "receipt": receipt}
@@ -3636,9 +3633,11 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 revisions = receipt.get("checkpoint_revisions")
                 if not isinstance(revisions, list):
                     raise HandoffError("checkpoint revision history is invalid or exhausted")
-                if (state == "prepared" and receipt.get("aborted_timeout_attempts")
-                        and str(uuid.uuid5(uuid.UUID(source_id), digest)) in receipt.get("superseded_operation_ids", [])):
-                    raise HandoffError("refresh_checkpoint must produce a new operation_id")
+                routine_creation.remember_operation(receipt, HandoffError, refresh_digest=digest)
+                try:
+                    routine_creation.remember_receipt(receipt, receipt_path)
+                except ValueError as exc:
+                    raise HandoffError(str(exc)) from exc
                 revisions.append(receipt["handoff_sha256"])
                 _atomic_text(handoff_path, body)
                 receipt.update(
@@ -3650,7 +3649,6 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                     receipt["successor_profile"] = profile
                     receipt["successor_thinking_override"] = override
                 if state == "prepared" and int(receipt.get("creation_attempt", 0)) == 0:
-                    receipt["operation_id"] = str(uuid.uuid5(uuid.UUID(source_id), digest))
                     receipt.setdefault("prepared_at_epoch_ms", time.time_ns() // 1_000_000)
                 _atomic_json(receipt_path, receipt)
                 return {"status": state, "refreshed": True, "handoff_sha256": digest, "receipt": receipt}
@@ -3750,9 +3748,7 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 )
             elif "successor_access_preflight" in data:
                 raise HandoffError("not_connected project cannot claim successor_access_preflight")
-            # Readiness evidence is supplied again by main immediately before the
-            # external tool call; the helper verifies structure and freshness,
-            # not the truth of main's inventory or native app state.
+            # Recheck the supplied inventory immediately before creation.
             _require_drained(data, "begin creation")
             if _drain_snapshot(data) != receipt.get("drain_snapshot"):
                 raise HandoffError("cannot begin creation: drain inventory changed; refresh_checkpoint first")
@@ -3798,10 +3794,14 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             )
             owner_thread_id = _current_thread_id()
             try:
+                if attempt_number == 1:
+                    routine_creation.remember_creation(receipt)
                 stale_lock = _acquire_create_lock(source_id, operation_id, owner_thread_id, root_override)
             except CreateLockBusy as exc:
                 return {"status": "create_lock_busy", "owner_thread_id": exc.owner_thread_id,
                         "remaining_ttl_seconds": exc.remaining_ttl_seconds}
+            except ValueError as exc:
+                raise HandoffError(str(exc)) from exc
             recoveries = receipt.get("stale_create_lock_recoveries", [])
             if stale_lock is not None:
                 if not isinstance(recoveries, list) or len(recoveries) >= 40:
@@ -3832,6 +3832,7 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 _release_create_lock(source_id, operation_id, root_override)
                 raise
             return {"status": receipt["state"], "receipt": receipt}
+        routine_creation.require_device_grant_handoff(receipt, request, action, HandoffError)
         if action == "release_ownership":
             if state != "created":
                 raise HandoffError("ownership release requires a ready created successor")
@@ -4049,7 +4050,8 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 raise HandoffError("connected project does not match checkpoint project")
             if not receipt.get("canonical_direction") or direction != receipt["canonical_direction"]:
                 raise HandoffError("connected readback must preserve the recorded canonical direction")
-            if receipt.get("succession_readback_confirmed") is True:
+            if receipt.get("succession_readback_confirmed") is True and (
+                    "device_grant_rotation" not in receipt or receipt.get("succession_readback_ref") == reference):
                 return {"status": "connected", "idempotent": True, "archive_ready": _archive_ready(receipt), "receipt": receipt}
             receipt["succession_readback_confirmed"] = True
             receipt["succession_readback_ref"] = reference
@@ -4096,6 +4098,8 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             attempts[-1]["result"] = "created"
             attempts[-1]["successor_thread_id"] = successor
             attempts[-1]["confirmed_at_epoch_ms"] = confirmed_at
+            if state == "pending_creation" and int(receipt.get("creation_attempt", 0)) == 2:
+                attempts[-1]["direct_confirmed"] = True
             if reconciliation_ref is not None:
                 attempts[-1]["reconciliation_ref"] = reconciliation_ref
             receipt["creation_attempts"] = attempts
@@ -4193,19 +4197,10 @@ def _validate_request_file(path: str | os.PathLike[str], *, local_app_data: str)
     return request_path
 
 
+import cux_artifacts_telemetry as telemetry
+@telemetry.capture("cux_handoff")
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--request-file")
-    source.add_argument("--stdin", action="store_true")
-    args = parser.parse_args(argv)
-    try:
-        result = handle(_read_request(args))
-        sys.stdout.write(json.dumps(result, ensure_ascii=False, sort_keys=True) + "\n")
-        return 0
-    except (HandoffError, OSError) as exc:
-        sys.stderr.write(f"handoff blocked: {exc}\n")
-        return 2
+    return telemetry.handoff_main(argv, _read_request, handle, HandoffError)
 
 
 if __name__ == "__main__":

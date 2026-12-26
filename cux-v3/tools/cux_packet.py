@@ -19,6 +19,7 @@ if sys.flags.isolated:
         sys.path.insert(0, _tools_dir)
 
 from cux_artifacts import ArtifactPathError, validate_artifact_path
+import cux_artifacts_telemetry as telemetry
 
 
 class PacketError(ValueError):
@@ -444,12 +445,14 @@ def reserve_read(packet, ledger_path):
         lock.unlink()
 
 
+@telemetry.capture("cux_packet")
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['validate', 'consume-read'])
     parser.add_argument('--packet', required=True)
     parser.add_argument('--ledger')
     args = parser.parse_args()
+    telemetry.observe(stage=args.action)
     try:
         packet = validate_packet(args.packet)
         if args.action == 'consume-read' and not args.ledger:

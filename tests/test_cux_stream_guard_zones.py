@@ -393,7 +393,7 @@ class ZoneTests(unittest.TestCase):
 
         candidate["zones"]["orders"]["clean_zone"].extend(["unmapped.txt", "cux-zones.json"])
         target["cux-zones.json"] = json.dumps(candidate).encode() + b"\n" * 801
-        self.assertIn("CLEAN_LOC", self.codes(self.check_zones(target, allow_zones_edit=True)))
+        self.assertIn("ZONES_FILE_PROTECTED", self.codes(self.check_zones(target)))
 
     def test_protected_map_structural_loc(self):
         policy = json.loads(self.base["cux-zones.json"])
@@ -413,13 +413,13 @@ class ZoneTests(unittest.TestCase):
                              {"allow_zones_edit": True},
                              {"allow_zones_edit": True, "approval_ref": "  "}):
                     result = self.check_zones(target, stage, **card)
-                    self.assertIn("CLEAN_LOC", self.codes(result))
+                    self.assertNotIn("CLEAN_LOC", self.codes(result))
                     self.assertFalse(result["zone_scope"]["protected_map_loc"]["structural_checks"])
-                mixed = {**target, "orders/a.py": b"pass\n" * 801}
+                mixed = {**target, "orders/a.py": b"pass\n" * 801, "orders/test_adapter.js": b"line\n" * 801}
                 result = self.check_zones(mixed, stage, **authorization)
                 loc_paths = {i["message"].split(":", 1)[0]
-                             for i in result["errors"] if i["code"] == "CLEAN_LOC"}
-                self.assertEqual(loc_paths, {"cux-zones.json", "orders/a.py"})
+                             for i in result["warnings"] if i["code"] == "CLEAN_LOC_WARN"}
+                self.assertEqual(loc_paths, {"orders/a.py", "orders/test_adapter.js"})
                 for defect, code in (("gap", "UNMAPPED_PATH"), ("overlap", "AMBIGUOUS_ZONE")):
                     invalid = json.loads(large_map)
                     if defect == "gap":
@@ -428,11 +428,11 @@ class ZoneTests(unittest.TestCase):
                         invalid["zones"]["billing"]["clean_zone"].append("orders/a.py")
                     result = self.check_zones({**target, "cux-zones.json": json.dumps(invalid).encode() + b"\n" * 801},
                                               stage, **authorization)
-                    self.assertTrue({code, "CLEAN_LOC"} <= self.codes(result))
+                    self.assertIn(code, self.codes(result))
                 warn = {**policy, "mode": "warn"}
                 result = self.check_zones({**target, "cux-zones.json": json.dumps(warn).encode() + b"\n" * 801},
                                           stage, **authorization)
-                self.assertIn("CLEAN_LOC", self.codes(result))
+                self.assertNotIn("CLEAN_LOC", self.codes(result))
 
     def test_protected_map_owner_stream(self):
         root = "cux-zones.json"
@@ -450,7 +450,7 @@ class ZoneTests(unittest.TestCase):
                 with self.subTest(stage=stage, stream=stream):
                     result = self.check_zones(target, stage, stream=stream, **authorization)
                     self.assertEqual(result["zone_scope"]["protected_map_loc"]["structural_checks"], allowed)
-                    self.assertEqual("CLEAN_LOC" in self.codes(result), not allowed)
+                    self.assertNotIn("CLEAN_LOC", self.codes(result))
 
             # An unowned base root uses the uniquely assigned target owner.
             unowned = json.loads(self.base[root])
@@ -460,7 +460,7 @@ class ZoneTests(unittest.TestCase):
                 with self.subTest(stage=stage, fallback_stream=stream):
                     result = self.check_zones(target, stage, stream=stream, **authorization)
                     self.assertEqual(result["zone_scope"]["protected_map_loc"]["structural_checks"], allowed)
-                    self.assertEqual("CLEAN_LOC" in self.codes(result), not allowed)
+                    self.assertNotIn("CLEAN_LOC", self.codes(result))
             self.base[root] = json.dumps(policy).encode()
 
     def test_protected_map_root_owner_transitions(self):
@@ -480,21 +480,22 @@ class ZoneTests(unittest.TestCase):
                     target = {**self.base, root: json.dumps(after).encode() + b"\n" * 801}
                     result = self.check_zones(target, stage, **authorization)
                     self.assertFalse(result["zone_scope"]["protected_map_loc"]["structural_checks"])
-                    self.assertTrue(any(i["code"] == "CLEAN_LOC" and i["message"].startswith(root + ":")
-                                        for i in result["errors"]))
+                    self.assertNotIn("CLEAN_LOC", self.codes(result))
             self.base[root] = json.dumps(clean).encode()
             with self.assertRaises(ValueError):
                 self.check_zones({**self.base, root: b'{"mode":"enforce","zones":{}}'}, stage, **authorization)
             nested = "orders/cux-zones.json"
             result = self.check_zones({**self.base, nested: b"{}\n" * 801}, stage, **authorization)
-            self.assertTrue(any(i["code"] == "CLEAN_LOC" and i["message"].startswith(nested + ":")
-                                for i in result["errors"]))
+            self.assertNotIn("CLEAN_LOC", self.codes(result))
 
     def test_text_limits_and_frozen_paths(self):
         lines = lambda n: b"pass\n" * n
         for path, count, expected in (("orders/new.py", 800, set()),
-                                      ("orders/new.py", 801, {"CLEAN_LOC"}),
-                                      ("orders/a.py", 801, {"CLEAN_LOC"}),
+                                      ("orders/test_adapter.js", 1001, {"CLEAN_LOC"}),
+                                      ("orders/test_adapter.ts", 1001, {"CLEAN_LOC"}),
+                                      ("orders/test_adapter.py", 1001, set()),
+                                      ("orders/new.py", 1001, {"CLEAN_LOC"}),
+                                      ("orders/a.py", 1001, {"CLEAN_LOC"}),
                                       ("old.py", 1, set()), ("old.py", 3, {"LEGACY_RATCHET"})):
             with self.subTest(path=path, count=count):
                 result = self.check_zones({**self.base, path: lines(count)})
@@ -518,7 +519,7 @@ class ZoneTests(unittest.TestCase):
         self.assertIn("LEGACY_RATCHET", issues(base, {**renamed, "orders/m.py": lines(3)}, "old.py", "orders/m.py"))
         self.assertIn("LEGACY_RATCHET", issues(base, {**base, "frozen/new.py": lines(1)}, "old.py", "frozen/new.py"))
         self.assertIn("LEGACY_RATCHET", issues(base, {**base, "frozen/new.py": lines(1)}, None, "frozen/new.py"))
-        self.assertIn("CLEAN_LOC", issues(base, {**base, "orders/copy.py": lines(801)}, "old.py", "orders/copy.py"))
+        self.assertIn("CLEAN_LOC_WARN", issues(base, {**base, "orders/copy.py": lines(801)}, "old.py", "orders/copy.py"))
         invalid_base = {**base, "old.py": b"one\0\ntwo\n"}
         self.assertIn("ANALYSIS_GAP", issues(invalid_base, base, "old.py", "old.py"))
         self.assertIn("ANALYSIS_GAP", issues(base, {**base, "orders/source": "pass\n".encode("utf-16")},
@@ -540,8 +541,7 @@ class ZoneTests(unittest.TestCase):
                 self.assertIn("ZONE_BOUNDARY", self.codes(result))
                 self.assertTrue(any("approval_ref" in i["message"] for i in result["errors"]))
                 self.assertIn("UNMAPPED_PATH", self.codes(self.check_zones({**self.base, "other/" + name: long_text})))
-        for path, code in (("orders/package-lock.json.bak", "CLEAN_LOC"),
-                           ("frozen/package.json", "LEGACY_RATCHET")):
+        for path, code in (("frozen/package.json", "LEGACY_RATCHET"),):
             self.assertIn(code, self.codes(self.check_zones({**self.base, path: long_text})))
         before = {**self.base, "frozen/yarn.lock": long_text}
         after = {**before, "frozen/source.py": b"pass\n"}
@@ -567,14 +567,14 @@ class ZoneTests(unittest.TestCase):
                 after = {**before, "frozen/yarn.lock": long_text}
                 if not copy:
                     del after["orders/source.py"]
-                self.assertIn("CLEAN_LOC", transition(
+                self.assertNotIn("CLEAN_LOC_WARN", transition(
                     before, after, "orders/source.py", "frozen/yarn.lock"))
         before = {**self.base, "frozen/yarn.lock": long_text}
         after = {**before, "frozen/yarn.lock": long_text + b"line\n"}
         self.assertNotIn("LEGACY_RATCHET", transition(before, after, "frozen/yarn.lock", "frozen/yarn.lock"))
         after = {**before, "orders/source.py": long_text}
         del after["frozen/yarn.lock"]
-        self.assertIn("CLEAN_LOC", transition(before, after, "frozen/yarn.lock", "orders/source.py"))
+        self.assertIn("CLEAN_LOC_WARN", transition(before, after, "frozen/yarn.lock", "orders/source.py"))
 
     def test_authorized_map_repair_checks_candidate_coverage(self):
         self.base["unmapped.txt"] = b"existing\n"

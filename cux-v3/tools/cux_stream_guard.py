@@ -12,8 +12,14 @@ import posixpath
 import re
 import shlex
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+
+if (sys.flags.isolated or __name__ != "__main__") and str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cux_artifacts_telemetry as telemetry
+from cux_stream_guard_zones import apply_zones
 
 
 STATUSES = {"WIP", "PARKED", "DONE", "PLANNED", "STALE_WIP"}
@@ -306,7 +312,8 @@ def valid_git_base(base):
         and ".." not in base and "@{" not in base))
 
 
-def check(card, tasks_dir, stage, diff=None, now=None, *, inventory_verification=None, zone_data=None):
+@telemetry.capture("cux_stream_guard", 2)
+def check(card, tasks_dir, stage, diff=None, now=None, *, inventory_verification=None, zone_data=None, zones=None):
     now = now or datetime.now(timezone.utc)
     errors, warnings, findings = [], [], []
     registry = []
@@ -431,13 +438,8 @@ def check(card, tasks_dir, stage, diff=None, now=None, *, inventory_verification
                         deny("G3", message)
     result = {"ok": not errors, "stage": stage, "errors": errors, "warnings": warnings, "findings": findings}
     if zone_data is not None and stage != "wip":
-        zones = sibling_module("cux_zones")
-        files = parse_diff(diff) if diff and stage in ("pre-install", "release") else []
-        scope, issues = zones.check_zones(card, stage, *zone_data, files, dependency_graph, cyclic_edges)
-        if scope is not None:
-            result["zone_scope"] = scope
-            (warnings if scope["mode"] == "warn" else errors).extend(issues)
-            result["ok"] = not errors
+        zones = zones or sibling_module("cux_zones")
+        apply_zones(result, card, stage, diff, zone_data, parse_diff, dependency_graph, cyclic_edges, zones.check_zones)
     return result
 
 
@@ -754,7 +756,7 @@ def main(argv=None):
             raise ValueError("--target is not applicable to wip")
         card_bytes = args.card.read_bytes() if args.card else None
         card = read_json(args.card, card_bytes) if args.card else {}
-        zone_data = None
+        zone_data = zones = None
         if args.base_approval and "closed_inventory" not in card:
             raise ValueError("--base-approval requires a closed inventory")
         diff_bytes = args.diff.read_bytes() if args.diff else None
@@ -801,10 +803,8 @@ def main(argv=None):
                 zones = sibling_module("cux_zones")
                 base = card.get("base")
                 zone_data, diff = zones.git_inputs(args.repo, args.target, base if valid_git_base(base) else None,
-                                                   args.stage, diff,
-                                                   git_read, git_tree, git_blobs, parse_diff)
-        result = check(card, args.tasks_dir, args.stage, diff,
-                       zone_data=zone_data,
+                                                   args.stage, diff, git_read, git_tree, git_blobs, parse_diff)
+        result = check(card, args.tasks_dir, args.stage, diff, zone_data=zone_data, zones=zones,
                        inventory_verification=_VERIFIED_INVENTORY if "closed_inventory" in card else None)
         if "closed_inventory" in card:
             result["tangle"] = inventory_tangle(states)
@@ -823,4 +823,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(telemetry.wrap("cux_stream_guard", main)())

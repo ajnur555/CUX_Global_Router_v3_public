@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
+import re
 import sys
 import time
 from uuid import UUID, uuid5
@@ -15,7 +16,6 @@ if sys.flags.isolated:
     _tools_dir = str(Path(__file__).resolve().parent)
     if _tools_dir not in sys.path:
         sys.path.insert(0, _tools_dir)
-
 
 def terminal_empty_ready(receipt: dict, now_ms: int, *, freshness_ms: int) -> bool:
     """Validate saved terminal absence evidence without consulting live resources."""
@@ -150,9 +150,35 @@ def require_fresh_inventory(receipt, native, *, now_ms, freshness_ms):
     superseded = receipt.get("superseded_operation_ids", [])
     operation = receipt.get("operation_id")
     prepared = receipt.get("prepared_at_epoch_ms")
-    if (type(prepared) is not int or prepared <= 0 or not isinstance(history, list)
-            or not isinstance(superseded, list) or operation in superseded
-            or operation != str(uuid5(UUID(receipt["source_thread_id"]), receipt["handoff_sha256"]))):
+    revisions = receipt.get("checkpoint_revisions", [])
+    marker = receipt.get("routine_operation_checkpoint")
+    try:
+        if (not isinstance(revisions, list) or len(revisions) > 40
+                or not all(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                           for digest in [*revisions, receipt.get("handoff_sha256")])):
+            raise ValueError
+        checkpoints = [*revisions, receipt["handoff_sha256"]]
+        source = UUID(receipt["source_thread_id"])
+        if marker is None:
+            matches = [digest for digest in checkpoints if str(uuid5(source, digest)) == operation]
+            if len(matches) != 1:
+                raise ValueError
+            origin = matches[0]
+        else:
+            if (not isinstance(marker, dict) or set(marker) != {"handoff_sha256", "revision_count"}
+                    or type(marker["revision_count"]) is not int
+                    or not 0 <= marker["revision_count"] < len(checkpoints)
+                    or marker["handoff_sha256"] != checkpoints[marker["revision_count"]]):
+                raise ValueError
+            origin = marker["handoff_sha256"]
+        if operation != str(uuid5(source, origin)):
+            raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError("refresh_checkpoint must preserve a valid operation origin") from None
+    if (receipt.get("state") != "prepared" or type(receipt.get("creation_attempt")) is not int
+            or receipt["creation_attempt"] != 0 or receipt.get("creation_attempts") != []
+            or type(prepared) is not int or prepared <= 0 or not isinstance(history, list)
+            or not isinstance(superseded, list) or operation in superseded):
         raise ValueError("refresh_checkpoint must produce a new operation_id")
     observed = native.get("observed_at_epoch_ms") if isinstance(native, dict) else None
     if (type(observed) is not int or not prepared <= observed <= now_ms

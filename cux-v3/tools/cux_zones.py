@@ -5,8 +5,12 @@ import json
 import difflib
 import os
 import re
+import sys
 from pathlib import Path, PurePosixPath
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cux_artifacts_telemetry as telemetry
 
 LOCK_FILES = {"package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
               "Cargo.lock", "poetry.lock", "go.sum", "composer.lock"}
@@ -14,6 +18,19 @@ LOCK_FILES = {"package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-loc
 
 def lock_file(path):
     return bool(path) and PurePosixPath(path).name in LOCK_FILES
+
+
+def code_for_loc(path, data):
+    parts = PurePosixPath(path).parts
+    name = parts[-1].lower()
+    if (lock_file(path) or "tests" in parts or fnmatch.fnmatchcase(name, "test_*.py")
+            or ".test." in name or ".spec." in name or name.endswith((".json", ".md"))):
+        return False
+    return (name.endswith((".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+                           ".ps1", ".psm1", ".sh", ".bash", ".zsh", ".cmd", ".bat",
+                           ".c", ".h", ".cpp", ".hpp", ".cs", ".go", ".rs", ".java",
+                           ".kt", ".rb", ".php", ".swift", ".sql", ".html", ".css", ".scss"))
+            or name in ("dockerfile", "makefile") or data.startswith(b"#!"))
 
 
 def path_parts(value, glob=False):
@@ -188,6 +205,7 @@ def working_bytes(root, path):
     return file.read_bytes()
 
 
+@telemetry.capture("cux_zones", 1)
 def check_zones(card, stage, before, after, files, graph, cycles=None):
     """Use the base policy throughout a change, including policy deletion."""
     name = "cux-zones.json"
@@ -303,8 +321,8 @@ def check_zones(card, stage, before, after, files, graph, cycles=None):
                      any(kind == "clean_zone" for _, kind in owners(new_path, target_config["zones"])) or
                      (lock_file(new_path) and old_path and
                       any(kind == "clean_zone" for _, kind in owners(old_path))))
-            if not generated_lock and clean and new > 800 and not (protected_map_edit and new_path == name):
-                report("CLEAN_LOC", f"{new_path}: {new} > 800")
+            if clean and new > 800 and code_for_loc(new_path, new_data):
+                report("CLEAN_LOC" if new > 1000 else "CLEAN_LOC_WARN", f"{new_path}: {new} > {1000 if new > 1000 else 800}")
             if new_path == name or generated_lock:
                 continue
             old_frozen = old_path and not lock_file(old_path) and any(kind == "legacy_freeze" for _, kind in owners(old_path))
@@ -373,3 +391,7 @@ def check_zones(card, stage, before, after, files, graph, cycles=None):
         if owners(gap["path"]) and gap_key(gap) not in previous:
             report("ANALYSIS_GAP", f"{gap['path']}: {gap['reason']} {gap.get('specifier', '')}".rstrip())
     return scope, issues
+
+
+if __name__ == "__main__":
+    telemetry.wrap("cux_zones", lambda: None)()

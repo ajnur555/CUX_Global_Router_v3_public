@@ -14,7 +14,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import ProxyHandler, Request, build_opener
 
 if sys.flags.isolated:
     _tools_dir = str(Path(__file__).resolve().parent)
@@ -25,6 +25,10 @@ import cux_handoff as handoff
 import cux_linux_credentials as linux_credentials
 import cux_macos_keychain as macos_keychain
 import cux_routine_evidence as source_evidence
+import cux_routine_client_creation as creation
+import cux_routine_client_device_grants_storage as grant_storage
+import cux_routine_client_device_grants_flow as grant_flow
+from cux_routine_client_device_grants import RoutineError, _NoRedirect, _unique_fields, _uuid
 import cux_windows_dpapi as windows_dpapi
 from cux_native_epoch import MAX_RECORD_BYTES, parse_native_session_meta
 
@@ -38,23 +42,8 @@ BINDING = ("operation_id", "creation_attempt", "handoff_sha256", "project_id",
            "courier_continuity")
 
 
-class RoutineError(ValueError):
-    pass
-
-
 class AuthorityUnavailable(RoutineError):
     """The verified own-assignment/credential adapter is not yet supplied."""
-
-
-def _uuid(value):
-    if not isinstance(value, str):
-        raise RoutineError("invalid UUID")
-    try:
-        if str(uuid.UUID(value)) != value:
-            raise ValueError
-    except ValueError:
-        raise RoutineError("invalid UUID") from None
-    return value
 
 
 def _guard_path(path, *, directory=False, missing=False):
@@ -119,15 +108,7 @@ def prepared_source(source_id, project_id, direction):
     source_id = _uuid(source_id)
     if handoff._current_thread_id() != source_id:
         raise RoutineError("actual actor is not the source")
-    root = handoff._safe_root(handoff._test_root(None, source_id, create=False), create=False)
-    receipt_path, checkpoint_path = root / "CREATION-RECEIPT.json", root / "HANDOFF.md"
-    handoff._assert_under_root(receipt_path, root, "creation receipt")
-    handoff._assert_under_root(checkpoint_path, root, "handoff")
-    _guard_path(receipt_path)
-    _guard_path(checkpoint_path)
-    receipt = handoff._read_receipt(receipt_path)
-    handoff._validate_checkpoint(checkpoint_path, receipt, source_id)
-    _before_release(receipt)
+    _, receipt = creation.load_checkpoint(sys.modules[__name__], source_id)
     digest = receipt.get("handoff_sha256")
     if (receipt.get("schema_version") != 2 or receipt.get("state") != "prepared"
             or receipt.get("project_connection") != "connected"
@@ -136,25 +117,17 @@ def prepared_source(source_id, project_id, direction):
             or type(receipt.get("creation_attempt")) is not int or receipt["creation_attempt"] != 0
             or receipt.get("creation_attempts") != [] or receipt.get("successor_thread_id") is not None
             or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
-            or receipt.get("operation_id") != str(uuid.uuid5(uuid.UUID(source_id), digest))):
+            or not creation.operation_origin_valid(receipt)):
         raise RoutineError("source receipt is not a connected first-attempt preparation")
     return {"operation_id": receipt["operation_id"], "handoff_sha256": digest}
 
 
 def created_context(source_id, project_id, direction, role):
-    """Validate the actual actor and CUX first-created receipt; no ownership changes."""
+    """Validate the actual actor and created receipt; no ownership changes."""
     source_id = _uuid(source_id)
     if role not in ("source", "successor") or not isinstance(direction, str) or not direction:
         raise RoutineError("invalid role or direction")
-    root = handoff._safe_root(handoff._test_root(None, source_id, create=False), create=False)
-    receipt_path, checkpoint_path = root / "CREATION-RECEIPT.json", root / "HANDOFF.md"
-    handoff._assert_under_root(receipt_path, root, "creation receipt")
-    handoff._assert_under_root(checkpoint_path, root, "handoff")
-    _guard_path(receipt_path)
-    _guard_path(checkpoint_path)
-    receipt = handoff._read_receipt(receipt_path)
-    handoff._validate_checkpoint(checkpoint_path, receipt, source_id)
-    _before_release(receipt)
+    root, receipt = creation.load_checkpoint(sys.modules[__name__], source_id)
     successor = _uuid(receipt.get("successor_thread_id"))
     actor = handoff._current_thread_id()
     if actor != (source_id if role == "source" else successor) or source_id == successor:
@@ -164,17 +137,11 @@ def created_context(source_id, project_id, direction, role):
             or receipt.get("project_connection") != "connected"
             or receipt.get("canonical_direction") != direction):
         raise RoutineError("CUX project, direction or state mismatch")
-    attempt = receipt.get("creation_attempts")
     digest = receipt.get("handoff_sha256")
-    if (type(receipt.get("creation_attempt")) is not int or receipt["creation_attempt"] != 1
-            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
-            or receipt.get("operation_id") != str(uuid.uuid5(uuid.UUID(source_id), digest))
-            or not isinstance(attempt, list) or len(attempt) != 1
-            or not isinstance(attempt[0], dict) or attempt[0].get("result") != "created"
-            or type(attempt[0].get("creation_attempt")) is not int or attempt[0]["creation_attempt"] != 1
-            or attempt[0].get("operation_id") != receipt["operation_id"]
-            or attempt[0].get("successor_thread_id") != successor):
-        raise RoutineError("only the exact first creation is supported")
+    try:
+        creation.validate_created(receipt, source_id, successor)
+    except ValueError as exc:
+        raise RoutineError(str(exc)) from exc
     if role == "successor":
         status = handoff.handle({"action": "bootstrap_status", "source_thread_id": source_id,
                                  "successor_thread_id": successor, "project_id": project_id,
@@ -207,7 +174,12 @@ def _revalidate(context):
     fresh = created_context(receipt.get("source_thread_id"), receipt.get("project_id"),
                             receipt.get("canonical_direction"), context.role)
     if fresh != context:
-        raise RoutineError("local CUX context changed")
+        if (fresh.root != context.root or fresh.role != context.role or fresh.actor != context.actor
+                or fresh.created_epoch != context.created_epoch
+                or not creation.same_device_grant_stage_transition(context.receipt, fresh.receipt)):
+            raise RoutineError("local CUX context changed")
+        context.receipt.clear()
+        context.receipt.update(fresh.receipt)
 
 
 @contextmanager
@@ -233,39 +205,21 @@ def _before_write(context):
         lock.unlink()
 
 
-def _expected_binding(context, expected):
+def _expected_binding(context, expected, *, historical=False):
     if not isinstance(expected, dict) or set(BINDING) - expected.keys():
         raise RoutineError("incomplete expected binding")
     receipt = context.receipt
-    local = {key: receipt.get(key) for key in ("operation_id", "creation_attempt",
-             "handoff_sha256", "successor_thread_id", "successor_title")}
+    local = {key: receipt.get(key) for key in ("operation_id", "creation_attempt", "successor_thread_id", "successor_title")}
+    if not creation.binding_digest_valid(receipt, expected["handoff_sha256"], historical):
+        raise RoutineError("binding checkpoint revision mismatch")
     local.update(native_project_id=receipt.get("project_id"),
                  predecessor_thread_id=receipt.get("source_thread_id"),
                  created_epoch=context.created_epoch)
     if any(type(expected[key]) is not type(value) or expected[key] != value for key, value in local.items()):
         raise RoutineError("expected binding does not match local CUX context")
-    for key in BINDING:
-        value = expected[key]
-        if key in ("creation_attempt", "created_epoch"):
-            valid = type(value) is int and value > 0
-        elif key in ("api_only", "courier_continuity"):
-            valid = type(value) is bool
-        else:
-            valid = isinstance(value, str) and bool(value.strip())
-        if not valid:
-            raise RoutineError("expected binding is invalid")
-    if (expected["creation_attempt"] != 1 or expected["profile"] not in ("author", "reader", "coordinator", "designer", "security")
-            or any(not re.fullmatch(r"[0-9a-f]{64}", expected[k])
-                   for k in ("handoff_sha256", "project_token_hash"))):
-        raise RoutineError("expected binding is not an ordinary first attempt")
+    if not creation.valid_expected(expected, BINDING):
+        raise RoutineError("expected binding is invalid")
     return {key: expected[key] for key in BINDING}
-
-
-def _unique_fields(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate JSON field")
-    return result
 
 
 def _read_record(path):
@@ -321,9 +275,11 @@ class Journal:
     def claim(self, expected, *, pending=None, r4=False):
         context = self._context
         with _before_write(context):
-            binding = _expected_binding(context, expected)
+            binding = _expected_binding(context, expected, historical=context.role == "successor")
             if context.role == "successor":
                 checked_receipt(pending, binding, "pending")
+                if binding["handoff_sha256"] != context.receipt["handoff_sha256"]:
+                    creation.require_staged_source(sys.modules[__name__], context, binding)
             elif pending is not None:
                 raise RoutineError("source cannot claim a confirmation")
             if type(r4) is not bool or (r4 and context.role != "successor"):
@@ -344,7 +300,7 @@ class Journal:
                 or record["role"] != context.role
                 or record["actor"] != context.actor):
             raise RoutineError("Routine intent does not belong to this actor")
-        binding = _expected_binding(context, record["binding"])
+        binding = _expected_binding(context, record["binding"], historical=True)
         if record["binding"] != binding:
             raise RoutineError("invalid saved Routine binding")
         return binding
@@ -476,14 +432,10 @@ def _dpapi(data, *, protect):
 
 
 def _storage_account(identity, purpose, operation=None, *, unassigned_recipient=False):
+    if purpose == "device-grant" and type(identity) is grant_storage.DeviceSlot:
+        return identity.account(operation)
     if purpose == "primary-pregrant":
-        if (not isinstance(identity, PrimaryPreGrantBinding) or operation is not None
-                or identity.profile not in ("author", "reader", "coordinator", "designer", "security")
-                or any(type(v) is not str or not v.strip() for v in asdict(identity).values())):
-            raise RoutineError("invalid primary pre-grant binding")
-        _uuid(identity.thread_id)
-        _uuid(identity.native_project_id)
-        return _document_hash(dict(purpose=purpose, identity=asdict(identity)))
+        return grant_storage.primary_account(identity, operation, sys.modules[__name__])
     if purpose == "named-pregrant":
         _named_check(type(identity) is NamedPreGrant and identity.operation_id == _uuid(operation))
         return _document_hash(dict(purpose=purpose, identity=asdict(identity)))
@@ -526,8 +478,9 @@ def _keychain(account, *, value=None, delete_matching=None):
     return macos_keychain.keychain(account, value=value, delete_matching=delete_matching, error=RoutineError)
 
 
-class ProtectedStorage:
+class ProtectedStorage(grant_storage.DeviceStorage):
     """One exact source or recipient item in the operating system's own store."""
+    _core = sys.modules[__name__]
 
     def __init__(self, identity, purpose, *, operation=None, path=None, unassigned_recipient=False):
         self._account = _storage_account(identity, purpose, operation, unassigned_recipient=unassigned_recipient)
@@ -569,7 +522,7 @@ class ProtectedStorage:
             raise RoutineError("protected credential is unreadable") from None
 
     def create(self, value):
-        if self._purpose not in ("recipient", "named-pregrant", "named-bound", "primary", "primary-pregrant"):
+        if self._purpose not in ("recipient", "named-pregrant", "named-bound", "primary", "primary-pregrant", "device-grant"):
             raise RoutineError("source credential creation is unsupported")
         if sys.platform == "darwin":
             return _keychain(self._account, value=value)
@@ -715,11 +668,6 @@ _CONFIRM_FIELDS = ("operation_id", "creation_attempt", "handoff_sha256",
                    "successor_thread_id", "project_token_hash")
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 class _Transport:
     """The official protocol's fixed origin, no proxy and no redirects."""
 
@@ -809,7 +757,7 @@ def _accepted_recipient(identity, direction, predecessor, operation):
     if (set(binding) != set(BINDING) or binding.get("operation_id") != operation
             or binding.get("predecessor_thread_id") != predecessor
             or binding.get("created_epoch") != identity.created_epoch
-            or type(binding.get("creation_attempt")) is not int or binding["creation_attempt"] != 1
+            or type(binding.get("creation_attempt")) is not int or binding["creation_attempt"] not in (1, 2)
             or not isinstance(binding.get("handoff_sha256"), str)
             or not re.fullmatch(r"[0-9a-f]{64}", binding["handoff_sha256"])
             or not isinstance(binding.get("project_token_hash"), str)
@@ -825,6 +773,14 @@ def _accepted_recipient(identity, direction, predecessor, operation):
             or receipt.get("project_connection") != "connected"
             or receipt.get("successor_title") != binding["successor_title"]):
         raise RoutineError("previous CUX binding mismatch")
+    if binding["creation_attempt"] == 2 or receipt.get("checkpoint_revisions"):
+        try:
+            creation.validate_created(receipt, predecessor, identity.thread_id)
+        except ValueError as exc:
+            raise RoutineError(str(exc)) from exc
+        if (receipt["creation_attempt"] != binding["creation_attempt"]
+                or not creation.known_binding_digest(receipt, binding["handoff_sha256"])):
+            raise RoutineError("previous recipient creation binding mismatch")
     status = handoff.handle({"action": "bootstrap_status", "source_thread_id": predecessor,
         "successor_thread_id": identity.thread_id, "project_id": identity.native_project_id,
         "operation_id": operation, "handoff_sha256": binding["handoff_sha256"]})
@@ -850,11 +806,12 @@ def _accepted_recipient(identity, direction, predecessor, operation):
     return binding
 
 
-class SourceClient:
-    """Source preflight and first-created stage; identity is independent prior evidence.
+class SourceClient(grant_flow.SourceGrants):
+    """Source preflight and created stage; identity is independent prior evidence.
 
     Legacy Windows files require a separate owner-prepared protected binding.
     """
+    _core = sys.modules[__name__]
 
     def __init__(self, source_id, native_project_id, direction, identity, own_dpapi_file=None, *,
                  readback_only=False, previous_source_id=None, previous_operation_id=None, source_kind=None):
@@ -867,9 +824,9 @@ class SourceClient:
             context = created_context(source_id, native_project_id, direction, "source")
             binding = Journal(context).status()["binding"]
             _identity_binding(identity, binding)
-            prepared = {key: context.receipt[key] for key in ("operation_id", "handoff_sha256")}
+            prepared = {key: context.receipt[key] for key in ("operation_id", "handoff_sha256", "successor_thread_id")}
         else:
-            prepared = prepared_source(source_id, native_project_id, direction)
+            prepared, context = creation.source_preflight(sys.modules[__name__], source_id, native_project_id, direction)
         if (previous_source_id is None) != (previous_operation_id is None):
             raise RoutineError("exact previous source and operation are required")
         kind = source_kind or ("routine" if previous_source_id is not None else "legacy")
@@ -897,6 +854,8 @@ class SourceClient:
             _revalidate(context)
             if Journal(context).status()["binding"] != binding:
                 raise RoutineError("saved operation changed")
+        elif context is not None:
+            _revalidate(context)
         elif prepared_source(source_id, native_project_id, direction) != prepared:
             raise RoutineError("source preparation changed")
         self._prepared, self._identity = prepared, identity
@@ -907,7 +866,7 @@ class SourceClient:
         if self._readback_only:
             raise RoutineError("recovered source is restricted to readback")
         context = created_context(self._source, self._project, self._direction, "source")
-        if any(context.receipt.get(key) != value for key, value in self._prepared.items()):
+        if not creation.matches_preflight(context.receipt, self._prepared):
             raise RoutineError("created operation differs from source preflight")
         binding = _expected_binding(context, expected)
         _identity_binding(self._identity, binding)
@@ -920,7 +879,7 @@ class SourceClient:
 
     def readback(self):
         context = created_context(self._source, self._project, self._direction, "source")
-        if any(context.receipt.get(key) != value for key, value in self._prepared.items()):
+        if not creation.matches_preflight(context.receipt, self._prepared):
             raise RoutineError("created operation differs from source preflight")
         journal = Journal(context)
         binding = journal.status()["binding"]
@@ -929,12 +888,13 @@ class SourceClient:
         return journal.record_readback(status, response)
 
 
-class RecipientClient:
+class RecipientClient(grant_flow.RecipientGrants):
     """Recipient reads and confirms only its own created operation."""
+    _core = sys.modules[__name__]
 
     def __init__(self, source_id, native_project_id, direction, identity, expected, *, predecessor_token_id=None):
         context = created_context(source_id, native_project_id, direction, "successor")
-        binding = _expected_binding(context, expected)
+        binding = _expected_binding(context, expected, historical=True)
         _identity_binding(identity, binding, successor=True)
         store = RecipientStore(context, identity)
         secret = store._own_secret()
@@ -957,7 +917,7 @@ class RecipientClient:
     def confirm_once(self):
         context = self._context
         _revalidate(context)
-        binding = _expected_binding(context, self._binding)
+        binding = _expected_binding(context, self._binding, historical=True)
         _identity_binding(self._identity, binding, successor=True)
         status, pending = self._transport._request("read", binding["operation_id"])
         if status != 200:
@@ -1528,13 +1488,14 @@ def _named_evidence(ctx, identity, native, previous, staged, entry, pin, scopes)
         preserved_predecessor_token_id=previous["token_id"]))
     path = ctx.root / "CREATION-RECEIPT.json"
     _guard_path(path)
-    fingerprint = hashlib.sha256(path.read_bytes()).hexdigest()
+    fingerprint, staged_digest = staged.get("creation_receipt_sha256"), staged.get("handoff_sha256")
+    _named_check(creation.receipt_revision(local, path, fingerprint, staged_digest))
     verifier = staged.get("project_token_hash")
     _named_check(_hex_id(verifier, 64))
     _named_equal(staged, dict(**shared, operation="issuer-staged-successor-v1", operation_id=op,
         workspace_id=identity.project_id, source_thread_id=source, source_token_id=previous["token_id"],
         successor_thread_id=ctx.actor, successor_title=local["successor_title"], created_epoch=ctx.created_epoch,
-        creation_receipt_sha256=fingerprint, handoff_sha256=local["handoff_sha256"],
+        creation_receipt_sha256=fingerprint, handoff_sha256=staged_digest,
         human_request=human, project_token_hash=verifier))
     return dict(operation_id=op, thread_id=ctx.actor, grant_id=grant_id, request_id=request_id,
                 issuer_receipt_sha256=pin, creation_receipt_sha256=fingerprint,
@@ -1547,8 +1508,9 @@ def _named_path(ctx, event):
 
 
 @dataclass(frozen=True)
-class NamedPreGrant:
+class NamedPreGrant(grant_flow.NamedTarget):
     """Independent recipient registration before a manual coordinator grant."""
+    _core = sys.modules[__name__]
     operation_id: str
     source_thread_id: str
     target_thread_id: str
@@ -1584,8 +1546,11 @@ class NamedPreGrant:
         slot = ProtectedStorage(self, "named-pregrant", operation=self.operation_id, path=path)
         receipt = ctx.root / "CREATION-RECEIPT.json"
         _guard_path(receipt)
-        pin = dict(identity_sha256=_document_hash(asdict(self)), native_sha256=_document_hash(native),
-                   creation_receipt_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest())
+        prior = _named_path(ctx, "pregrant")
+        fingerprint = (_read_record(prior).get("creation_receipt_sha256") if _guard_path(prior, missing=True)
+                       else hashlib.sha256(receipt.read_bytes()).hexdigest())
+        _named_check(creation.known_fingerprint(local, receipt, fingerprint))
+        pin = dict(identity_sha256=_document_hash(asdict(self)), native_sha256=_document_hash(native), creation_receipt_sha256=fingerprint)
         return slot, pin
 
     def prepare_verifier(self, *, native):
@@ -1619,13 +1584,14 @@ def _pregrant_verifier(ctx, slot, pin):
     return verifier
 
 
-class NamedRecipient:
+class NamedRecipient(grant_flow.NamedGrants):
     """Explicit local binding and APP v4 confirmation after manual issuance.
 
     The caller supplies independent native readback, registered identity, confirmed_assignment,
     the attested request, one registered_queue_batch result and the canonical receipt SHA-256
     obtained separately from the authorized issuer. Call bind_pregrant() for a prepared item.
     """
+    _core = sys.modules[__name__]
 
     def __init__(self, identity, *, native, previous, staged, entry, issuer_receipt_sha256, scopes,
                  canonical_direction):
