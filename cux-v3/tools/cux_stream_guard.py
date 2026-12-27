@@ -19,12 +19,13 @@ from pathlib import Path, PurePosixPath
 if (sys.flags.isolated or __name__ != "__main__") and str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cux_artifacts_telemetry as telemetry
-from cux_stream_guard_zones import apply_zones
+from cux_stream_guard_zones import (
+    FULL_SHA, apply_zones, cyclic_edges, git_blobs, git_read, git_tree, valid_git_base, zone_git_inputs,
+)
 
 
 STATUSES = {"WIP", "PARKED", "DONE", "PLANNED", "STALE_WIP"}
 SHA = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{40}(?![0-9a-fA-F])")
-FULL_SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
 CHILD = re.compile(
     r"\b(?:child_process|subprocess)\b|"
     r"\b(?:spawn|spawnSync|execFile|execFileSync|fork|Popen)\s*\(|"
@@ -304,18 +305,10 @@ def sibling_module(name):
     return module
 
 
-def valid_git_base(base):
-    return isinstance(base, str) and (base == "origin/main" or (
-        re.fullmatch(r"origin/release/[^\s~^:?*\[\\]+", base) is not None
-        and all(part not in ("", ".", "..") and not part.startswith(".")
-                and not part.endswith((".", ".lock")) for part in base.split("/"))
-        and ".." not in base and "@{" not in base))
-
-
 @telemetry.capture("cux_stream_guard", 2)
 def check(card, tasks_dir, stage, diff=None, now=None, *, inventory_verification=None, zone_data=None, zones=None):
     now = now or datetime.now(timezone.utc)
-    errors, warnings, findings = [], [], []
+    errors, warnings, findings, files = [], [], [], []
     registry = []
     def deny(code, message):
         errors.append({"code": code, "message": message})
@@ -437,9 +430,9 @@ def check(card, tasks_dir, stage, diff=None, now=None, *, inventory_verification
                     else:
                         deny("G3", message)
     result = {"ok": not errors, "stage": stage, "errors": errors, "warnings": warnings, "findings": findings}
-    if zone_data is not None and stage != "wip":
+    if stage != "wip" and (zone_data is not None or stage in ("pre-install", "release")):
         zones = zones or sibling_module("cux_zones")
-        apply_zones(result, card, stage, diff, zone_data, parse_diff, dependency_graph, cyclic_edges, zones.check_zones)
+        apply_zones(result, card, stage, diff, zone_data, parse_diff, dependency_graph, cyclic_edges, zones.check_zones, files)
     return result
 
 
@@ -501,95 +494,8 @@ def js_imports(source):
             yield tokens[j][1:-1]
 
 
-def git_read(repo, *args, data=None):
-    env = os.environ.copy()
-    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0")
-    try:
-        result = subprocess.run(
-            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(repo), *args],
-            input=data, capture_output=True, env=env, timeout=120, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ValueError(f"Git read failed: {exc}") from exc
-    if result.returncode:
-        raise ValueError("Git read failed: " + result.stderr.decode("utf-8", "replace").strip())
-    return result.stdout
-
-
-def git_tree(repo, sha):
-    if not isinstance(sha, str) or not FULL_SHA.fullmatch(sha):
-        raise ValueError("base and target must be full 40-character commit SHAs")
-    resolved = git_read(repo, "rev-parse", "--verify", sha + "^{commit}").decode().strip()
-    if resolved.lower() != sha.lower():
-        raise ValueError("revision must identify a commit directly")
-    tree = {}
-    for entry in git_read(repo, "ls-tree", "-r", "-l", "-z", "--full-tree", resolved).split(b"\0"):
-        if not entry:
-            continue
-        meta, name = entry.split(b"\t", 1)
-        mode, kind, oid, size = meta.split()
-        if kind == b"blob" and mode in (b"100644", b"100755"):
-            tree[name.decode("utf-8", "surrogateescape")] = (oid.decode(), None if size == b"BAD" else int(size), mode.decode())
-    return tree
-
-
-def git_blobs(repo, trees, paths):
-    sizes = {entry[0]: entry[1] for tree in trees for path, entry in tree.items() if path in paths}
-    if any(size is None for size in sizes.values()):
-        raise ValueError("required Git blob has unavailable size (BAD)")
-    if not sizes:
-        return {}
-    ids = sorted(sizes)
-    raw = git_read(repo, "cat-file", "--batch", data=("\n".join(ids) + "\n").encode())
-    blobs, offset = {}, 0
-    for oid in ids:
-        end = raw.index(b"\n", offset)
-        header = raw[offset:end].split()
-        if header != [oid.encode(), b"blob", str(sizes[oid]).encode()]:
-            raise ValueError("unexpected Git blob response")
-        offset = end + 1
-        blobs[oid] = raw[offset:offset + sizes[oid]]
-        offset += sizes[oid] + 1
-    return blobs
-
-
 def dependency_graph(files, contents, gaps, revision):
     return sibling_module("cux_stream_guard_graph").dependency_graph(files, contents, gaps, revision, js_imports)
-
-
-def cyclic_edges(graph):
-    """Find edges within strongly connected components using iterative DFS."""
-    seen, order = set(), []
-    for root in sorted(graph):
-        if root in seen:
-            continue
-        seen.add(root)
-        stack = [(root, iter(sorted(graph[root])))]
-        while stack:
-            node, children = stack[-1]
-            child = next(children, None)
-            if child is None:
-                order.append(node)
-                stack.pop()
-            elif child not in seen:
-                seen.add(child)
-                stack.append((child, iter(sorted(graph[child]))))
-    reverse = {p: set() for p in graph}
-    for path, targets in graph.items():
-        for target in targets:
-            reverse[target].add(path)
-    components = {}
-    for root in reversed(order):
-        if root in components:
-            continue
-        components[root] = root
-        stack = [root]
-        while stack:
-            for child in reverse[stack.pop()]:
-                if child not in components:
-                    components[child] = root
-                    stack.append(child)
-    return {(p, q) for p, targets in graph.items() for q in targets if components[p] == components[q]}
 
 
 def tangle_report(repo, base, target):
@@ -802,8 +708,7 @@ def main(argv=None):
             if args.repo is not None or args.target is not None or any((p / ".git").exists() for p in (cwd, *cwd.parents)):
                 zones = sibling_module("cux_zones")
                 base = card.get("base")
-                zone_data, diff = zones.git_inputs(args.repo, args.target, base if valid_git_base(base) else None,
-                                                   args.stage, diff, git_read, git_tree, git_blobs, parse_diff)
+                zone_data, diff = zone_git_inputs(zones, args.repo, args.target, base, args.stage, diff, parse_diff)
         result = check(card, args.tasks_dir, args.stage, diff, zone_data=zone_data, zones=zones,
                        inventory_verification=_VERIFIED_INVENTORY if "closed_inventory" in card else None)
         if "closed_inventory" in card:

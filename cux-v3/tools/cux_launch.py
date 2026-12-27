@@ -22,6 +22,7 @@ if sys.flags.isolated:
 from cux_artifacts import ArtifactPathError, validate_artifact_path
 from cux_packet import PacketError, reserve_read, validate_packet
 from cux_runner import RequestError, attach_rotation, reuse_requested, run_request
+import cux_artifacts_telemetry as telemetry
 
 
 _SOLO_CALLER_ROLES = {'coordinator', 'architect', 'consultant', 'security_officer'}
@@ -111,7 +112,9 @@ def bind_request(request, packet):
         raise PacketError('command not bound to packet')
 
 
+@telemetry.capture("cux_launch")
 def launch(request):
+    telemetry.observe(stage='launch')
     role = request.get('role')
     role_task = _LAUNCH_ROLE_TASKS.get(role, role) if isinstance(role, str) else role
     for task in (request.get('task'), role_task):
@@ -161,6 +164,7 @@ def launch(request):
             _preflight_transient_paths(request)
             reserve_read(packet, request['ledger'])
     result = run_request(request)
+    telemetry.observe_remote(result)
     if role is not None and result.get('status') == 'completed':
         # Never accept a check/publication receipt for a source changed during execution.
         try:
@@ -170,7 +174,10 @@ def launch(request):
         except (PacketError, OSError, ValueError) as exc:
             result['status'] = 'source_changed_unknown'
             result['reason'] = str(exc)[:300]
-    return attach_rotation(result, request)
+    result = attach_rotation(result, request)
+    if isinstance(result, dict) and result.get('status') != 'completed':
+        telemetry.observe_failure('LAUNCH_BLOCKED', result.get('reason'))
+    return result
 
 
 def validate_agent_profile(profile, model, effort):
@@ -356,6 +363,7 @@ def select_route(request):
             'model_step_cap': step_cap, 'read_budget': read_budget}
 
 
+@telemetry.capture("cux_launch")
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--request-file')
@@ -399,7 +407,10 @@ def main(argv=None):
         result = launch(request)
     except (PacketError, RequestError, OSError, ValueError, TypeError) as exc:
         result = {'status': 'blocked', 'reason': str(exc)[:500]}
+        telemetry.observe_failure("LAUNCH_BLOCKED", exc)
         result = attach_rotation(result, request)
+    if result.get("status") != "completed":
+        telemetry.observe_failure("LAUNCH_BLOCKED", result.get("reason"))
     print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
     return 0 if result['status'] == 'completed' else 1
 

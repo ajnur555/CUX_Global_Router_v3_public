@@ -190,7 +190,7 @@ def require_staged_source(core, context, binding):
         raise core.RoutineError("historical pending binding lacks the exact source intent")
 
 
-def load_checkpoint(core, source):
+def load_checkpoint(core, source, *, r2_device_journal=False):
     handoff = core.handoff
     root = handoff._safe_root(handoff._test_root(None, source, create=False), create=False)
     receipt_path, checkpoint_path = root / "CREATION-RECEIPT.json", root / "HANDOFF.md"
@@ -199,7 +199,22 @@ def load_checkpoint(core, source):
         core._guard_path(path)
     receipt = handoff._read_receipt(receipt_path)
     content = handoff._validate_checkpoint(checkpoint_path, receipt, source)
-    core._before_release(receipt)
+    if r2_device_journal is True:
+        release = receipt.get("ownership_release")
+        acceptance = receipt.get("successor_acceptance")
+        if release is None and acceptance is None:
+            core._before_release(receipt)
+        elif isinstance(release, dict) and isinstance(acceptance, dict):
+            try:
+                accepted = core.handoff._successor_accepted(receipt)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                accepted = False
+            if not accepted:
+                raise core.RoutineError("R2 receipt has no matching durable release and successor acceptance")
+        else:
+            raise core.RoutineError("R2 receipt has partial ownership release or successor acceptance")
+    else:
+        core._before_release(receipt)
     try:
         _history(receipt)
     except ValueError as exc:

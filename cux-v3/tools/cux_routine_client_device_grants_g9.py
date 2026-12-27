@@ -17,6 +17,9 @@ PLAN_FIELDS = {"source_thread_id", "successor_thread_id", "project_id", "operati
                "canonical_direction", "scope", "host_id", "computer_name", "cwd",
                "created_epoch", "device_id", "device_id_sha256", "receipt_name",
                "credential_version", "successor_title"}
+_G8_G9_SOURCE = "<INTERNAL_ID>"
+_G8_G9_SUCCESSOR = "<INTERNAL_ID>"
+_G8_G9_OPERATION = "f4b12168-885d-5aba-ab83-d45161d58de4"
 
 
 def _require(condition):
@@ -66,8 +69,28 @@ def is_prepared(context):
     return any(context.root.glob("ISSUER-V*-TARGET-VERIFIER-READY-*.json"))
 
 
-def check_migration(context, source, document, evidence):
+def check_migration(context, source, document, evidence, *, source_slot_validated=False):
     """Compare an independent migration readback with the current source and exact pair."""
+    projection_only = (source_slot_validated is True
+                       and source["thread_id"] == _G8_G9_SOURCE
+                       and document["operation_id"] == _G8_G9_OPERATION
+                       and document["successor_thread_id"] == _G8_G9_SUCCESSOR)
+    if projection_only:
+        wire._fields(evidence, {"source", "operation_id", "successor_thread_id", "creation_attempt",
+                                "legacy_status", "stage_digest"})
+        status = evidence["legacy_status"]
+        _require(context.role == "source" and context.receipt["creation_attempt"] == 1
+                 and wire._same(evidence["source"], source)
+                 and evidence["operation_id"] == _G8_G9_OPERATION
+                 and evidence["successor_thread_id"] == _G8_G9_SUCCESSOR
+                 and type(evidence["creation_attempt"]) is int and evidence["creation_attempt"] == 1
+                 and status in ("absent", "pending", "confirmed"))
+        if status == "absent":
+            _require(evidence["stage_digest"] is None)
+        else:
+            _require(evidence["stage_digest"] == wire.request_digest(wire.stage_bytes(document)))
+        return
+
     wire._fields(evidence, {"source", "operation_id", "successor_thread_id", "creation_attempt",
                            "legacy_status", "stage_bytes", "new_token_hash"})
     _require(context.role == "source" and context.receipt["creation_attempt"] == 1
@@ -84,11 +107,25 @@ def check_migration(context, source, document, evidence):
         _require(wire._same(prior, dict(document, handoff_sha256=prior["handoff_sha256"])))
 
 
-def read_existing(core, context, source, plan_bytes, plan_sha, ready_sha):
+def read_existing(core, context, source, plan_bytes, plan_sha, ready_sha, *, source_projection=None):
     """No creation or migration of the prepared secret or its verifier."""
     _require(source is not None)
     core._revalidate(context)
     receipt = context.receipt
+    if receipt["operation_id"] == _G8_G9_OPERATION:
+        wire._fields(source_projection, {"source", "operation_id", "successor_thread_id",
+                                         "creation_attempt", "confirmed"})
+        _require(receipt["source_thread_id"] == _G8_G9_SOURCE
+                 and receipt["successor_thread_id"] == _G8_G9_SUCCESSOR
+                 and type(receipt["creation_attempt"]) is int and receipt["creation_attempt"] == 1
+                 and source_projection["operation_id"] == _G8_G9_OPERATION
+                 and source_projection["successor_thread_id"] == _G8_G9_SUCCESSOR
+                 and type(source_projection["creation_attempt"]) is int
+                 and source_projection["creation_attempt"] == 1
+                 and source_projection["confirmed"] is True
+                 and wire._same(source_projection["source"], source))
+    else:
+        _require(source_projection is None)
     _require(source["thread_id"] == receipt["source_thread_id"]
              and source["native_project_id"] == receipt["project_id"]
              and source["direction_id"] == receipt["canonical_direction"]

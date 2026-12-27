@@ -3,8 +3,11 @@ import http.client
 import io
 import json
 import sys
+import tempfile
 import unittest
+import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import parse_qsl, urlsplit
 
@@ -12,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cux-v3" / "tools")
 import cux_own_project as own
 import cux_project_cli as cli
 import cux_routine_client as core
+import cux_routine_evidence as evidence
 
 
 THREAD = "00000000-0000-0000-0000-000000000001"
@@ -59,7 +63,7 @@ class OwnProjectTests(unittest.TestCase):
                         self.assertEqual(client.request("GET", "/api/project"), {"ok": True})
                         self.assertEqual(resolve.call_args.kwargs["kind"], kind)
                         self.assertEqual(resolve.call_count, 3)
-                        route.assert_called_once_with("GET", "/api/project", profile, None)
+                        route.assert_called_once_with("GET", "/api/project", profile, None, project_id=None)
 
     def test_named_grant_context_has_no_extra_required_fields(self):
         for profile in ("reader", "author", "coordinator", "designer", "security"):
@@ -99,6 +103,8 @@ class OwnProjectTests(unittest.TestCase):
 
     def test_refusal_and_unknown_write_are_never_retried(self):
         client = object.__new__(own.OwnProjectClient)
+        client._r2_assignment = None
+        client._write_uncertain = False
         client._identity = identity()
         client._transport = Mock()
         with patch.object(client, "_verify"):
@@ -128,6 +134,8 @@ class OwnProjectTests(unittest.TestCase):
         opener.open.return_value.__exit__ = Mock(return_value=False)
         transport._opener = opener
         client = object.__new__(own.OwnProjectClient)
+        client._r2_assignment = None
+        client._write_uncertain = False
         client._identity = identity()
         client._transport = transport
         with patch.object(client, "_verify"):
@@ -183,6 +191,8 @@ class OwnProjectTests(unittest.TestCase):
         opener.open.return_value.__exit__ = Mock(return_value=False)
         transport._opener = opener
         client = object.__new__(own.OwnProjectClient)
+        client._r2_assignment = None
+        client._write_uncertain = False
         client._identity = identity("reader")
         client._transport = transport
         q = "  Тема & q=другая #1 + %2F  "
@@ -243,6 +253,202 @@ class OwnProjectTests(unittest.TestCase):
             with self.assertRaises(own.OwnProjectError):
                 own._OwnTransport("project", SECRET)
             build_opener.assert_not_called()
+
+
+class R2DeviceJournalTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=Path(tempfile.gettempdir()).resolve())
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "handoff"
+        self.root.mkdir()
+        self.source = "00000000-0000-0000-0000-000000000003"
+        self.successor = THREAD
+        self.project = PROJECT
+        self.direction = "2" * 32
+
+    def make_receipt(self, *, state="created", accepted=False):
+        header = "\n\n".join(("# CUX handoff checkpoint", f"Source thread: {self.source}",
+            f"Project: {self.project}", "Successor title: R2 test successor",
+            "Project connection: not_connected", f"Canonical project direction: {self.direction}"))
+        content = (header + "\n\nIsolated R2 test fixture.\n").encode("utf-8")
+        self.content = content
+        digest = hashlib.sha256(content).hexdigest()
+        operation = str(uuid.uuid5(uuid.UUID(self.source), digest))
+        receipt = dict(state=state, schema_version=2, project_id=self.project,
+                       canonical_direction=self.direction, project_connection="not_connected",
+                       source_thread_id=self.source, successor_thread_id=self.successor,
+                       successor_title="R2 test successor", creation_attempt=1, operation_id=operation,
+                       handoff_sha256=digest, checkpoint_revisions=[], ownership_release=None,
+                       successor_acceptance=None,
+                       creation_attempts=[dict(creation_attempt=1, operation_id=operation,
+                                               successor_thread_id=self.successor, result="created")])
+        core.creation.remember_creation(receipt)
+        if accepted:
+            snapshot = dict(admission_closed=True, main_current_context_reviewed=True,
+                            drain_evidence_ref="isolated-test", work_inventory_complete=True,
+                            drain_status="complete", active_dev_assignments=[], open_started_work=[],
+                            transferred_waits=[])
+            receipt["drain_snapshot"] = snapshot
+            release_id = str(uuid.uuid4())
+            receipt["ownership_release"] = dict(
+                release_id=release_id, source_thread_id=self.source, project_id=self.project,
+                checkpoint_sha256=digest, successor_thread_id=self.successor, drain_snapshot=snapshot,
+                clean_checkpoint=True, cleanup_confirmed=True, active_subagents=0,
+                pending_operations=[], source_may_continue_work=False)
+            receipt["successor_acceptance"] = dict(
+                successor_thread_id=self.successor, project_id=self.project, release_id=release_id,
+                handoff_sha256=digest, handoff_hash_validated=True)
+        self.persist(receipt, content)
+        return receipt
+
+    def persist(self, receipt, content=None):
+        if content is None:
+            content = self.content
+        (self.root / "HANDOFF.md").write_bytes(content)
+        (self.root / "CREATION-RECEIPT.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+    def load(self, *, r2=False):
+        with patch.object(core.handoff, "_test_root", return_value=self.root), \
+             patch.object(core.handoff, "_safe_root", return_value=self.root):
+            return core.creation.load_checkpoint(core, self.source, r2_device_journal=r2)
+
+    def test_pre_release_and_accepted_states_use_explicit_r2_context(self):
+        receipt = self.make_receipt()
+        self.assertEqual(self.load()[1]["ownership_release"], None)
+        self.assertEqual(self.load(r2=True)[1]["successor_acceptance"], None)
+
+        for state in ("created", "archived", "navigated"):
+            with self.subTest(state=state):
+                receipt = self.make_receipt(state=state, accepted=True)
+                self.assertEqual(self.load(r2=True)[1]["state"], state)
+                with self.assertRaises(core.RoutineError):
+                    self.load()
+
+    def test_partial_missing_and_mismatched_release_markers_are_rejected(self):
+        cases = (
+            ("missing both", lambda value: (value.pop("ownership_release"),
+                                              value.pop("successor_acceptance"))),
+            ("missing acceptance", lambda value: value.pop("successor_acceptance")),
+            ("missing release", lambda value: value.pop("ownership_release")),
+            ("partial release", lambda value: value.update(ownership_release={}, successor_acceptance=None)),
+            ("partial acceptance", lambda value: value.update(ownership_release=None, successor_acceptance={})),
+            ("release id", lambda value: value["successor_acceptance"].update(release_id=str(uuid.uuid4()))),
+            ("release handoff", lambda value: value["ownership_release"].update(checkpoint_sha256="f" * 64)),
+            ("acceptance handoff", lambda value: value["successor_acceptance"].update(handoff_sha256="f" * 64)),
+            ("acceptance hash validation", lambda value: value["successor_acceptance"].update(handoff_hash_validated=False)),
+            ("predecessor", lambda value: value["ownership_release"].update(source_thread_id="00000000-0000-0000-0000-000000000004")),
+            ("successor", lambda value: value["ownership_release"].update(successor_thread_id="00000000-0000-0000-0000-000000000004")),
+            ("project", lambda value: value["successor_acceptance"].update(project_id="00000000-0000-0000-0000-000000000004")),
+        )
+        for label, mutate in cases:
+            with self.subTest(case=label):
+                receipt = self.make_receipt(accepted=True)
+                mutate(receipt)
+                self.persist(receipt)
+                with self.assertRaises(core.RoutineError):
+                    self.load(r2=True)
+
+    def test_malformed_acceptance_and_creation_attempt_fail_closed(self):
+        for label, mutate in (
+            ("malformed markers", lambda value: value.update(ownership_release={}, successor_acceptance={})),
+            ("bad attempt type", lambda value: value.update(creation_attempt=[])),
+        ):
+            with self.subTest(case=label):
+                receipt = self.make_receipt(accepted=True)
+                mutate(receipt)
+                self.persist(receipt)
+                with self.assertRaises(core.RoutineError):
+                    self.load(r2=True)
+
+    def test_checkpoint_hash_mismatch_is_rejected(self):
+        self.make_receipt(accepted=True)
+        (self.root / "HANDOFF.md").write_text("different isolated fixture", encoding="utf-8")
+        with self.assertRaises(core.handoff.HandoffError):
+            self.load(r2=True)
+
+    def rotation_case(self, *, accepted=False):
+        receipt = self.make_receipt(accepted=accepted)
+        wire = core.grant_flow.wire
+        source_token, target_token = "4" * 32, "5" * 32
+        previous = core.PreviousAssignment(receipt["operation_id"], self.source, "device", source_token)
+        item = identity(previous=previous)
+        restriction = dict(project_id=item.project_id, native_project_id=item.native_project_id,
+                           device_id=item.device_id, approval_ref="approval", deny=["archive"],
+                           conditions={"limit": 1}, not_before=None, expires_at=None)
+        binding = dict(token_id=target_token, profile="author", scope=["records.read", "records.write"],
+                       restrictions=restriction)
+        assignment = {key: getattr(item, key) for key in wire._B}
+        assignment.update(grant_id="grant", bindings=[binding])
+        source_owner = dict(project_id=assignment["project_id"], direction_id=assignment["direction_id"],
+                            device_id=item.previous.source_host, native_project_id=assignment["native_project_id"],
+                            thread_id=self.source, principal_user_id=assignment["principal_user_id"])
+        source_binding = dict(token_id=source_token, profile="author", scope=binding["scope"],
+                              restrictions=restriction)
+        source_assignment = dict(source_owner, grant_id="grant", bindings=[source_binding])
+        stage_doc = {key: assignment[key] for key in wire._KEYS}
+        stage_doc.update(native_project_id=assignment["native_project_id"], grant_id="grant",
+                         source_thread_id=self.source, successor_thread_id=self.successor,
+                         operation_id=receipt["operation_id"], creation_attempt=1,
+                         handoff_sha256=receipt["handoff_sha256"],
+                         bindings=[dict(source_token_id=source_token,
+                                        new_token_hash=hashlib.sha256(SECRET.encode("ascii")).hexdigest())])
+        stage_raw = wire.stage_bytes(stage_doc)
+        stage_digest = wire.request_digest(stage_raw)
+        receipt["device_grant_rotation"] = dict(operation_id=receipt["operation_id"],
+            stage_digest=stage_digest, stage_handoff_sha256=receipt["handoff_sha256"], readback_sha256=None)
+        confirmed = {key: stage_doc[key] for key in wire._R}
+        confirmed.update(principal_user_id=assignment["principal_user_id"],
+                         stage_handoff_sha256=receipt["handoff_sha256"], stage_digest=stage_digest,
+                         status="confirmed", event_id="isolated-test", old_credential_revoked=True,
+                         bindings=[dict(source_token_id=source_token, **binding)])
+        self.persist(receipt)
+
+        class Journal:
+            def __init__(self, _core, owner, _operation):
+                self.owner = owner
+
+            def load(self, name):
+                if self.owner["thread_id"] == source_thread:
+                    return {"T": stage_raw, "source": json.dumps(source_assignment).encode("utf-8")}.get(name)
+                return json.dumps(confirmed).encode("utf-8") if name == "confirmed" else None
+
+        source_thread = self.source
+        slot_identity = SimpleNamespace(label="key:" + source_token, account=lambda _operation: "isolated-slot")
+        slot = SimpleNamespace(_identity=slot_identity, _account="isolated-slot")
+        return item, assignment, binding, slot, receipt["operation_id"], Journal
+
+    def check_rotation(self, *, accepted=False, bad_stage=False, bad_slot=False, wrong_identity=None):
+        item, assignment, binding, slot, operation, journal = self.rotation_case(accepted=accepted)
+        if bad_stage:
+            receipt = json.loads((self.root / "CREATION-RECEIPT.json").read_text(encoding="utf-8"))
+            receipt["device_grant_rotation"]["stage_digest"] = "f" * 64
+            self.persist(receipt)
+        if bad_slot:
+            secret = "b" * 43
+        else:
+            secret = SECRET
+        if wrong_identity == "thread":
+            wrong = dict(item.__dict__, thread_id="00000000-0000-0000-0000-000000000004")
+            item = core.AssignmentIdentity(**wrong)
+            assignment = dict(assignment, thread_id=item.thread_id)
+        elif wrong_identity == "project":
+            wrong = dict(item.__dict__, native_project_id="00000000-0000-0000-0000-000000000004")
+            item = core.AssignmentIdentity(**wrong)
+        with patch.object(core.handoff, "_test_root", return_value=self.root), \
+             patch.object(core.handoff, "_safe_root", return_value=self.root), \
+             patch.object(core.grant_flow, "DeviceJournal", journal):
+            return evidence.check_r2_device_journal(item, assignment, binding, slot, secret, operation,
+                                                    core=core, wire=core.grant_flow.wire)
+
+    def test_check_r2_device_journal_accepts_post_accept_and_preserves_stage_slot_identity_checks(self):
+        self.assertIsNone(self.check_rotation(accepted=True))
+        self.assertIsNone(self.check_rotation(accepted=False))
+        for label, options in (("stage", {"accepted": True, "bad_stage": True}),
+                               ("slot", {"accepted": True, "bad_slot": True}),
+                               ("successor identity", {"accepted": True, "wrong_identity": "thread"}),
+                               ("project identity", {"accepted": True, "wrong_identity": "project"})):
+            with self.subTest(case=label), self.assertRaises(core.RoutineError):
+                self.check_rotation(**options)
 
 
 if __name__ == "__main__":

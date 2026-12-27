@@ -11,7 +11,8 @@ import re
 import sys
 
 _active = ContextVar("cux_telemetry", default=None)
-_tools = {"cux_zones", "cux_stream_guard", "cux_handoff", "cux_prompt_hook", "cux_packet"}
+_tools = {"cux_zones", "cux_stream_guard", "cux_handoff", "cux_prompt_hook", "cux_packet",
+          "cux_launch", "build-public-export"}
 _stages = {"plan", "pre-install", "release", "wip", "tangle-report", "status", "hook",
            "prepare", "refresh_checkpoint", "pending_creation", "record_created", "reconcile_creation",
            "release_ownership", "accept_ownership", "bootstrap_status", "created_wait_release",
@@ -20,9 +21,15 @@ _stages = {"plan", "pre-install", "release", "wip", "tangle-report", "status", "
 _stages.update({"retry_ready", "record_created_ready", "record_no_creation_ready", "creation_error",
                 "source_archived", "source_navigated", "existing_successor_awaiting_confirmation",
                 "mark_creation_unknown", "record_creation_error", "record_no_creation", "record_archived",
-                "record_navigated", "bind_existing_successor", "confirm_existing_successor", "status"})
+                "record_navigated", "bind_existing_successor", "confirm_existing_successor", "status",
+                "launch", "build"})
 _codes = {"CLEAN_LOC_WARN", "CLEAN_LOC", "ZONE_BOUNDARY", "LEGACY_RATCHET", "CB-1", "CB-2", "CB-3", "CB-4",
-          "ZONES_FILE_PROTECTED", "UNMAPPED_PATH", "AMBIGUOUS_ZONE", "CLEAN_ZONE_ISOLATION", "TANGLE", "INPUT"}
+          "ZONES_FILE_PROTECTED", "UNMAPPED_PATH", "AMBIGUOUS_ZONE", "CLEAN_ZONE_ISOLATION", "TANGLE", "INPUT",
+          "FAKE_SOURCE_TEST", "SECURITY_GATE_REQUIRED", "SECURITY_RED_FLAG", "SOLO_SUBAGENT_FORBIDDEN",
+          "LEAK_GATE", "HANDOFF_BLOCKED", "PACKET_BLOCKED", "LAUNCH_BLOCKED"}
+_hard_gate_codes = {"FAKE_SOURCE_TEST", "SECURITY_GATE_REQUIRED", "SECURITY_RED_FLAG"}
+_failure_codes = {"cux_handoff": "HANDOFF_BLOCKED", "cux_packet": "PACKET_BLOCKED",
+                  "cux_launch": "LAUNCH_BLOCKED"}
 
 
 def event_path():
@@ -64,9 +71,13 @@ def _observe(stage=None, result=None):
     if isinstance(result, tuple) and len(result) == 2:
         scope, issues = result
         warn = isinstance(scope, dict) and scope.get("mode") == "warn"
-        result = {"warnings": [i for i in issues if warn or i.get("code") == "CLEAN_LOC_WARN"],
-                  "errors": [i for i in issues if not warn and i.get("code") != "CLEAN_LOC_WARN"],
-                  "ok": warn or not any(i.get("code") != "CLEAN_LOC_WARN" for i in issues)}
+        issue_codes = [i.get("code") if isinstance(i, dict) else None for i in issues]
+        result = {"warnings": [i for i in issues if i.get("code") not in _hard_gate_codes and
+                               (warn or i.get("code") == "CLEAN_LOC_WARN")],
+                  "errors": [i for i in issues if i.get("code") in _hard_gate_codes or
+                             (not warn and i.get("code") != "CLEAN_LOC_WARN")],
+                  "ok": not any(code in _hard_gate_codes or (not warn and code != "CLEAN_LOC_WARN")
+                                for code in issue_codes)}
     if isinstance(result, dict):
         if result.get("status") in ("clear", "pending", "required"):
             state["rotation_status"] = result["status"]
@@ -88,6 +99,79 @@ def observe(stage=None, result=None):
         pass
 
 
+def _collect_remote_gates(value, warnings, errors):
+    if not isinstance(value, dict):
+        return
+    for field, target in (("warnings", warnings), ("errors", errors)):
+        entries = value.get(field)
+        if isinstance(entries, list):
+            target.update(entry["code"] for entry in entries
+                          if isinstance(entry, dict) and entry.get("code") in _codes)
+
+
+def _remote_output_gates(value):
+    warnings, errors = set(), set()
+    if not isinstance(value, str):
+        return warnings, errors
+    rows = []
+    try:
+        rows.append(json.loads(value))
+    except (ValueError, TypeError):
+        for line in value.splitlines():
+            try:
+                rows.append(json.loads(line))
+            except (ValueError, TypeError):
+                continue
+    for row in rows:
+        _collect_remote_gates(row, warnings, errors)
+    code_pattern = r'"code"\s*:\s*"(' + "|".join(re.escape(code) for code in sorted(_codes)) + r')"'
+    fragments = [value] if value.lstrip().startswith("{") else [
+        line for line in value.splitlines() if line.lstrip().startswith("{")]
+    for fragment in fragments:
+        for field, target in (("warnings", warnings), ("errors", errors)):
+            for match in re.finditer(r'"' + field + r'"\s*:\s*\[(.*?)(?:\]|$)', fragment, re.DOTALL):
+                target.update(re.findall(code_pattern, match.group(1)))
+    return warnings, errors
+
+
+def observe_remote(result):
+    """Copy only allowlisted gate codes from a runner result into local telemetry."""
+    try:
+        if not isinstance(result, dict):
+            return
+        warnings, errors = set(), set()
+        _collect_remote_gates(result, warnings, errors)
+        for field in ("stdout", "stderr"):
+            remote_warnings, remote_errors = _remote_output_gates(result.get(field))
+            warnings.update(remote_warnings)
+            errors.update(remote_errors)
+        if warnings or errors:
+            observe(result={"ok": not errors,
+                            "warnings": [{"code": code} for code in sorted(warnings)],
+                            "errors": [{"code": code} for code in sorted(errors)]})
+    except Exception:
+        pass
+
+
+def observe_failure(blocked_code, detail=None):
+    """Record allowlisted failure codes without retaining the diagnostic text."""
+    try:
+        codes = {blocked_code} if blocked_code in _codes else set()
+        if isinstance(detail, BaseException):
+            detail = str(detail)
+        if isinstance(detail, str):
+            lowered = detail.casefold()
+            if "solo_role_subagents_forbidden" in lowered:
+                codes.add("SOLO_SUBAGENT_FORBIDDEN")
+            for code in _codes:
+                if re.search(r"(?<![A-Za-z0-9_])" + re.escape(code) + r"(?![A-Za-z0-9_])", detail):
+                    codes.add(code)
+        if codes:
+            observe(result={"ok": False, "errors": [{"code": code} for code in sorted(codes)]})
+    except Exception:
+        pass
+
+
 def wrap(tool, function, stage_index=None):
     @wraps(function)
     def wrapped(*args, **kwargs):
@@ -104,8 +188,13 @@ def wrap(tool, function, stage_index=None):
             if parent is None and type(result) is int and result != 0:
                 state["status"] = "blocked"
             return result
-        except BaseException:
-            state["status"] = "blocked"
+        except BaseException as exc:
+            if isinstance(exc, SystemExit) and exc.code == 0:
+                state["status"] = "ok"
+            else:
+                state["status"] = "blocked"
+                if tool in _failure_codes:
+                    observe_failure(_failure_codes[tool], exc)
             raise
         finally:
             if parent is None:
@@ -140,6 +229,7 @@ def handoff_main(argv, read_request, handle, handoff_error):
         sys.stdout.write(json.dumps(result, ensure_ascii=False, sort_keys=True) + "\n")
         return 0
     except (handoff_error, OSError) as exc:
+        observe_failure("HANDOFF_BLOCKED", exc)
         sys.stderr.write(f"handoff blocked: {exc}\n")
         return 2
 

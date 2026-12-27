@@ -612,6 +612,7 @@ def main():
         print(json.dumps({'status': 'ready', 'role': packet['role'], 'reads': count}))
         return 0
     except (PacketError, OSError, ValueError, TypeError, KeyError) as exc:
+        telemetry.observe_failure('PACKET_BLOCKED', exc)
         print(json.dumps({'status': 'blocked', 'reason': str(exc)[:300]}))
         return 1
 

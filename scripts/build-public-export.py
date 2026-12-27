@@ -15,6 +15,11 @@ import subprocess
 import sys
 import tempfile
 
+_TOOLS_DIRECTORY = str(Path(__file__).resolve().parents[1] / "cux-v3" / "tools")
+if _TOOLS_DIRECTORY not in sys.path:
+    sys.path.insert(0, _TOOLS_DIRECTORY)
+import cux_artifacts_telemetry as telemetry
+
 
 MANIFEST_NAME = "manifest.json"
 BUILDER_RELATIVE_PATH = "scripts/build-public-export.py"
@@ -618,6 +623,7 @@ def _sync_stage(stage: Path, output: Path) -> None:
 
 
 def build(args: argparse.Namespace) -> int:
+    telemetry.observe(stage="build")
     source = Path(args.source).expanduser().resolve(strict=True)
     output = Path(args.output).expanduser().resolve()
     if not source.is_dir():
@@ -648,6 +654,7 @@ def build(args: argparse.Namespace) -> int:
 
         findings = _scan_tree(stage)
         if findings:
+            telemetry.observe(result={"ok": False, "errors": [{"code": "LEAK_GATE"}]})
             for relative, rule, line_number in findings:
                 location = f"line={line_number}" if line_number is not None else "line=unknown"
                 print(f"{relative}: {rule}: {location}", file=sys.stderr)
@@ -683,6 +690,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+@telemetry.capture("build-public-export")
 def main(argv: list[str] | None = None) -> int:
     try:
         return build(parse_args(argv))

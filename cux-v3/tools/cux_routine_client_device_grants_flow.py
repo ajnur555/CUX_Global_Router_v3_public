@@ -84,6 +84,136 @@ def _target_slots(core, source, context):
             for b in source["bindings"]]
 
 
+def _preflight_snapshot(core, source, slot, migration, context, receipt, journal):
+    core._revalidate(context)
+    _check(context.role == "source" and context.actor == source["thread_id"]
+           and core.handoff._current_thread_id() == source["thread_id"]
+           and wire._same(context.receipt, receipt)
+           and "device_grant_rotation" not in context.receipt
+           and journal.load("T") is None
+           and g8_reader._exact_source_slot(core, source, migration, slot),
+           "G8→G9 preflight context or unstaged journal changed")
+    slot._check_assignment()
+
+
+def _preflight_rotation_status(response, source, receipt):
+    status = response.get("status") if type(response) is dict else None
+    if status not in ("pending", "confirmed"):
+        return None
+    revoked = status == "confirmed"
+    common = wire._R | {"stage_handoff_sha256", "stage_digest", "status", "event_id",
+                        "old_credential_revoked", "bindings"}
+    wire._fields(response, common if revoked else common | {"principal_user_id"})
+    expected = {key: source[key] for key in wire._KEYS}
+    expected.update(native_project_id=source["native_project_id"], grant_id=source["grant_id"],
+                    source_thread_id=source["thread_id"],
+                    successor_thread_id=receipt["successor_thread_id"],
+                    operation_id=receipt["operation_id"], creation_attempt=1)
+    if (not wire._same({key: response[key] for key in wire._R}, expected)
+            or response["stage_handoff_sha256"] != receipt["handoff_sha256"]
+            or response["old_credential_revoked"] is not revoked
+            or (not revoked and response["principal_user_id"] != source["principal_user_id"])):
+        raise wire.RoutineError("G8→G9 status identity or state mismatch")
+    wire._digest(response["stage_digest"])
+    wire._text(response["event_id"])
+    bindings = response["bindings"]
+    if type(bindings) is not list or len(bindings) != 1:
+        raise wire.RoutineError("G8→G9 status binding mismatch")
+    original = source["bindings"][0]
+    if revoked:
+        wire._fields(bindings[0], {"source_token_id", "token_id"})
+        if (bindings[0]["source_token_id"] != original["token_id"]
+                or bindings[0]["token_id"] == bindings[0]["source_token_id"]):
+            raise wire.RoutineError("G8→G9 confirmed source binding mismatch")
+        wire._text(bindings[0]["token_id"])
+    else:
+        wire._fields(bindings[0], {"source_token_id", "token_id", "profile", "scope", "restrictions"})
+        if (bindings[0]["source_token_id"] != original["token_id"] or bindings[0]["token_id"] is not None
+                or any(not wire._same(bindings[0][key], original[key])
+                       for key in ("profile", "scope", "restrictions"))):
+            raise wire.RoutineError("G8→G9 pending source binding mismatch")
+    return status, response["stage_digest"]
+
+
+def read_rotation_preflight(core, source, source_slot, migration):
+    """Read exact G8→G9 status before any rotation document, target list or T exists."""
+    original_source = source
+    source = _assignment(source)
+    if (type(source_slot) is not g8_reader.SourceSlot
+            or source["thread_id"] != g9_reader._G8_G9_SOURCE
+            or core.handoff._current_thread_id() != source["thread_id"]):
+        raise wire.RoutineError("actual G8 source and exact local slot required")
+    context = _context(core, source, "source")
+    receipt = deepcopy(context.receipt)
+    if (context.role != "source" or context.actor != source["thread_id"]
+            or receipt.get("source_thread_id") != g9_reader._G8_G9_SOURCE
+            or receipt.get("successor_thread_id") != g9_reader._G8_G9_SUCCESSOR
+            or receipt.get("operation_id") != g9_reader._G8_G9_OPERATION
+            or type(receipt.get("creation_attempt")) is not int or receipt["creation_attempt"] != 1
+            or receipt.get("project_id") != source["native_project_id"]
+            or receipt.get("canonical_direction") != source["direction_id"]
+            or "device_grant_rotation" in receipt
+            or not g8_reader._exact_source_slot(core, source, migration, source_slot)):
+        raise wire.RoutineError("created/1 G8→G9 source context does not match the authorized pair")
+
+    g8_reader.check_source(core, source, migration, identity=source_slot._identity, source_slot=source_slot)
+    projection = g8_reader.check_legacy(source, None, migration, source_slot=source_slot)
+    journal = DeviceJournal(core, _owner(source), receipt["operation_id"])
+    if journal.load("T") is not None:
+        raise wire.RoutineError("G8→G9 T already exists before the read-only status check")
+    protected = source_slot.read()
+    if (type(protected) is not bytes
+            or not wire._KEY_FORMAT.fullmatch(protected.decode("ascii", errors="replace"))):
+        raise wire.RoutineError("local G9 verifier is unavailable for the authenticated read")
+    _preflight_snapshot(core, source, source_slot, migration, context, receipt, journal)
+
+    transport = wire.DeviceGrantTransport()
+    try:
+        code, response = transport.request(
+            "rotation", [protected.decode("ascii")], identity=_identity(source),
+            operation_id=g9_reader._G8_G9_OPERATION)
+    except wire.RoutineError:
+        code, response = None, None
+    _preflight_snapshot(core, source, source_slot, migration, context, receipt, journal)
+
+    status = "unknown"
+    compatibility = "unverified"
+    if code == 404 and type(response) is dict and response.get("code") == "rotation_absent":
+        allowed = {"code", "correlation_id"} if "correlation_id" in response else {"code"}
+        wire._fields(response, allowed)
+        if "correlation_id" in response and type(response["correlation_id"]) is not str:
+            raise wire.RoutineError("invalid G8→G9 absence response")
+        if projection["status"] != "absent" or projection["stage_digest"] is not None:
+            raise wire.RoutineError("Panel and authenticated G8→G9 absence disagree")
+        status = "absent"
+    elif code == 200 and type(response) is dict:
+        observed = _preflight_rotation_status(response, source, receipt)
+        if observed is not None:
+            status, digest = observed
+            if projection["status"] != status or projection["stage_digest"] != digest:
+                raise wire.RoutineError("Panel and authenticated G8→G9 status disagree")
+
+    if status in ("absent", "pending"):
+        try:
+            code, current = transport.request("me", [protected.decode("ascii")], identity=_identity(source))
+        except wire.RoutineError:
+            code, current = None, None
+        if code == 200 and type(current) is dict:
+            expected = {key: source[key] for key in wire._B | {"grant_id"}}
+            wire.check_me(current, expected, source["bindings"][0])
+        else:
+            status, compatibility = "unknown", "unverified"
+
+    protected_after = source_slot.read()
+    _check(protected_after == protected, "G9 protected target changed during the preflight read")
+    _preflight_snapshot(core, source, source_slot, migration, context, receipt, journal)
+    if not wire._same(_assignment(original_source), source):
+        raise wire.RoutineError("G8→G9 source assignment changed during the read")
+    if status == "absent":
+        compatibility = "absence_confirmed"
+    return {"status": status, "compatibility": compatibility}
+
+
 def prepare_targets(core, source, *, named=None, native=None):
     """Prepare real successor credentials once. Only ordered public verifier hashes leave here."""
     source = _assignment(source)
@@ -250,12 +380,12 @@ class Rotation(_Operation):
         if named is not None:
             _named_context(core, named, self.source, self.context, native)
         receipt = self.context.receipt
-        if self.sender and receipt["operation_id"] == "f4b12168-885d-5aba-ab83-d45161d58de4":
+        if self.sender and receipt["operation_id"] == g9_reader._G8_G9_OPERATION:
             _check(g8 is not None, "the authorized G8 pair requires the original source slot")
         if g8 is not None:
-            _check(receipt["operation_id"] == "f4b12168-885d-5aba-ab83-d45161d58de4"
-                   and receipt["source_thread_id"] == "<INTERNAL_ID>"
-                   and receipt["successor_thread_id"] == "<INTERNAL_ID>"
+            _check(receipt["operation_id"] == g9_reader._G8_G9_OPERATION
+                   and receipt["source_thread_id"] == g9_reader._G8_G9_SOURCE
+                   and receipt["successor_thread_id"] == g9_reader._G8_G9_SUCCESSOR
                    and receipt["creation_attempt"] == 1
                    and wire._same(g8._current, self.source),
                    "accepted G8 evidence does not match the authorized pair and assignment")
@@ -296,10 +426,15 @@ class Rotation(_Operation):
                 extra = {"assignment_evidence", "issuer", "legacy"}
                 _check(type(migration) is dict and extra <= migration.keys(),
                        "independent G8 migration and previous operation evidence required")
-                migration = {key: value for key, value in migration.items() if key not in extra}
-            g9_reader.check_migration(self.context, self.source, self.document, migration)
+                excluded = extra | ({"stage_bytes", "new_token_hash"} if self.g8 is not None else set())
+                migration = {key: value for key, value in migration.items() if key not in excluded}
+            g9_reader.check_migration(
+                self.context, self.source, self.document, migration,
+                source_slot_validated=(self.g8 is not None and g8_reader._exact_source_slot(
+                    self.core, self.source, self.migration, self.g8)))
             if migrated_g8:
-                g8_reader.check_legacy(self.source, self.document, self.migration)
+                g8_reader.check_legacy(self.source, self.document, self.migration,
+                                       source_slot=self.g8 if self.g8 is not None else None)
             if self.g8 is not None:
                 _check(credentials is None and wire._same(self.g8._migration, self.migration))
                 credentials = [self.g8]
@@ -321,7 +456,9 @@ class Rotation(_Operation):
                 _check(hashlib.sha256(self.keys[0].encode("ascii")).hexdigest() == issuer["verifier_sha256"],
                        "migrated G8 slot does not match the previous verifier")
         else:
-            wire._fields(evidence, {"plan_bytes", "plan_sha", "ready_sha"})
+            exact_pair = self.context.receipt["operation_id"] == g9_reader._G8_G9_OPERATION
+            fields = {"plan_bytes", "plan_sha", "ready_sha"}
+            wire._fields(evidence, fields | {"source_projection"} if exact_pair else fields)
             _check(credentials is None)
             self.keys = [g9_reader.read_existing(self.core, self.context, self.source, **evidence)]
 
@@ -343,7 +480,8 @@ class Rotation(_Operation):
                    == self.migration["issuer"]["verifier_sha256"],
                    "migrated G8 issuer slot changed")
         if self.g8 is not None or self._g8_slot is not None:
-            g8_reader.check_legacy(self.source, self.document, self.migration)
+            g8_reader.check_legacy(self.source, self.document, self.migration,
+                                   source_slot=self.g8 if self.g8 is not None else None)
 
     def _load(self, *, create=False):
         self._validate()
@@ -351,7 +489,7 @@ class Rotation(_Operation):
         if saved is None:
             _check("device_grant_rotation" not in self.context.receipt,
                    "recorded device-grant stage has lost its protected request")
-            inherited = self.migration and self.migration["stage_bytes"]
+            inherited = self.migration and self.migration.get("stage_bytes")
             _check(self.sender and (create or inherited), "protected device-grant stage is missing")
             saved = inherited or self.raw
             _check(self.core.creation.known_binding_digest(
@@ -361,7 +499,7 @@ class Rotation(_Operation):
                 self.origin.save("T", saved)
         prior = wire._saved(saved, wire.stage_bytes)
         if self.g8 is not None or self._g8_slot is not None:
-            inherited = self.migration["stage_bytes"]
+            inherited = self.migration.get("stage_bytes")
             _check(inherited is None or saved == inherited, "previous issuer stage differs from the saved T")
         _check(wire._same(prior, dict(self.document, handoff_sha256=prior["handoff_sha256"])))
         _check(self.origin.load("source") == wire._encode(self.source))

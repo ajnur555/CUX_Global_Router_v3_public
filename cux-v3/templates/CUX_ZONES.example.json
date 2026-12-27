@@ -16,6 +16,7 @@
       "legacy_freeze": []
     },
     "deployment": {
+      "security_sensitive": true,
       "clean_zone": [
         "infra/deploy/**"
       ],

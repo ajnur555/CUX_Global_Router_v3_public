@@ -1,10 +1,16 @@
 """Regression tests for the public export content gate."""
 
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "build-public-export.py"
@@ -130,6 +136,61 @@ class PublicExportScanTests(unittest.TestCase):
             self.assertNotIn("unsupported.txt", paths)
             self.assertTrue(all(set(entry) == {"path", "sha256", "size"}
                                 for entry in manifest["files"]))
+
+    def test_builder_leak_gate_emits_code_and_keeps_cli_diagnostics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            output = root / "public"
+            stderr = io.StringIO()
+            key = "password"
+            leak_value = "abcdefgh" + "1234"
+            source_files = {
+                "cux-zones.json": "{}\n",
+                "docs/ARCHITECTURE_MAP.md": "# map\n",
+                "cux-v3/policies/TASK_SEPARATION.md": "# policy\n",
+                "cux-v3/templates/TASK_CARD.md": "# card\n",
+                "cux-v3/templates/FEATURE_FLAGS_AND_SHADOW.md": "# flags\n",
+                "cux-v3/tools/cux_stream_guard.py": "pass\n",
+                "tests/leak.py": f"{key} = {leak_value!r}\n",
+            }
+            tracked = []
+            for relative, content in source_files.items():
+                path = source / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+                tracked.append((relative, "100644"))
+            env = dict(os.environ)
+            env.update({"LOCALAPPDATA": str(root), "XDG_DATA_HOME": str(root),
+                        "HOME": str(root), "CODEX_HOME": str(root), "CODEX_THREAD_ID": ""})
+            if os.name == "nt":
+                events_path = root / "CUX" / "telemetry" / "events.jsonl"
+            elif sys.platform == "darwin":
+                events_path = root / "Library" / "Application Support" / "CUX" / "telemetry" / "events.jsonl"
+            else:
+                events_path = root / "cux" / "telemetry" / "events.jsonl"
+            with patch.object(EXPORT, "_verify_source", return_value="a" * 40), \
+                    patch.object(EXPORT, "_run_git", return_value="2026-12-27T00:00:00Z"), \
+                    patch.object(EXPORT, "_tracked_source_files", return_value=tracked), \
+                    patch.dict(os.environ, env), \
+                    redirect_stderr(stderr):
+                result = EXPORT.main(["--source", str(source), "--output", str(output), "--dry-run"])
+            self.assertEqual(result, 1)
+            self.assertIn("tests/leak.py: secret_value: line=1", stderr.getvalue())
+            rows = events_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(rows), 1)
+            event = json.loads(rows[0])
+            self.assertEqual((event["tool"], event["status"], event["errors"]),
+                             ("build-public-export", "blocked", ["LEAK_GATE"]))
+            xray = subprocess.run(
+                [sys.executable, "-I", "-B", str(Path(__file__).resolve().parents[1] /
+                 "cux-v3" / "tools" / "cux_artifacts_telemetry.py"), "--xray", "--hours", "1"],
+                cwd=root, env=env, capture_output=True, text=True, timeout=30, check=False)
+            self.assertEqual(xray.returncode, 0, xray.stderr)
+            report = json.loads(xray.stdout)
+            self.assertEqual(report["tools"], {"build-public-export": 1})
+            self.assertEqual(report["gates"], {"LEAK_GATE": 1})
 
 
 if __name__ == "__main__":

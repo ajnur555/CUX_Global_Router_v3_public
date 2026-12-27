@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cux_artifacts_telemetry as telemetry
+import cux_zones_security as security
 
 LOCK_FILES = {"package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
               "Cargo.lock", "poetry.lock", "go.sum", "composer.lock"}
@@ -31,6 +32,178 @@ def code_for_loc(path, data):
                            ".c", ".h", ".cpp", ".hpp", ".cs", ".go", ".rs", ".java",
                            ".kt", ".rb", ".php", ".swift", ".sql", ".html", ".css", ".scss"))
             or name in ("dockerfile", "makefile") or data.startswith(b"#!"))
+
+
+def _fixture_path(path):
+    return any(part.lower() in ("fixture", "fixtures", "__fixtures__")
+               for part in PurePosixPath(path.replace("\\", "/")).parts)
+
+
+def _source_splice(expression, source_vars):
+    for left in source_vars:
+        left_ref = re.escape(left)
+        for right in source_vars - {left}:
+            right_ref = re.escape(right)
+            if (re.search(rf"\b{left_ref}\b\s*(?:\+|\.\s*(?:concat|replace)\s*\()[^;]*\b{right_ref}\b", expression)
+                    or (re.search(rf"\$\{{\s*{left_ref}\s*\}}", expression)
+                        and re.search(rf"\$\{{\s*{right_ref}\s*\}}", expression))):
+                return True
+    return False
+
+
+def _test_statements(text):
+    js_test = re.compile(r"^\s*(?:test|it)(?:\.(?:only|skip|concurrent))*\s*\(")
+    py_test = re.compile(r"^(\s*)(?:async\s+)?def\s+test_\w+\s*\(")
+    tokens = re.compile(
+        r"""(?P<quoted>'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)"""
+        r"|(?P<comment>//[^\n]*|#[^\n]*|/\*[\s\S]*?\*/)"
+        r"|(?P<join>\n\s*\+(?!\+))"
+        r"|(?P<end>[;\n])"
+    )
+    scope = indent = None
+    depth = start = 0
+    raw, visible = [], []
+    for token in tokens.finditer(text + "\n"):
+        segment = text[start:token.start()]
+        raw.append(segment)
+        visible.append(segment)
+        start = token.end()
+        if token.lastgroup == "quoted":
+            literal = token.group()
+            raw.append(literal)
+            # Preserve interpolation references without exposing string punctuation as code.
+            masked = [" "] * len(literal)
+            if literal.startswith("`"):
+                for ref in re.finditer(r"\$\{\s*[\w$]+\s*\}", literal):
+                    masked[ref.start():ref.end()] = ref.group()
+            visible.append("".join(masked))
+            continue
+        if token.lastgroup == "comment":
+            raw.append(" ")
+            visible.append(" ")
+            continue
+        if token.lastgroup == "join":
+            raw.append(" + ")
+            visible.append(" + ")
+            continue
+
+        line, code = "".join(raw), "".join(visible)
+        raw.clear()
+        visible.clear()
+        if not code.strip():
+            continue
+        header = py_test.match(code)
+        js_header = js_test.match(code)
+        if header:
+            scope, indent, depth = token.start(), len(header.group(1)), 0
+        elif js_header:
+            scope, indent, depth = token.start(), None, 0
+        elif indent is not None and len(code) - len(code.lstrip()) <= indent:
+            scope = indent = None
+
+        depth += code.count("(") - code.count(")")
+        in_js_test = scope is not None and indent is None
+        tail = line.rstrip()
+        continued = tail.endswith("+") and not tail.endswith("++")
+        if token.group() == "\n" and (continued or depth > int(in_js_test)):
+            raw.append(line + " ")
+            visible.append(code + " ")
+            depth = 1 if in_js_test else 0
+            continue
+        if js_header:
+            callback = re.search(r"(?:=>|function\s*\([^)]*\))\s*\{", code)
+            if callback:
+                line, code = line[callback.end():], code[callback.end():]
+        yield scope, line, code
+        if in_js_test and depth <= 0:
+            scope = None
+        if scope is None:
+            depth = 0
+
+
+def _fake_source_test(path, added):
+    if not isinstance(path, str) or not isinstance(added, list) or not security.is_test_source_path(path):
+        return False
+
+    lines = [line for line in added if isinstance(line, str)]
+    code_path = re.compile(r"['\"`]([^'\"`\r\n]*\.(?:js|mjs|cjs|ts|tsx|jsx|py))['\"`]", re.I)
+    reader = re.compile(r"\b(?:readFileSync|readFile|read_text|readText|open)\s*\([^)]*\)", re.I)
+    assignment = re.compile(r"^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=\s*(.*)$")
+    marker = re.compile(r"\b(?:indexOf|index|find)\s*\(\s*(['\"`])(?:async\s+)?(?:function|def|class)\b", re.I)
+    ast_or_lint = re.compile(
+        r"\b(?:ast\s*\.\s*parse|(?:acorn|babel|espree|meriyah|swc|parser)\s*\.\s*parse|"
+        r"(?:ts|typescript)\s*\.\s*createSourceFile|createSourceFile|lintText|ESLint)\s*\(((?:[^()]|\([^()]*\))*)\)",
+        re.I,
+    )
+    vm_call = re.compile(r"\bvm\s*\.\s*runIn[A-Za-z]*\s*\(([^\n)]*)", re.I)
+    vm_script = re.compile(r"\bnew\s+vm\s*\.\s*Script\s*\(([^\n)]*)", re.I)
+    py_exec = re.compile(r"\bexec\s*\(([^\n)]*)", re.I)
+
+    path_vars, source_vars, extracted_vars = set(), set(), set()
+    marked, sliced = set(), set()
+    # Each assignment has its own identity, even when a test shadows an outer name.
+    splices = {}
+    unparsed_splices = set()
+    outer = path_vars, source_vars, extracted_vars, marked, sliced, splices
+    current_scope = None
+    for position, (scope, line, code) in enumerate(_test_statements("\n".join(lines))):
+        if scope != current_scope:
+            bindings = outer if scope is None else tuple(values.copy() for values in outer)
+            path_vars, source_vars, extracted_vars, marked, sliced, splices = bindings
+            current_scope = scope
+
+        assigned = assignment.match(line)
+        target, rhs = assigned.groups() if assigned else (None, line)
+        if assigned:
+            code = code[assigned.start(2):]
+        extracted = False
+        for var in source_vars:
+            receiver = rf"\b{re.escape(var)}\s*\.\s*"
+            if (re.search(receiver + r"(?:slice|substring)\s*\(", code)
+                    or re.search(rf"\b{re.escape(var)}\s*\[[^\]\n]*:[^\]\n]*\]", code)):
+                sliced.add(var)
+                extracted = True
+            if re.search(receiver + r"(?:indexOf|index|find)\s*\(", code) and marker.search(rhs):
+                marked.add(var)
+        if marked & sliced:
+            return True
+
+        # Only the actual AST/lint argument is exempt. Track assigned splices until used.
+        for match in ast_or_lint.finditer(code):
+            for var, origin in splices.items():
+                if re.search(rf"\b{re.escape(var)}\b", match.group(1)):
+                    unparsed_splices.discard(origin)
+        expression = ast_or_lint.sub("", code)
+        splice = _source_splice(expression, source_vars)
+        if splice and not target:
+            return True
+        for pattern in (vm_call, vm_script, py_exec):
+            for match in pattern.finditer(code):
+                if splice or any(re.search(rf"\b{re.escape(var)}\b", match.group(1))
+                                 for var in marked | sliced | extracted_vars | splices.keys()):
+                    return True
+
+        if target:
+            # Evaluate the right-hand side before replacing the old binding.
+            literals = code_path.findall(rhs)
+            direct_path = any(not security.is_test_source_path(value) and not _fixture_path(value) for value in literals)
+            reads_source = reader.search(code) and (
+                direct_path or (not literals and any(re.search(rf"\b{re.escape(var)}\b", code)
+                                                     for var in path_vars))
+            )
+            splices.pop(target, None)
+            for names in (path_vars, source_vars, extracted_vars, marked, sliced):
+                names.discard(target)
+            if splice:
+                splices[target] = position
+                unparsed_splices.add(position)
+            if extracted:
+                extracted_vars.add(target)
+            if reads_source:
+                source_vars.add(target)
+            elif direct_path:
+                path_vars.add(target)
+    return bool(unparsed_splices)
 
 
 def path_parts(value, glob=False):
@@ -84,6 +257,8 @@ def policy(raw):
         for key in ("shared", "requires_extra_approval"):
             if key in zone and not isinstance(zone[key], bool):
                 raise ValueError(f"{name}: {key} must be boolean")
+        if "security_sensitive" in zone and not isinstance(zone["security_sensitive"], bool):
+            raise ValueError(f"{name}: security_sensitive must be boolean")
     return obj
 
 
@@ -205,6 +380,33 @@ def working_bytes(root, path):
     return file.read_bytes()
 
 
+def security_issues(card, stage, files, before_zones, target_zones):
+    if stage not in ("pre-install", "release"):
+        return []
+    issues = []
+    reviewed = isinstance(card.get("security_review_ref"), str) and bool(card["security_review_ref"].strip())
+    gated_paths = set()
+
+    def sensitive(path, policy_zones):
+        return any(zone.get("security_sensitive") is True
+                   and (in_zone(path, zone["clean_zone"]) or in_zone(path, zone["legacy_freeze"]))
+                   for zone in policy_zones.values())
+
+    for file in files:
+        old_path, new_path = file["old"], file["new"]
+        touched_sensitive = ((old_path and sensitive(old_path, before_zones))
+                             or (new_path and sensitive(new_path, target_zones)))
+        if touched_sensitive and not reviewed and (old_path, new_path) not in gated_paths:
+            gated_paths.add((old_path, new_path))
+            issues.append({"code": "SECURITY_GATE_REQUIRED",
+                           "message": f"{old_path or '(new)'} -> {new_path or '(deleted)'}: security_review_ref required"})
+        path = new_path or old_path
+        if _fake_source_test(path, file.get("added", [])):
+            issues.append({"code": "FAKE_SOURCE_TEST", "message": f"{path}: source text used as a test"})
+        issues.extend(security.scan_added(path, file.get("added", []), reviewed))
+    return issues
+
+
 @telemetry.capture("cux_zones", 1)
 def check_zones(card, stage, before, after, files, graph, cycles=None):
     """Use the base policy throughout a change, including policy deletion."""
@@ -213,9 +415,10 @@ def check_zones(card, stage, before, after, files, graph, cycles=None):
     if raw is None:
         raw = after.get(name)
     if raw is None:
-        return None, []
-    config = policy(raw)
-    target_config = policy(after[name]) if after.get(name) is not None else config
+        return None, security_issues(card, stage, files, {}, {})
+    base_config = policy(before[name]) if before.get(name) is not None else None
+    target_config = policy(after[name]) if after.get(name) is not None else base_config
+    config = base_config or target_config
     zones, mode = config["zones"], config["mode"]
     module = card.get("module")
     zone = zones.get(module) if isinstance(module, str) else None
@@ -227,7 +430,8 @@ def check_zones(card, stage, before, after, files, graph, cycles=None):
     scope = {"clean_zone": zone["clean_zone"] if zone else [],
              "legacy_freeze": zone["legacy_freeze"] if zone else [],
              "extra_allowed_paths": extra, "mode": mode}
-    issues = []
+    issues = security_issues(card, stage, files,
+                             base_config["zones"] if base_config else {}, target_config["zones"])
 
     def report(code, message):
         issues.append({"code": code, "message": message})

@@ -28,8 +28,7 @@ import cux_routine_client_creation as creation
 class G8ReceiptProjectionTests(unittest.TestCase):
     @staticmethod
     def _accepted_creation():
-        source = "<INTERNAL_ID>"
-        successor = "<INTERNAL_ID>"
+        source, successor = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
         operation = "e648785d-d4ca-54c5-8fbc-0db3eb5f90e7"
         release_id = "44444444-4444-4444-8444-444444444444"
         project, direction, handoff = "native-project", "direction-a", "a" * 64

@@ -11,7 +11,29 @@ import cux_routine_client_device_grants_g9 as g9_reader
 import cux_routine_evidence as evidence
 
 
-def check_source(core, source, migration, *, identity=None):
+_G8_G9_SOURCE = g9_reader._G8_G9_SOURCE
+_G8_G9_SUCCESSOR = g9_reader._G8_G9_SUCCESSOR
+_G8_G9_OPERATION = g9_reader._G8_G9_OPERATION
+
+
+def _authorized_g8_g9_pair(source, migration):
+    legacy = migration.get("legacy") if type(migration) is dict else None
+    return (type(source) is dict and source.get("thread_id") == _G8_G9_SOURCE
+            and type(legacy) is dict and legacy.get("operation_id") == _G8_G9_OPERATION
+            and legacy.get("successor_thread_id") == _G8_G9_SUCCESSOR)
+
+
+def _exact_source_slot(core, source, migration, source_slot):
+    owner = {key: source[key] for key in wire._B}
+    return (type(source_slot) is SourceSlot and source_slot._core is core
+            and wire._same(source_slot._current, source)
+            and wire._same(source_slot._migration, migration)
+            and source_slot._identity.thread_id == _G8_G9_SOURCE
+            and source_slot._identity.profile == "issuer"
+            and source_slot.matches(owner, source["bindings"][0]))
+
+
+def check_source(core, source, migration, *, identity=None, source_slot=None):
     """Verify the active issuer generation independently of the outgoing rotation."""
     if type(migration) is not dict or not {"assignment_evidence", "issuer"} <= migration.keys():
         raise wire.RoutineError("independent G8 migration and generation evidence required")
@@ -20,16 +42,21 @@ def check_source(core, source, migration, *, identity=None):
         evidence.check_migrated_assignment(source, proof, core=core, wire=wire)
     else:
         evidence.check_r2_migration(identity, source, proof, core=core, wire=wire)
+    projection_only = (_authorized_g8_g9_pair(source, migration)
+                       and _exact_source_slot(core, source, migration, source_slot))
     issuer = migration["issuer"]
     fields = wire._B | {"source_thread_id", "operation_id", "rotation_id", "release_id", "handoff_sha256",
-                        "state", "credential_version", "approval_ref", "token_id", "verifier_sha256"}
+                        "state", "credential_version", "approval_ref", "token_id"}
+    if not projection_only:
+        fields.add("verifier_sha256")
     if identity is None:
         fields.update({"slot_operation_id", "slot_label"})
     wire._fields(issuer, fields)
     for key in ("source_thread_id", "operation_id", "rotation_id", "release_id"):
         wire._uuid(issuer[key])
     wire._digest(issuer["handoff_sha256"])
-    wire._digest(issuer["verifier_sha256"])
+    if not projection_only:
+        wire._digest(issuer["verifier_sha256"])
     binding = source["bindings"][0]
     limits = binding["restrictions"]
     if (any(not wire._same(issuer[k], source[k]) for k in wire._B)
@@ -42,9 +69,57 @@ def check_source(core, source, migration, *, identity=None):
         raise wire.RoutineError("active G8 generation does not match the migrated assignment")
 
 
-def check_legacy(source, document, migration):
+def check_legacy(source, document, migration, *, source_slot=None):
     """Require the previous registry result for this pair in addition to the R2 readback."""
     old = migration["legacy"]
+    projection_fields = wire._B | {"operation_id", "successor_thread_id", "source_token_id", "status", "stage_digest"}
+    if (_authorized_g8_g9_pair(source, migration) and type(source_slot) is SourceSlot
+            and _exact_source_slot(source_slot._core, source, migration, source_slot)):
+        if document is None:
+            status = migration.get("legacy_status")
+            if status not in ("absent", "pending", "confirmed"):
+                raise wire.RoutineError("G8→G9 operation outcome is incomplete")
+            fields = projection_fields - {"stage_digest"} if (
+                status == "absent" and type(old) is dict and "stage_digest" not in old
+            ) else projection_fields
+            wire._fields(old, fields)
+            expected = {key: source[key] for key in wire._B}
+            expected.update(operation_id=_G8_G9_OPERATION, successor_thread_id=_G8_G9_SUCCESSOR,
+                            source_token_id=source["bindings"][0]["token_id"], status=status)
+            if (not wire._same({key: old[key] for key in projection_fields - {"stage_digest"}}, expected)
+                    or migration.get("stage_bytes") is not None):
+                raise wire.RoutineError("G8→G9 projection does not match the authorized source")
+            digest = old.get("stage_digest")
+            if status == "absent":
+                if digest is not None:
+                    raise wire.RoutineError("absent G8→G9 projection contains a stage digest")
+            else:
+                wire._digest(digest)
+            return {"status": status, "stage_digest": digest}
+
+        wire._fields(old, projection_fields)
+        status = migration.get("legacy_status")
+        if status not in ("absent", "pending", "confirmed"):
+            raise wire.RoutineError("G8→G9 operation outcome is incomplete")
+        expected = {key: source[key] for key in wire._B}
+        expected.update(operation_id=document["operation_id"], successor_thread_id=document["successor_thread_id"],
+                        source_token_id=source["bindings"][0]["token_id"], status=status)
+        if (not wire._same({key: old[key] for key in projection_fields - {"stage_digest"}}, expected)
+                or document["operation_id"] != _G8_G9_OPERATION
+                or document["successor_thread_id"] != _G8_G9_SUCCESSOR
+                or migration.get("stage_bytes") is not None):
+            raise wire.RoutineError("G8→G9 projection does not match the authorized source")
+        digest = old["stage_digest"]
+        if status == "absent":
+            if digest is not None:
+                raise wire.RoutineError("absent G8→G9 projection contains a stage digest")
+        elif digest != wire.request_digest(wire.stage_bytes(document)):
+            raise wire.RoutineError("G8→G9 stage digest does not match local protected data")
+        return {"status": status, "stage_digest": digest}
+
+    if _authorized_g8_g9_pair(source, migration) and document is None:
+        raise wire.RoutineError("exact G8 source slot is required for the G8→G9 projection")
+
     wire._fields(old, wire._B | {"operation_id", "successor_thread_id", "source_token_id",
                                 "status", "stage_digest", "new_token_hash"})
     status = migration["legacy_status"]
@@ -142,7 +217,8 @@ class SourceSlot:
     def _check_assignment(self):
         if self._identity.thread_id != self._core.handoff._current_thread_id():
             raise wire.RoutineError("actual G8 source thread required")
-        check_source(self._core, self._current, self._migration, identity=self._identity)
+        check_source(self._core, self._current, self._migration,
+                     identity=self._identity, source_slot=self)
         issuer = self._migration["issuer"]
         if (issuer["source_thread_id"] != self._previous_source_id
                 or issuer["operation_id"] != self._previous_operation_id
@@ -248,8 +324,12 @@ class SourceSlot:
         token = g9_reader._read_prepared(
             self._core, context, plan, self._plan_sha, self._ready_sha,
             expected_device_id=self._identity.device_id)
-        if hashlib.sha256(token.encode("ascii")).hexdigest() != self._migration["issuer"]["verifier_sha256"]:
-            raise wire.RoutineError("accepted G8 verifier does not match the active generation")
+        issuer = self._migration["issuer"]
+        if "verifier_sha256" in issuer:
+            if hashlib.sha256(token.encode("ascii")).hexdigest() != issuer["verifier_sha256"]:
+                raise wire.RoutineError("accepted G8 verifier does not match the active generation")
+        elif not _exact_source_slot(self._core, self._current, self._migration, self):
+            raise wire.RoutineError("exact G8 source slot is required without a verifier")
         self._check_native_cwd()
         latest_context, _ = self._context()
         if latest_context != context:

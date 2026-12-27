@@ -8,7 +8,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'cux-v3/tools'))
@@ -316,6 +316,50 @@ class LaunchTests(unittest.TestCase):
                             f'name = "{name}"\nmodel = "{model}"\nmodel_reasoning_effort = "{effort}"\nread_budget = 20\n', encoding='utf-8')
                         with self.assertRaisesRegex(launch.RequestError, reason):
                             launch.validate_agent_profile(name, model, effort)
+
+
+class LaunchTelemetryTests(unittest.TestCase):
+    def test_python_launch_records_specific_refusal_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events_path = Path(directory) / 'events.jsonl'
+            with patch.object(launch.telemetry, 'event_path', return_value=events_path):
+                with self.assertRaisesRegex(launch.RequestError, 'solo_role_subagents_forbidden'):
+                    launch.launch({'task': 'code', 'caller_role': 'coordinator'})
+            rows = events_path.read_text(encoding='utf-8').splitlines()
+            self.assertEqual(len(rows), 1)
+            event = json.loads(rows[0])
+            self.assertEqual((event['tool'], event['status']), ('cux_launch', 'blocked'))
+            self.assertEqual(event['errors'], ['LAUNCH_BLOCKED', 'SOLO_SUBAGENT_FORBIDDEN'])
+            self.assertNotIn('coordinator', json.dumps(event))
+
+    def test_remote_gate_codes_survive_truncated_runner_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events_path = Path(directory) / 'events.jsonl'
+            remote = {'status': 'failed',
+                      'stdout': '{"errors":[{"code":"SECURITY_GATE_REQUIRED","path":"raw-path"}',
+                      'stderr': ''}
+            with patch.object(launch.telemetry, 'event_path', return_value=events_path), \
+                    patch.object(launch, 'run_request', return_value=remote), \
+                    patch.object(launch, 'attach_rotation', side_effect=lambda result, request: result):
+                result = launch.launch({'argv': ['remote-command']})
+            self.assertEqual(result['status'], 'failed')
+            rows = events_path.read_text(encoding='utf-8').splitlines()
+            self.assertEqual(len(rows), 1)
+            event = json.loads(rows[0])
+            self.assertEqual(event['errors'], ['LAUNCH_BLOCKED', 'SECURITY_GATE_REQUIRED'])
+            self.assertNotIn('raw-path', json.dumps(event))
+
+    def test_argparse_failure_keeps_exit_code_and_records_launch_block(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events_path = Path(directory) / 'events.jsonl'
+            with patch.object(launch.telemetry, 'event_path', return_value=events_path), \
+                    redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+                launch.main(['--unknown-option'])
+            self.assertEqual(raised.exception.code, 2)
+            rows = events_path.read_text(encoding='utf-8').splitlines()
+            self.assertEqual(len(rows), 1)
+            event = json.loads(rows[0])
+            self.assertEqual((event['status'], event['errors']), ('blocked', ['LAUNCH_BLOCKED']))
 
 
 class RouteTests(unittest.TestCase):

@@ -1,5 +1,8 @@
 from datetime import datetime, timedelta, timezone
+import contextlib
 import hashlib
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -175,6 +178,107 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual((blocked_event["tool"], blocked_event["stage"], blocked_event["status"],
                           blocked_event["warnings"], blocked_event["errors"]),
                          ("cux_stream_guard", "pre-install", "blocked", [], ["CLEAN_LOC"]))
+
+    def test_security_gate_codes_block_warn_and_missing_scope(self):
+        for scope in ({"mode": "warn"}, None):
+            for code in ("FAKE_SOURCE_TEST", "SECURITY_GATE_REQUIRED", "SECURITY_RED_FLAG"):
+                emitted = []
+                wrapped = telemetry.wrap("cux_zones", lambda: (scope, [{"code": code}]))
+                with self.subTest(scope=scope, code=code), mock.patch.object(
+                        telemetry, "emit", side_effect=emitted.append):
+                    wrapped()
+                self.assertEqual(len(emitted), 1)
+                self.assertEqual((emitted[0]["status"], emitted[0]["warnings"], emitted[0]["errors"]),
+                                 ("blocked", [], [code]))
+
+    def test_xray_reports_all_new_gate_codes_from_handlers(self):
+        import cux_stream_guard
+        import cux_zones
+
+        policy = {"mode": "warn", "zones": {
+            "orders": {"clean_zone": ["orders/**"], "legacy_freeze": [],
+                       "streams": ["C"], "security_sensitive": True},
+        }}
+        before = {"cux-zones.json": json.dumps(policy).encode(), "orders/a.py": b"pass\n"}
+        card = {"id": "T", "module": "orders", "stream": "C"}
+        files = [
+            {"old": "orders/a.py", "new": "orders/a.py", "added": ["verify=False"]},
+            {"old": None, "new": "orders/test_fake.py", "added": [
+                "source = Path('cux-v3/tools/cux_zones.py').read_text()",
+                "mark = source.index('def check_zones')",
+                "body = source[mark:]",
+            ]},
+        ]
+        with mock.patch.object(telemetry, "event_path", return_value=self.cli_event_path()):
+            _, issues = cux_zones.check_zones(card, "pre-install", before, before, files,
+                                              cux_stream_guard.dependency_graph,
+                                              cux_stream_guard.cyclic_edges)
+        self.assertTrue({"FAKE_SOURCE_TEST", "SECURITY_GATE_REQUIRED", "SECURITY_RED_FLAG"} <=
+                        {issue["code"] for issue in issues})
+
+        result, launch_event = self.run_isolated(
+            [str(TOOLS / "cux_launch.py")],
+            input_text=json.dumps({"task": "code", "caller_role": "coordinator"}))
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(launch_event["errors"], ["LAUNCH_BLOCKED", "SOLO_SUBAGENT_FORBIDDEN"])
+
+        result, packet_event = self.run_cli("cux_packet.py", "validate", "--packet",
+                                            str(Path(self.tmp.name) / "missing-packet.json"))
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(packet_event["errors"], ["PACKET_BLOCKED"])
+
+        request = {"action": "bootstrap_status", "source_thread_id": "12345678-1234-1234-1234-123456789abc",
+                   "successor_thread_id": "87654321-4321-4321-4321-cba987654321",
+                   "project_id": "test-project", "operation_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                   "handoff_sha256": "a" * 64}
+        result, handoff_event = self.run_cli("cux_handoff.py", "--stdin", input_text=json.dumps(request))
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(handoff_event["errors"], ["HANDOFF_BLOCKED"])
+
+        builder_path = Path(__file__).resolve().parents[1] / "scripts" / "build-public-export.py"
+        spec = importlib.util.spec_from_file_location("public_export_xray", builder_path)
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        source = Path(self.tmp.name) / "builder-source"
+        source.mkdir()
+        output = Path(self.tmp.name) / "builder-output"
+        key = "password"
+        leak_value = "abcdefgh" + "1234"
+        source_files = {
+            "cux-zones.json": "{}\n",
+            "docs/ARCHITECTURE_MAP.md": "# map\n",
+            "cux-v3/policies/TASK_SEPARATION.md": "# policy\n",
+            "cux-v3/templates/TASK_CARD.md": "# card\n",
+            "cux-v3/templates/FEATURE_FLAGS_AND_SHADOW.md": "# flags\n",
+            "cux-v3/tools/cux_stream_guard.py": "pass\n",
+            "tests/leak.py": f"{key} = {leak_value!r}\n",
+        }
+        tracked = []
+        for relative, content in source_files.items():
+            path = source / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+            tracked.append((relative, "100644"))
+        with mock.patch.object(builder, "_verify_source", return_value="a" * 40), \
+                mock.patch.object(builder, "_run_git", return_value="2026-12-27T00:00:00Z"), \
+                mock.patch.object(builder, "_tracked_source_files", return_value=tracked), \
+                mock.patch.object(telemetry, "event_path", return_value=self.cli_event_path()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(builder.main(["--source", str(source), "--output", str(output), "--dry-run"]), 1)
+
+        env = dict(os.environ)
+        env.update({"LOCALAPPDATA": self.tmp.name, "XDG_DATA_HOME": self.tmp.name,
+                    "CODEX_HOME": self.tmp.name, "HOME": self.tmp.name})
+        xray = subprocess.run(
+            [sys.executable, "-I", "-B", str(TOOLS / "cux_artifacts_telemetry.py"), "--xray", "--hours", "1"],
+            cwd=self.tmp.name, env=env, capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(xray.returncode, 0, xray.stderr)
+        report = json.loads(xray.stdout)
+        self.assertEqual(report["gates"], {
+            "FAKE_SOURCE_TEST": 1, "HANDOFF_BLOCKED": 1, "LAUNCH_BLOCKED": 1,
+            "LEAK_GATE": 1, "PACKET_BLOCKED": 1, "SECURITY_GATE_REQUIRED": 1,
+            "SECURITY_RED_FLAG": 1, "SOLO_SUBAGENT_FORBIDDEN": 1,
+        })
 
     def test_write_failures_do_not_change_operation(self):
         wrapped = telemetry.wrap("cux_packet", lambda: 7)

@@ -349,7 +349,7 @@ def check_r2_device_journal(identity, assignment, binding, slot, secret, operati
         raise core.RoutineError("confirmed rotation differs from the independent assignment")
     matches = [item for item in confirmed["bindings"] if item["token_id"] == identity.token_id]
     staged = wire._saved(stage, wire.stage_bytes)
-    _, receipt = core.creation.load_checkpoint(core, predecessor)
+    _, receipt = core.creation.load_checkpoint(core, predecessor, r2_device_journal=True)
     try:
         core.creation.validate_created(receipt, predecessor, identity.thread_id)
         stage_binding = receipt["device_grant_rotation"]
