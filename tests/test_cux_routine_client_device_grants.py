@@ -1,24 +1,286 @@
 """Regression cases for the 0028 wire and operation identity primitives."""
 import copy
 import hashlib
+import importlib
+import inspect
 import io
 import json
 import os
 import ssl
 import tempfile
 from contextlib import ExitStack
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import sys
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cux-v3" / "tools"))
 import cux_routine_client as core
 import cux_routine_client_device_grants_g9 as g9
+import cux_routine_client_device_grants_g8 as g8
 import cux_routine_client_device_grants as grants
 import cux_routine_client_device_grants_origin as origin
 import cux_routine_client_creation as creation
+
+
+class G8ReceiptProjectionTests(unittest.TestCase):
+    @staticmethod
+    def _accepted_creation():
+        source = "<INTERNAL_ID>"
+        successor = "<INTERNAL_ID>"
+        operation = "e648785d-d4ca-54c5-8fbc-0db3eb5f90e7"
+        release_id = "44444444-4444-4444-8444-444444444444"
+        project, direction, handoff = "native-project", "direction-a", "a" * 64
+        pair = dict(source_thread_id=source, successor_thread_id=successor,
+                    operation_id=operation, project_id=project,
+                    canonical_direction=direction, handoff_sha256=handoff)
+        created = dict(pair, state="created", creation_attempt=1,
+                       succession_readback_confirmed=False, succession_readback_ref=None,
+                       ownership_release=None, successor_acceptance=None,
+                       successor_title="G8 successor", created_epoch=1798107205,
+                       checkpoint_revisions=[handoff])
+        raw_created = (json.dumps(created, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+        fingerprint = hashlib.sha256(raw_created).hexdigest()
+        accepted = copy.deepcopy(created)
+        accepted.update(
+            succession_readback_confirmed=True,
+            succession_readback_ref="verified succession readback",
+            ownership_release=dict(source_thread_id=source, successor_thread_id=successor,
+                                   project_id=project, release_id=release_id,
+                                   checkpoint_sha256=handoff),
+            successor_acceptance=dict(successor_thread_id=successor, project_id=project,
+                                      release_id=release_id, handoff_sha256=handoff,
+                                      handoff_hash_validated=True))
+        return pair, release_id, accepted, fingerprint, raw_created
+
+    def test_only_exact_accepted_created_receipt_projects_to_its_fingerprint(self):
+        pair, release_id, accepted, fingerprint, raw_created = self._accepted_creation()
+        accepted_before = copy.deepcopy(accepted)
+        projected = g8._project_accepted_creation_receipt(
+            accepted, fingerprint, pair=pair, release_id=release_id)
+        self.assertEqual(projected, raw_created)
+        self.assertEqual(accepted, accepted_before)
+        with self.assertRaises(grants.RoutineError):
+            g8._project_accepted_creation_receipt(
+                accepted, "f" * 64, pair=pair, release_id=release_id)
+
+        changes = (
+            ("unrelated field", lambda receipt: receipt.update(unrelated_receipt_field="changed")),
+            ("successor title", lambda receipt: receipt.update(successor_title="other")),
+            ("created epoch", lambda receipt: receipt.update(created_epoch=1798107206)),
+            ("source", lambda receipt: receipt.update(source_thread_id="55555555-5555-4555-8555-555555555555")),
+            ("successor", lambda receipt: receipt.update(successor_thread_id="55555555-5555-4555-8555-555555555555")),
+            ("operation", lambda receipt: receipt.update(operation_id="55555555-5555-4555-8555-555555555555")),
+            ("project", lambda receipt: receipt.update(project_id="other-project")),
+            ("direction", lambda receipt: receipt.update(canonical_direction="other-direction")),
+            ("handoff", lambda receipt: receipt.update(handoff_sha256="b" * 64)),
+            ("state", lambda receipt: receipt.update(state="archived")),
+            ("attempt", lambda receipt: receipt.update(creation_attempt=True)),
+            ("confirmation", lambda receipt: receipt.update(succession_readback_confirmed=False)),
+            ("readback", lambda receipt: receipt.update(succession_readback_ref="")),
+            ("release", lambda receipt: receipt["ownership_release"].update(release_id="55555555-5555-4555-8555-555555555555")),
+            ("acceptance", lambda receipt: receipt["successor_acceptance"].update(handoff_sha256="b" * 64)),
+        )
+        for field, change in changes:
+            with self.subTest(field=field):
+                candidate = copy.deepcopy(accepted)
+                change(candidate)
+                with self.assertRaises(grants.RoutineError):
+                    g8._project_accepted_creation_receipt(
+                        candidate, fingerprint, pair=pair, release_id=release_id)
+
+    def _accepted_slot(self):
+        pair, release_id, receipt, fingerprint, _ = self._accepted_creation()
+        source, successor, operation = (pair[key] for key in (
+            "source_thread_id", "successor_thread_id", "operation_id"))
+        project, direction, epoch = pair["project_id"], pair["canonical_direction"], receipt["created_epoch"]
+        projection = g8._project_accepted_creation_receipt(
+            receipt, fingerprint, pair=pair, release_id=release_id)
+        context = core.LocalContext(Path("."), "successor", successor, receipt, epoch)
+        identity = SimpleNamespace(thread_id=successor, native_project_id=project,
+                                   device_id="device-a", token_id="token-a", created_epoch=epoch)
+        plan = dict(source_thread_id=source, successor_thread_id=successor,
+                    project_id=project, operation_id=operation,
+                    handoff_sha256=pair["handoff_sha256"],
+                    creation_receipt_sha256=hashlib.sha256(projection).hexdigest(),
+                    install_manifest_sha256="b" * 64, canonical_direction=direction,
+                    scope="issuer.rotate", host_id="local", computer_name=g9.socket.gethostname(),
+                    cwd=r"C:\CUX", created_epoch=epoch, device_id="device-a",
+                    device_id_sha256=hashlib.sha256(b"device-a").hexdigest(),
+                    receipt_name="ISSUER-V1-TARGET-VERIFIER-READY-20261225.json",
+                    credential_version=1, successor_title=receipt["successor_title"])
+        plan_bytes = json.dumps(plan, sort_keys=True).encode("utf-8")
+        plan_sha, ready_sha = hashlib.sha256(plan_bytes).hexdigest(), "b" * 64
+        core_client = SimpleNamespace(_revalidate=Mock())
+        slot = object.__new__(g8.SourceSlot)
+        slot._core = core_client
+        slot._identity = identity
+        slot._direction = direction
+        slot._previous_source_id = source
+        slot._previous_operation_id = operation
+        slot._plan_bytes = plan_bytes
+        slot._plan_sha = plan_sha
+        slot._ready_sha = ready_sha
+        slot._context = lambda: (context, projection)
+        return slot, core_client, context, plan, plan_sha, ready_sha, projection
+
+    def test_source_slot_admission_rejects_pair_plan_ready_context_and_type_changes(self):
+        slot, core_client, context, plan, plan_sha, ready_sha, projection = self._accepted_slot()
+        self.assertTrue(slot._authorizes_g9_read(core_client, context, plan, plan_sha, ready_sha))
+
+        changed_pairs = (
+            ("source", "source_thread_id", "other-source"),
+            ("successor", "successor_thread_id", "other-successor"),
+            ("operation", "operation_id", "other-operation"),
+            ("project", "project_id", "other-project"),
+            ("direction", "canonical_direction", "other-direction"),
+        )
+        for label, field, value in changed_pairs:
+            with self.subTest(pair=label):
+                candidate = dict(plan, **{field: value})
+                self.assertFalse(slot._authorizes_g9_read(
+                    core_client, context, candidate, plan_sha, ready_sha))
+        self.assertFalse(slot._authorizes_g9_read(core_client, context, plan, "f" * 64, ready_sha))
+        self.assertFalse(slot._authorizes_g9_read(core_client, context, plan, plan_sha, "c" * 64))
+        self.assertFalse(slot._authorizes_g9_read(object(), context, plan, plan_sha, ready_sha))
+
+        wrong_actor = core.LocalContext(context.root, "successor", "other-successor",
+                                        context.receipt, context.created_epoch)
+        self.assertFalse(slot._authorizes_g9_read(core_client, wrong_actor, plan, plan_sha, ready_sha))
+        class ReceiptSubclass(dict):
+            pass
+        wrong_receipt_type = core.LocalContext(context.root, "successor", context.actor,
+                                               ReceiptSubclass(context.receipt), context.created_epoch)
+        self.assertFalse(slot._authorizes_g9_read(
+            core_client, wrong_receipt_type, plan, plan_sha, ready_sha))
+        slot._context = lambda: (wrong_actor, projection)
+        self.assertFalse(slot._authorizes_g9_read(core_client, context, plan, plan_sha, ready_sha))
+
+        class DerivedSourceSlot(g8.SourceSlot):
+            pass
+        derived = object.__new__(DerivedSourceSlot)
+        self.assertFalse(derived._authorizes_g9_read(
+            core_client, context, plan, plan_sha, ready_sha))
+
+    def test_exact_source_slot_checks_admission_before_shared_g9_read(self):
+        slot, core_client, context, plan, plan_sha, ready_sha, _ = self._accepted_slot()
+        token = "A" * 32
+        slot._migration = {"issuer": {"verifier_sha256": hashlib.sha256(token.encode("ascii")).hexdigest()}}
+        slot._check_assignment = lambda: None
+        slot._check_native_cwd = lambda: None
+        with patch.object(g9, "_read_prepared", return_value=token) as read_prepared:
+            self.assertEqual(slot.read(), token.encode("ascii"))
+        read_prepared.assert_called_once_with(
+            core_client, context, plan, plan_sha, ready_sha, expected_device_id="device-a")
+        core_client._revalidate.assert_not_called()
+
+        slot, core_client, context, _, plan_sha, ready_sha, _ = self._accepted_slot()
+        slot._migration = {"issuer": {"verifier_sha256": hashlib.sha256(token.encode("ascii")).hexdigest()}}
+        slot._check_assignment = lambda: None
+        invalid_plan = dict(plan, operation_id="other-operation")
+        slot._plan_bytes = json.dumps(invalid_plan, sort_keys=True).encode("utf-8")
+        slot._plan_sha = hashlib.sha256(slot._plan_bytes).hexdigest()
+        with patch.object(g9, "_read_prepared") as read_prepared:
+            with self.assertRaises(grants.RoutineError):
+                slot.read()
+        read_prepared.assert_not_called()
+        core_client._revalidate.assert_not_called()
+
+        slot, core_client, context, plan, plan_sha, ready_sha, projection = self._accepted_slot()
+        slot._migration = {"issuer": {"verifier_sha256": hashlib.sha256(token.encode("ascii")).hexdigest()}}
+        slot._check_assignment = lambda: None
+        slot._check_native_cwd = lambda: None
+        wrong_context = core.LocalContext(context.root, "successor", "different-actor",
+                                          context.receipt, context.created_epoch)
+        context_calls = iter(((context, projection), (context, projection),
+                              (wrong_context, projection)))
+        slot._context = lambda: next(context_calls)
+        with patch.object(g9, "_read_prepared", return_value=token) as read_prepared:
+            with self.assertRaises(grants.RoutineError):
+                slot.read()
+        read_prepared.assert_called_once()
+        core_client._revalidate.assert_not_called()
+
+        slot, _, _, _, _, _, _ = self._accepted_slot()
+        slot._check_assignment = lambda: None
+        slot._ready_sha = "invalid-ready-digest"
+        with patch.object(g9, "_read_prepared") as read_prepared:
+            with self.assertRaises(grants.RoutineError):
+                slot.read()
+        read_prepared.assert_not_called()
+
+    def test_linux_migrated_g8_source_and_legacy_evidence_reject_substitution(self):
+        owner = dict(project_id="workspace", direction_id="direction", device_id="device",
+                     native_project_id=str(uuid.uuid4()), thread_id=str(uuid.uuid4()),
+                     principal_user_id="subject", grant_id="grant")
+        binding = dict(token_id="old-token", profile="issuer", scope=["issuer.rotate"],
+                       restrictions=dict(project_id=owner["project_id"], device_id=owner["device_id"],
+                                         native_project_id=owner["native_project_id"],
+                                         approval_ref="approval", deny=[], not_before=None,
+                                         expires_at=None, conditions={"issuer_generation": True}))
+        source = dict(owner, bindings=[binding])
+        migrated_binding = dict(binding, token_name="issuer-v8", created_epoch=None,
+                                api_only=True, courier_continuity=False,
+                                issuer_authority=True, issuer_workspace_id="workspace")
+        base = {key: owner[key] for key in grants._B}
+        previous_source_id = str(uuid.uuid4())
+        previous_operation = str(uuid.uuid4())
+        current = dict(owner, status="confirmed", bindings=[migrated_binding],
+                       bindings_digest="a" * 64)
+        previous = dict(base, bindings=[migrated_binding])
+        event = dict(event_id="1" * 32, grant_id=owner["grant_id"], kind="migrate",
+                     operation_id=previous_operation, request_digest=current["bindings_digest"],
+                     payload={"thread_id": owner["thread_id"], "bindings":[migrated_binding]})
+        source_operation, successor = str(uuid.uuid4()), str(uuid.uuid4())
+        issuer = dict(base, source_thread_id=previous_source_id, operation_id=previous_operation,
+                      rotation_id="23c419af-a184-4438-8559-35d8812a8ad2",
+                      release_id=str(uuid.uuid4()), handoff_sha256="b" * 64,
+                      state="active", credential_version=8, approval_ref="approval",
+                      token_id="old-token", verifier_sha256="c" * 64,
+                      slot_operation_id=previous_operation, slot_label="g8-source")
+        legacy = dict(base, operation_id=source_operation, successor_thread_id=successor,
+                      source_token_id="old-token", status="absent", stage_digest=None,
+                      new_token_hash=None)
+        migration = dict(assignment_evidence=dict(previous=previous, event=event, current=current),
+                         issuer=issuer, legacy=legacy, legacy_status="absent", stage_bytes=None)
+        document = dict(operation_id=source_operation, successor_thread_id=successor,
+                        bindings=[{"new_token_hash":"d" * 64}])
+
+        g8.check_source(core, source, migration)
+        g8.check_legacy(source, document, migration)
+        substituted = copy.deepcopy(migration)
+        substituted["issuer"]["token_id"] = "other-token"
+        with self.assertRaises(grants.RoutineError):
+            g8.check_source(core, source, substituted)
+        substituted = copy.deepcopy(migration)
+        substituted["legacy"]["source_token_id"] = "other-token"
+        with self.assertRaises(grants.RoutineError):
+            g8.check_legacy(source, document, substituted)
+
+    def test_public_g9_requires_source_and_has_no_g8_escape_parameter(self):
+        self.assertNotIn("accepted_g8_source_slot", inspect.signature(g9.read_existing).parameters)
+        with self.assertRaises(grants.RoutineError):
+            g9.read_existing(object(), object(), None, b"{}", "a" * 64, "b" * 64)
+
+    def test_g8_and_g9_import_in_both_orders_without_reverse_dependency(self):
+        g8_name = "cux_routine_client_device_grants_g8"
+        g9_name = "cux_routine_client_device_grants_g9"
+        for order in ((g9_name, g8_name), (g8_name, g9_name)):
+            previous = {name: sys.modules.get(name) for name in (g8_name, g9_name)}
+            present = {name for name in (g8_name, g9_name) if name in sys.modules}
+            try:
+                for name in (g8_name, g9_name):
+                    sys.modules.pop(name, None)
+                importlib.import_module(order[0])
+                importlib.import_module(order[1])
+                self.assertIs(sys.modules[g8_name].g9_reader, sys.modules[g9_name])
+            finally:
+                for name in (g8_name, g9_name):
+                    sys.modules.pop(name, None)
+                for name in present:
+                    sys.modules[name] = previous[name]
 
 
 class DeviceGrantTests(unittest.TestCase):
@@ -372,12 +634,19 @@ class DeviceGrantFlowTests(unittest.TestCase):
              patch.object(core.windows_dpapi, "local_appdata", return_value=str(appdata)), \
              patch.object(core.windows_dpapi, "dpapi", side_effect=unprotect), \
              patch.object(g9, "_read", side_effect=lambda core, path: files[path]):
-            self.assertEqual(g9.read_existing(core, precreated, issuer, plan_bytes, plan_sha, ready_sha), token.decode())
+            with patch.object(core, "_revalidate", wraps=core._revalidate) as revalidate:
+                self.assertEqual(g9.read_existing(core, precreated, issuer, plan_bytes, plan_sha, ready_sha), token.decode())
+            self.assertEqual(revalidate.call_count, 2)
             with self.assertRaises(core.RoutineError):
                 g9.read_existing(core, precreated, issuer, plan_bytes, "0" * 64, ready_sha)
             with self.assertRaises(core.RoutineError):
                 g9.read_existing(core, precreated, dict(issuer, thread_id=str(uuid.uuid4())),
                                  plan_bytes, plan_sha, ready_sha)
+            with self.assertRaises(core.RoutineError):
+                g9.read_existing(core, precreated, None, plan_bytes, plan_sha, ready_sha)
+            with patch.object(creation, "receipt_revision", return_value=False):
+                with self.assertRaises(core.RoutineError):
+                    g9.read_existing(core, precreated, issuer, plan_bytes, plan_sha, ready_sha)
             self.actor = self.owner["thread_id"]
             sender = core.SourceClient.device_grants(self.source, targets, self.slots)
             sender._bind_handoff()

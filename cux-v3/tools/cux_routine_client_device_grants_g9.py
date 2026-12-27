@@ -41,6 +41,17 @@ def _decode(raw):
         raise wire.RoutineError("existing G9 preparation is unreadable") from None
 
 
+def _validated_plan(plan_bytes, plan_sha, ready_sha):
+    wire._digest(ready_sha)
+    wire._digest(plan_sha)
+    _require(type(plan_bytes) is bytes and hmac.compare_digest(_digest(plan_bytes), plan_sha))
+    plan = _decode(plan_bytes)
+    wire._fields(plan, PLAN_FIELDS)
+    for field in ("creation_receipt_sha256", "install_manifest_sha256", "handoff_sha256"):
+        wire._digest(plan[field])
+    return plan
+
+
 def _read(core, path):
     core._guard_path(path)
     return core.windows_dpapi.read_file(path, limit=65536, error=core.RoutineError)
@@ -75,35 +86,43 @@ def check_migration(context, source, document, evidence):
 
 def read_existing(core, context, source, plan_bytes, plan_sha, ready_sha):
     """No creation or migration of the prepared secret or its verifier."""
+    _require(source is not None)
     core._revalidate(context)
     receipt = context.receipt
-    _require(context.role == "successor" and context.actor == receipt["successor_thread_id"]
-             and receipt["creation_attempt"] == 1 and os.name == "nt"
-             and source["thread_id"] == receipt["source_thread_id"]
+    _require(source["thread_id"] == receipt["source_thread_id"]
              and source["native_project_id"] == receipt["project_id"]
              and source["direction_id"] == receipt["canonical_direction"]
              and len(source["bindings"]) == 1 and source["bindings"][0]["profile"] == "issuer")
-    wire._digest(ready_sha)
-    wire._digest(plan_sha)
-    _require(type(plan_bytes) is bytes and hmac.compare_digest(_digest(plan_bytes), plan_sha))
-    plan = _decode(plan_bytes)
-    wire._fields(plan, PLAN_FIELDS)
-    for field in ("creation_receipt_sha256", "install_manifest_sha256", "handoff_sha256"):
-        wire._digest(plan[field])
+    plan = _validated_plan(plan_bytes, plan_sha, ready_sha)
+    _require(core.creation.receipt_revision(
+        receipt, context.root / "CREATION-RECEIPT.json",
+        plan["creation_receipt_sha256"], plan["handoff_sha256"]))
+    expected_device_id = source["device_id"]
+    token = _read_prepared(core, context, plan, plan_sha, ready_sha,
+                           expected_device_id=expected_device_id)
+    core._revalidate(context)
+    return token
+
+
+def _read_prepared(core, context, plan, plan_sha, ready_sha, *, expected_device_id):
+    """Validate and read the one common G9 prepared slot without changing it."""
+    receipt = context.receipt
+    _require(context.role == "successor" and context.actor == receipt["successor_thread_id"]
+             and receipt["creation_attempt"] == 1 and os.name == "nt")
+    _require(type(plan) is dict)
     _require(plan["source_thread_id"] == receipt["source_thread_id"] and plan["successor_thread_id"] == receipt["successor_thread_id"]
              and plan["operation_id"] == receipt["operation_id"] and plan["project_id"] == receipt["project_id"]
              and plan["canonical_direction"] == receipt["canonical_direction"] and plan["scope"] == "issuer.rotate"
              and plan["host_id"] == "local" and type(plan["computer_name"]) is str
              and socket.gethostname().casefold() == plan["computer_name"].casefold()
-             and plan["device_id"] == source["device_id"] and plan["device_id_sha256"] == _digest(source["device_id"].encode("utf-8"))
+             and type(expected_device_id) is str and plan["device_id"] == expected_device_id
+             and plan["device_id_sha256"] == _digest(expected_device_id.encode("utf-8"))
              and type(plan["created_epoch"]) is int and plan["created_epoch"] == context.created_epoch
              and plan["successor_title"] == receipt["successor_title"]
              and type(plan["credential_version"]) is int and plan["credential_version"] > 0
              and type(plan["cwd"]) is str and ntpath.isabs(plan["cwd"])
              and type(plan["receipt_name"]) is str
              and re.fullmatch(r"ISSUER-V[0-9]+-TARGET-VERIFIER-READY-[0-9]{8}\.json", plan["receipt_name"]))
-    _require(core.creation.receipt_revision(receipt, context.root / "CREATION-RECEIPT.json",
-                                            plan["creation_receipt_sha256"], plan["handoff_sha256"]))
     root = Path(core.windows_dpapi.local_appdata(error=core.RoutineError)) / "<PROJECT>ProjectPanel"
     parent = root / "IssuerRecipient"
     _require(context.root == root / "Handoffs" / receipt["source_thread_id"])
@@ -131,5 +150,4 @@ def read_existing(core, context, source, plan_bytes, plan_sha, ready_sha):
     token = _unprotect(core, recipient_dpapi_blob, custody_entropy(plan_sha, plan))
     _require(re.fullmatch(rb"[A-Za-z0-9_-]{32,256}", token)
              and hmac.compare_digest(_unprotect(core, verifier_blob), _digest(token).encode("ascii")))
-    core._revalidate(context)
     return token.decode("ascii")

@@ -2,9 +2,11 @@
 import hashlib
 import json
 import os
+import re
 import sys
 import uuid
 from dataclasses import asdict, replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 if sys.flags.isolated:
@@ -167,6 +169,337 @@ def resolve_source(identity, direction, *, kind, predecessor=None, operation=Non
         path = None if core.sys.platform == "darwin" else core._recipient_path(identity.thread_id, operation)
         return core.ProtectedStorage(identity, "recipient", operation=operation, path=path), proof["project_token_hash"], proof
     raise core.RoutineError("exact confirmed source kind and operation required")
+
+
+def resolve_r2_assignment(identity, direction, assignment, slot, *, core, wire):
+    """Resolve one independently supplied R2 assignment and its exact protected key slot."""
+    if (not isinstance(identity, core.AssignmentIdentity) or direction != identity.direction_id
+            or identity.profile not in ("author", "reader", "coordinator", "designer", "security")
+            or identity.previous_known is not True):
+        raise core.RoutineError("independent R2 assignment required")
+    assignment = core.grant_flow._assignment(assignment)
+    expected_owner = {key: getattr(identity, key) for key in wire._B}
+    if any(type(assignment[key]) is not type(value) or assignment[key] != value
+           for key, value in expected_owner.items()):
+        raise core.RoutineError("R2 assignment does not match the independent owner")
+    matches = [binding for binding in assignment["bindings"]
+               if binding["token_id"] == identity.token_id]
+    if (len(matches) != 1 or matches[0]["profile"] != identity.profile
+            or identity.token_id is None):
+        raise core.RoutineError("one matching R2 token binding is required")
+    if not isinstance(slot, core.ProtectedStorage):
+        raise core.RoutineError("one protected R2 token slot is required")
+    slot_identity = slot._identity
+    if slot._purpose == "device-grant":
+        if (type(slot_identity) is not core.grant_storage.DeviceSlot
+                or slot_identity.binding != core._document_hash(expected_owner)
+                or not slot_identity.label.startswith("key:")
+                or slot_identity.thread_id != identity.thread_id):
+            raise core.RoutineError("protected R2 slot does not match the current owner")
+    elif (slot._purpose not in ("primary", "recipient", "named-bound")
+          or slot_identity != identity):
+        raise core.RoutineError("protected R2 slot does not match the current binding")
+    try:
+        secret = slot.read().decode("ascii")
+    except (OSError, UnicodeError, AttributeError):
+        raise core.RoutineError("protected R2 token is unavailable") from None
+    if not wire._KEY_FORMAT.fullmatch(secret):
+        raise core.RoutineError("protected R2 token is invalid")
+    return assignment, matches[0], secret
+
+
+def check_migrated_assignment(assignment, migration, *, core, wire):
+    """Compare the old public projection, migrate event and current confirmed row."""
+    assignment = core.grant_flow._assignment(assignment)
+    wire._fields(migration, {"previous", "event", "current"})
+    previous, event, current = (migration[key] for key in ("previous", "event", "current"))
+    wire._fields(previous, wire._B | {"bindings"})
+    wire._fields(current, wire._B | {"grant_id", "status", "bindings", "bindings_digest"})
+    wire._fields(event, {"event_id", "grant_id", "kind", "operation_id", "request_digest", "payload"})
+    wire._uuid(event["operation_id"])
+    wire._digest(event["request_digest"])
+    if (type(event["event_id"]) is not str or not re.fullmatch(r"[0-9a-f]{32}", event["event_id"])
+            or event["kind"] != "migrate" or current["status"] != "confirmed"
+            or event["grant_id"] != assignment["grant_id"] or current["grant_id"] != assignment["grant_id"]
+            or event["request_digest"] != current["bindings_digest"]
+            or any(not wire._same(row[key], assignment[key]) for row in (previous, current) for key in wire._B)):
+        raise core.RoutineError("R2 migration owner, event or current grant mismatch")
+
+    fields = {"token_id", "profile", "scope", "restrictions"}
+    if type(current["bindings"]) is not list:
+        raise core.RoutineError("invalid migrated binding list")
+    public = []
+    for item in current["bindings"]:
+        if type(item) is not dict:
+            raise core.RoutineError("invalid migrated binding")
+        expected = fields | {"token_name", "created_epoch", "api_only", "courier_continuity"}
+        if "issuer_grant_id" in item:
+            wire._text(item["issuer_grant_id"])
+            expected.add("issuer_grant_id")
+        if item.get("profile") == "issuer":
+            expected.update({"issuer_authority", "issuer_workspace_id"})
+            if (item.get("created_epoch") is not None or item.get("issuer_authority") is not True
+                    or item.get("api_only") is not True or item.get("courier_continuity") is not False):
+                raise core.RoutineError("invalid migrated issuer authority")
+            wire._text(item["issuer_workspace_id"])
+        elif type(item.get("created_epoch")) is not int or not 1 <= item["created_epoch"] <= 2**53 - 1:
+            raise core.RoutineError("invalid migrated creation epoch")
+        wire._fields(item, expected)
+        wire._text(item["token_name"])
+        if type(item["api_only"]) is not bool or type(item["courier_continuity"]) is not bool:
+            raise core.RoutineError("invalid migrated transport attributes")
+        public.append({key: item[key] for key in fields})
+    if not wire._same(public, assignment["bindings"]):
+        raise core.RoutineError("R2 migration does not match the complete independent assignment")
+    ordered = sorted(current["bindings"], key=lambda item: item["token_id"])
+    if (not wire._same(previous["bindings"], ordered)
+            or not wire._same(event["payload"], {"thread_id": assignment["thread_id"], "bindings": ordered})):
+        raise core.RoutineError("R2 migration does not match the previous assignment and event")
+    return ordered
+
+
+def check_r2_migration(identity, assignment, migration, *, core, wire):
+    """Bind the independently read migration to the exact locally confirmed slot identity."""
+    bindings = check_migrated_assignment(assignment, migration, core=core, wire=wire)
+    if (not isinstance(identity, core.AssignmentIdentity) or identity.previous_known is not True
+            or any(not wire._same(assignment[key], getattr(identity, key)) for key in wire._B)):
+        raise core.RoutineError("independent R2 migration identity required")
+    item = next((b for b in bindings if b["token_id"] == identity.token_id), None)
+    if (item is None or item["profile"] != identity.profile
+            or not wire._same(item.get("issuer_grant_id"), identity.issuer_grant_id)
+            or not wire._same(item["api_only"], identity.api_only)
+            or not wire._same(item["courier_continuity"], identity.courier_continuity)
+            or (identity.profile != "issuer" and not wire._same(item["created_epoch"], identity.created_epoch))):
+        raise core.RoutineError("migrated binding does not match the confirmed slot")
+    previous = identity.previous
+    if (identity.profile != "issuer" and previous is not None
+            and (type(previous) is not core.PreviousAssignment
+                 or item["restrictions"]["approval_ref"] != previous.id)):
+        raise core.RoutineError("migrated binding does not match the previous operation")
+    return item
+
+
+def check_r2_current(identity, assignment, binding, secret, *, wire):
+    """Confirm the single supplied key against R2 /me; the response never supplies A."""
+    expected = {key: assignment[key] for key in wire._B | {"grant_id"}}
+    transport = wire.DeviceGrantTransport()
+    code, response = transport.request(
+        "me", [secret], identity={key: assignment[key] for key in wire._KEYS})
+    if code != 200 or type(response) is not dict:
+        raise wire.RoutineError("individual device-grant readback failed")
+    wire.check_me(response, expected, binding)
+
+
+def check_r2_device_journal(identity, assignment, binding, slot, secret, operation, *, core, wire):
+    """Bind a newly registered or rotated key slot to its exact confirmed journal entry."""
+    operation = core._uuid(operation)
+    owner = {key: assignment[key] for key in wire._B}
+    raw = core.grant_flow.DeviceJournal(core, owner, operation).load("confirmed")
+    if type(raw) is not bytes:
+        raise core.RoutineError("confirmed device-grant journal entry is required")
+    try:
+        confirmed = json.loads(raw, object_pairs_hook=wire._unique_fields)
+    except (ValueError, UnicodeError, TypeError):
+        raise core.RoutineError("confirmed device-grant journal entry is invalid") from None
+    label = slot._identity.label
+    if slot._account != slot._identity.account(operation):
+        raise core.RoutineError("protected slot operation does not match the confirmed journal")
+    if "request_id" in confirmed:
+        request = core.grant_flow.DeviceJournal(core, owner, operation).load("I")
+        if type(request) is not bytes:
+            raise core.RoutineError("confirmed registration request is missing")
+        wire.check_registration(confirmed, request, status="confirmed")
+        matched = {key: confirmed[key] for key in wire._B | {"grant_id", "bindings"}}
+        if not wire._same(matched, assignment):
+            raise core.RoutineError("confirmed registration differs from the independent assignment")
+        intent = wire._saved(request, wire.registration_bytes)
+        candidates = [item for item, active in zip(intent["bindings"], confirmed["bindings"])
+                      if active["token_id"] == identity.token_id and active["profile"] == binding["profile"]
+                      and wire._same(active["scope"], binding["scope"])
+                      and wire._same(active["restrictions"], binding["restrictions"])]
+        if (intent["request_id"] != operation or len(candidates) != 1
+                or hashlib.sha256(secret.encode("ascii")).hexdigest() != candidates[0]["verifier_hash"]):
+            raise core.RoutineError("protected slot does not match the confirmed registration key")
+        return
+    if "operation_id" not in confirmed or identity.previous is None or identity.previous.id != operation:
+        raise core.RoutineError("confirmed rotation does not match the independent assignment")
+    predecessor = identity.previous.predecessor_thread
+    source_owner = dict(project_id=assignment["project_id"], direction_id=assignment["direction_id"],
+                        device_id=identity.previous.source_host, native_project_id=assignment["native_project_id"],
+                        thread_id=predecessor, principal_user_id=assignment["principal_user_id"])
+    origin = core.grant_flow.DeviceJournal(core, source_owner, operation)
+    stage = origin.load("T")
+    source_raw = origin.load("source")
+    if type(stage) is not bytes or type(source_raw) is not bytes:
+        raise core.RoutineError("confirmed rotation source journal is missing")
+    try:
+        source = core.grant_flow._assignment(json.loads(source_raw, object_pairs_hook=wire._unique_fields))
+    except (ValueError, UnicodeError, TypeError):
+        raise core.RoutineError("confirmed rotation source assignment is invalid") from None
+    if (not wire._same({key: source[key] for key in wire._B}, source_owner)
+            or source["grant_id"] != assignment["grant_id"]):
+        raise core.RoutineError("confirmed rotation source owner differs from the independent predecessor")
+    wire.check_rotation(confirmed, stage, source["bindings"], source["principal_user_id"], status="confirmed")
+    target = {key: confirmed[key] for key in wire._KEYS}
+    target.update(native_project_id=confirmed["native_project_id"], thread_id=confirmed["successor_thread_id"],
+                  principal_user_id=confirmed["principal_user_id"], grant_id=confirmed["grant_id"],
+                  bindings=[{key: value for key, value in item.items() if key != "source_token_id"}
+                            for item in confirmed["bindings"]])
+    if not wire._same(target, assignment):
+        raise core.RoutineError("confirmed rotation differs from the independent assignment")
+    matches = [item for item in confirmed["bindings"] if item["token_id"] == identity.token_id]
+    staged = wire._saved(stage, wire.stage_bytes)
+    _, receipt = core.creation.load_checkpoint(core, predecessor)
+    try:
+        core.creation.validate_created(receipt, predecessor, identity.thread_id)
+        stage_binding = receipt["device_grant_rotation"]
+        if (receipt["operation_id"] != operation
+                or receipt["project_id"] != identity.native_project_id
+                or receipt["canonical_direction"] != identity.direction_id
+                or staged["operation_id"] != operation
+                or staged["source_thread_id"] != predecessor
+                or staged["successor_thread_id"] != identity.thread_id
+                or staged["creation_attempt"] != receipt["creation_attempt"]
+                or stage_binding["operation_id"] != operation
+                or stage_binding["stage_digest"] != wire.request_digest(stage)
+                or stage_binding["stage_handoff_sha256"] != staged["handoff_sha256"]
+                or not core.creation.known_binding_digest(receipt, staged["handoff_sha256"])):
+            raise core.RoutineError("confirmed rotation creation or stage binding mismatch")
+    except (KeyError, TypeError, ValueError):
+        raise core.RoutineError("confirmed rotation creation or stage evidence is invalid") from None
+    staged_keys = [item for item in staged["bindings"]
+                   if len(matches) == 1 and item["source_token_id"] == matches[0]["source_token_id"]]
+    if (len(matches) != 1 or label != "key:" + matches[0]["source_token_id"]
+            or matches[0]["source_token_id"] != identity.previous.predecessor_token_id
+            or len(staged_keys) != 1
+            or hashlib.sha256(secret.encode("ascii")).hexdigest() != staged_keys[0]["new_token_hash"]
+            or matches[0]["profile"] != binding["profile"]
+            or not wire._same(matches[0]["scope"], binding["scope"])
+            or not wire._same(matches[0]["restrictions"], binding["restrictions"])):
+        raise core.RoutineError("protected slot does not match the confirmed rotation source token")
+
+
+def compare_r2_project_context(response, identity, assignment, binding, *, core):
+    """Compare GET /api/project with the independently supplied current A and one binding."""
+    if not isinstance(response, dict):
+        raise core.RoutineError("R2 project context is incomplete")
+
+    def exact(actual, expected):
+        if type(actual) is not type(expected) or actual != expected:
+            raise core.RoutineError("R2 project context does not match the confirmed assignment")
+
+    expected_fields = {"project_id", "author_thread", "profile", "routing", "native_binding", "scopes"}
+    issuer_grant_id = identity.issuer_grant_id
+    if issuer_grant_id is not None:
+        expected_fields.add("issuer_grant_id")
+    if set(response) != expected_fields:
+        raise core.RoutineError("R2 project context fields are incomplete or unexpected")
+    exact(response["project_id"], identity.project_id)
+    exact(response["author_thread"], identity.thread_id)
+    exact(response["profile"], identity.profile)
+    if issuer_grant_id is not None:
+        exact(response["issuer_grant_id"], issuer_grant_id)
+
+    native = response["native_binding"]
+    routing = response["routing"]
+    if not isinstance(native, dict) or not isinstance(routing, dict):
+        raise core.RoutineError("R2 native binding is incomplete")
+    native_fields = {"grant_id", "thread_id", "device_id", "direction_id", "native_project_id",
+                     "token_id", "created_epoch", "api_only", "courier_continuity", "current", "confirmed"}
+    if issuer_grant_id is not None:
+        native_fields.add("issuer_grant_id")
+    if set(native) != native_fields:
+        raise core.RoutineError("R2 native binding fields are incomplete or unexpected")
+    for key, expected in (
+            ("grant_id", assignment["grant_id"]), ("thread_id", identity.thread_id),
+            ("device_id", identity.device_id), ("direction_id", identity.direction_id),
+            ("native_project_id", identity.native_project_id), ("token_id", identity.token_id),
+            ("created_epoch", identity.created_epoch), ("api_only", identity.api_only),
+            ("courier_continuity", identity.courier_continuity)):
+        exact(native[key], expected)
+    for key in ("current", "confirmed"):
+        if type(native[key]) not in (bool, int) or native[key] != 1:
+            raise core.RoutineError("R2 assignment is not current and confirmed")
+    if issuer_grant_id is not None:
+        exact(native["issuer_grant_id"], issuer_grant_id)
+    exact(routing.get("host_id"), identity.device_id)
+    if identity.api_only:
+        expected_routing = {"host_id": identity.device_id, "thread_id": identity.thread_id,
+                            "ready": False, "api_only": True,
+                            "courier_continuity": identity.courier_continuity}
+        exact(routing, expected_routing)
+    else:
+        exact(routing, {"host_id": identity.device_id})
+
+    restrictions = binding["restrictions"]
+    now = datetime.now(timezone.utc)
+    for key, compare in (("not_before", lambda when: now < when), ("expires_at", lambda when: now >= when)):
+        value = restrictions[key]
+        if value is not None:
+            when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if compare(when):
+                raise core.RoutineError("R2 assignment is outside its permitted time")
+    allowed = sorted(set(binding["scope"]) - set(restrictions["deny"]))
+    exact(response["scopes"], allowed)
+    conditions = restrictions["conditions"]
+    if type(conditions) is not dict:
+        raise core.RoutineError("R2 assignment conditions are invalid")
+
+
+def check_r2_route(identity, binding, method, path, *, has_query, workspace, core):
+    """Apply the one binding's effective right and restrictions before the route call."""
+    if workspace is not None:
+        selected = (method, path) in {
+            ("GET", "/api/records"), ("POST", "/api/records"),
+            ("POST", "/api/project/work-hygiene/preflight"),
+            ("POST", "/api/project/work-hygiene/decisions"),
+        } or method == "GET" and re.fullmatch(
+            r"/api/(?:records/[0-9a-f]{32}(?:/revisions/[0-9]+)?|attachments/[0-9a-f]{32})", path)
+        if identity.profile != "designer" or not selected:
+            raise core.RoutineError("selected designer workspace is not allowed for this route")
+    limits = binding["restrictions"]
+    if limits["conditions"]:
+        raise core.RoutineError("R2 assignment has conditions outside the project-context route")
+    profile = identity.profile
+    if method == "GET":
+        permission = "records.read"
+        if path.startswith("/api/attachments/") or "/attachments/" in path:
+            permission = "attachments.read"
+        elif "/revisions/" in path:
+            permission = "revisions.read"
+        elif "/handoffs" in path:
+            permission = "handoffs.read"
+        elif path in ("/api/project/workflow", "/api/project/preflight") or "/work-hygiene/" in path:
+            permission = "workflow.read"
+        elif path == "/api/project/audit":
+            permission = "project_audit.read"
+        elif path in ("/api/project/responsibility", "/api/project/directions"):
+            permission = "responsibility.read"
+    else:
+        if profile == "reader":
+            raise core.RoutineError("reader profile is read-only")
+        coordinator = profile == "coordinator"
+        if path.endswith("/comments"):
+            permission = "comments.write" if coordinator else "own_comments.write"
+        elif path.endswith("/attachments"):
+            permission = "attachments.write" if coordinator else "own_attachments.write"
+        elif path == "/api/records":
+            permission = "records.write" if coordinator else "own_records.write"
+        elif path.endswith("/archive-publication"):
+            permission = "records.archive" if coordinator else "own_records.archive"
+        elif path == "/api/project/handoffs":
+            permission = "handoffs.stage" if coordinator else "handoffs.ready"
+        elif path.endswith("/stage"):
+            permission = "handoffs.stage" if coordinator else "handoffs.send"
+        elif path.endswith("/approve") and "/center/publications/" in path:
+            permission = "own_publication_request.register"
+        elif path.endswith(("/progress", "/clarifications", "/site-operations")):
+            permission = "records.write" if coordinator else "assigned_records.write"
+        else:
+            permission = "workflow.write" if coordinator else "own_workflow.write"
+    allowed = set(binding["scope"]) - set(limits["deny"])
+    if permission not in allowed:
+        raise core.RoutineError("R2 binding does not permit this request")
 
 
 def _pin_path(root, operation):

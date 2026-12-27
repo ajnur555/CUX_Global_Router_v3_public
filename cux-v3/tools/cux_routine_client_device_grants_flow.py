@@ -1,10 +1,13 @@
 """High-level R2 operations. One explicit POST at most per invocation."""
 from __future__ import annotations
 
+import hashlib
 import json
+import sys
 from copy import deepcopy
 
 import cux_routine_client_device_grants_g9 as g9_reader
+import cux_routine_client_device_grants_g8 as g8_reader
 import cux_routine_client_device_grants as wire
 from cux_routine_client_device_grants_storage import DeviceJournal
 
@@ -37,15 +40,18 @@ def _assignment(value):
     return deepcopy(value)
 
 
-def _read_keys(core, owner, slots):
+def _read_keys(core, owner, slots, *, bindings=None):
     _check(type(slots) in (tuple, list) and slots)
     _check(core.handoff._current_thread_id() == owner["thread_id"])
     keys = []
-    for slot in slots:
-        _check(isinstance(slot, core.ProtectedStorage))
+    for index, slot in enumerate(slots):
+        _check(isinstance(slot, core.ProtectedStorage) or type(slot) is g8_reader.SourceSlot)
         if slot._purpose == "device-grant":
             _check(slot._identity.binding == core._document_hash(owner)
                    and slot._identity.label.startswith("key:"))
+        elif type(slot) is g8_reader.SourceSlot:
+            _check(type(bindings) is list and index < len(bindings)
+                   and slot.matches(owner, bindings[index]))
         else:
             _check(all(getattr(slot._identity, key, None) == value for key, value in owner.items()))
         raw = slot.read()
@@ -231,16 +237,28 @@ class Rotation(_Operation):
     confirm_route = "rotate-confirm"
 
     def __init__(self, core, source, targets, credentials, *, role, readback_only=False,
-                 named=None, native=None, g9=None):
+                 named=None, native=None, g9=None, g8=None):
         self.core = core
         self.source = _assignment(source)
         self.context = _context(core, self.source, role)
         self.sender = role == "source"
         self.readback_only = readback_only
+        self.g8 = g8
         _check(type(readback_only) is bool)
+        _check(g8 is None or (role == "source" and g9 is not None and type(g8) is g8_reader.SourceSlot),
+               "accepted G8 source evidence is required for this source flow")
         if named is not None:
             _named_context(core, named, self.source, self.context, native)
         receipt = self.context.receipt
+        if self.sender and receipt["operation_id"] == "f4b12168-885d-5aba-ab83-d45161d58de4":
+            _check(g8 is not None, "the authorized G8 pair requires the original source slot")
+        if g8 is not None:
+            _check(receipt["operation_id"] == "f4b12168-885d-5aba-ab83-d45161d58de4"
+                   and receipt["source_thread_id"] == "<INTERNAL_ID>"
+                   and receipt["successor_thread_id"] == "<INTERNAL_ID>"
+                   and receipt["creation_attempt"] == 1
+                   and wire._same(g8._current, self.source),
+                   "accepted G8 evidence does not match the authorized pair and assignment")
         self.owner = _owner(self.source) if self.sender else _target(self.source, self.context)
         self.document = dict(_identity(self.source), native_project_id=receipt["project_id"],
                              grant_id=self.source["grant_id"], source_thread_id=receipt["source_thread_id"],
@@ -253,6 +271,7 @@ class Rotation(_Operation):
         self.journal = DeviceJournal(core, self.owner, receipt["operation_id"])
         self.transport = wire.DeviceGrantTransport()
         self.migration = None
+        self._g8_slot = None
         if g9 is not None:
             self._g9_keys(g9, credentials)
         else:
@@ -269,8 +288,38 @@ class Rotation(_Operation):
         if self.sender:
             wire._fields(evidence, {"migration"})
             self.migration = deepcopy(evidence["migration"])
-            g9_reader.check_migration(self.context, self.source, self.document, self.migration)
-            self.keys = _read_keys(self.core, self.owner, credentials)
+            migration = self.migration
+            migrated_g8 = (self.g8 is not None or (
+                sys.platform.startswith("linux")
+                and self.source["bindings"][0]["restrictions"]["conditions"] == {"issuer_generation": True}))
+            if migrated_g8:
+                extra = {"assignment_evidence", "issuer", "legacy"}
+                _check(type(migration) is dict and extra <= migration.keys(),
+                       "independent G8 migration and previous operation evidence required")
+                migration = {key: value for key, value in migration.items() if key not in extra}
+            g9_reader.check_migration(self.context, self.source, self.document, migration)
+            if migrated_g8:
+                g8_reader.check_legacy(self.source, self.document, self.migration)
+            if self.g8 is not None:
+                _check(credentials is None and wire._same(self.g8._migration, self.migration))
+                credentials = [self.g8]
+            elif migrated_g8:
+                _check(sys.platform.startswith("linux") and type(credentials) in (list, tuple)
+                       and len(credentials) == 1 and type(credentials[0]) is self.core.ProtectedStorage,
+                       "the migrated issuer requires its original protected slot")
+                g8_reader.check_source(self.core, self.source, self.migration)
+                issuer = self.migration["issuer"]
+                expected = self.core.ProtectedStorage.device_key(
+                    self.owner, issuer["slot_operation_id"], issuer["slot_label"])
+                slot = credentials[0]
+                _check(slot._purpose == "device-grant" and slot._identity == expected._identity
+                       and slot._account == expected._account and slot._path == expected._path,
+                       "migrated G8 slot differs from the original protected reference")
+                self._g8_slot = slot
+            self.keys = _read_keys(self.core, self.owner, credentials, bindings=self.source["bindings"])
+            if self._g8_slot is not None:
+                _check(hashlib.sha256(self.keys[0].encode("ascii")).hexdigest() == issuer["verifier_sha256"],
+                       "migrated G8 slot does not match the previous verifier")
         else:
             wire._fields(evidence, {"plan_bytes", "plan_sha", "ready_sha"})
             _check(credentials is None)
@@ -281,6 +330,20 @@ class Rotation(_Operation):
         _check(wire.stage_bytes(self.document) == self.raw)
         _check(self.core.creation.known_binding_digest(self.context.receipt, self.document["handoff_sha256"]),
                "device-grant stage revision is unproven")
+        if self.g8 is not None:
+            _check(wire._same(self.g8._current, self.source)
+                   and wire._same(self.g8._migration, self.migration)
+                   and self.g8.matches(self.owner, self.source["bindings"][0])
+                   and self.g8.read() == self.keys[0].encode("ascii"),
+                   "accepted G8 source slot changed")
+        if self._g8_slot is not None:
+            g8_reader.check_source(self.core, self.source, self.migration)
+            _check(self._g8_slot.read() == self.keys[0].encode("ascii")
+                   and hashlib.sha256(self.keys[0].encode("ascii")).hexdigest()
+                   == self.migration["issuer"]["verifier_sha256"],
+                   "migrated G8 issuer slot changed")
+        if self.g8 is not None or self._g8_slot is not None:
+            g8_reader.check_legacy(self.source, self.document, self.migration)
 
     def _load(self, *, create=False):
         self._validate()
@@ -297,6 +360,9 @@ class Rotation(_Operation):
                 self.origin.save("source", wire._encode(self.source))
                 self.origin.save("T", saved)
         prior = wire._saved(saved, wire.stage_bytes)
+        if self.g8 is not None or self._g8_slot is not None:
+            inherited = self.migration["stage_bytes"]
+            _check(inherited is None or saved == inherited, "previous issuer stage differs from the saved T")
         _check(wire._same(prior, dict(self.document, handoff_sha256=prior["handoff_sha256"])))
         _check(self.origin.load("source") == wire._encode(self.source))
         self.document, self.raw = prior, saved
@@ -346,6 +412,9 @@ class Rotation(_Operation):
 
     def _check_response(self, response, *, status=None, previous=None):
         status = status or response.get("status")
+        if self.g8 is not None or self._g8_slot is not None:
+            _check(self.migration["legacy_status"] != "confirmed" or status == "confirmed",
+                   "confirmed issuer operation cannot regress to pending")
         if previous is None:
             pending = self.journal.load("pending")
             if pending is not None:
@@ -400,9 +469,9 @@ class SourceGrants:
         return Registration(cls._core, document, issuer=issuer, credentials=[credential])
 
     @classmethod
-    def device_grants(cls, source, targets, credentials, *, readback_only=False, g9=None):
+    def device_grants(cls, source, targets, credentials, *, readback_only=False, g9=None, g8=None):
         return Rotation(cls._core, source, targets, credentials, role="source",
-                        readback_only=readback_only, g9=g9)
+                        readback_only=readback_only, g9=g9, g8=g8)
 
 
 class RecipientGrants:
