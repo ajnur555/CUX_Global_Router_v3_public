@@ -482,9 +482,9 @@ class ProtectedStorage(grant_storage.DeviceStorage):
     """One exact source or recipient item in the operating system's own store."""
     _core = sys.modules[__name__]
 
-    def __init__(self, identity, purpose, *, operation=None, path=None, unassigned_recipient=False):
+    def __init__(self, identity, purpose, *, operation=None, path=None, unassigned_recipient=False, require_legacy_binding=False):
         self._account = _storage_account(identity, purpose, operation, unassigned_recipient=unassigned_recipient)
-        self._purpose = purpose
+        self._purpose, self._require_legacy_binding = source_evidence.source_mode(purpose, require_legacy_binding, core=sys.modules[__name__])
         self._identity = identity
         self._path = Path(path) if path is not None else None
         if sys.platform == "darwin":
@@ -503,10 +503,10 @@ class ProtectedStorage(grant_storage.DeviceStorage):
         if sys.platform == "darwin":
             return _keychain(self._account)
         try:
+            if self._purpose == "source":
+                return source_evidence.read_source(self, core=sys.modules[__name__])
             if sys.platform.startswith("linux"):
                 data = linux_credentials.read(self._path)
-            elif self._purpose == "source":
-                return source_evidence.read_legacy_windows(self._identity, self._path, core=sys.modules[__name__])
             else:
                 _guard_path(self._path)
                 with self._path.open("rb") as stream:

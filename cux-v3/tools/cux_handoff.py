@@ -28,6 +28,7 @@ if sys.flags.isolated:
         sys.path.insert(0, _tools_dir)
 
 import cux_routine_client_creation as routine_creation
+import cux_handoff_direction as prepared_direction
 
 MAX_REQUEST_BYTES = 32_000
 MAX_HANDOFF_BYTES = 32_000
@@ -89,6 +90,7 @@ _TRANSITIONS = {
     "confirm_existing_successor": _BIND_FIELDS,
     "correct_prepared_project": _COMMON | {"operation_id", "handoff_sha256", "project_correction"},
     "successor_profile": _COMMON | {"successor_thinking"},
+    "reconcile_prepared_direction": _COMMON | prepared_direction.REQUEST_FIELDS,
     "refresh_checkpoint": _PREPARE_FIELDS,
     "mark_pending_creation": _COMMON | _DRAIN_GATE_FIELDS | {"successor_access_preflight", "native_identity", "successor_profile", "native_list"},
     "release_ownership": _COMMON | _DRAIN_GATE_FIELDS | {"checkpoint_sha256", "successor_thread_id", "project_id"},
@@ -3159,26 +3161,7 @@ def _read_receipt(path: Path) -> dict:
 
 
 def _validate_checkpoint(handoff_path: Path, receipt: dict, source_id: str) -> bytes:
-    if receipt.get("source_thread_id") != source_id:
-        raise HandoffError("receipt source identity mismatch")
-    try:
-        mac = _private_fs(handoff_path)
-        if mac is not None:
-            content = mac.read_file("handoffs", handoff_path, MAX_HANDOFF_BYTES)
-        else:
-            with handoff_path.open("rb") as stream:
-                content = stream.read(MAX_HANDOFF_BYTES + 1)
-    except OSError as exc:
-        raise HandoffError("HANDOFF.md cannot be read; checkpoint integrity is unknown") from exc
-    if len(content) > MAX_HANDOFF_BYTES:
-        raise HandoffError(f"HANDOFF.md exceeds {MAX_HANDOFF_BYTES} bytes")
-    expected = receipt.get("handoff_sha256")
-    if not isinstance(expected, str) or not _HASH.fullmatch(expected):
-        raise HandoffError("receipt handoff hash is missing or malformed")
-    actual = hashlib.sha256(content).hexdigest()
-    if actual != expected.lower():
-        raise HandoffError("HANDOFF.md hash does not match receipt; checkpoint tampering requires reconciliation")
-    return content
+    return prepared_direction.validate_checkpoint(handoff_path, receipt, source_id, globals())
 
 
 def _correct_prepared_project(data: dict, receipt: dict, content: bytes,
@@ -3338,7 +3321,8 @@ def _check_request(request: object) -> tuple[dict, str]:
             _uuid(request["operation_id"], "operation_id")
         if action == "record_creation_error":
             _uuid(request["operation_id"], "operation_id")
-        if action in {"correct_prepared_project", "bind_existing_successor", "confirm_existing_successor"}:
+        if action in {"correct_prepared_project", "bind_existing_successor", "confirm_existing_successor",
+                      "reconcile_prepared_direction"}:
             _uuid(request["operation_id"], "operation_id")
             if not isinstance(request["handoff_sha256"], str) or not _HASH.fullmatch(request["handoff_sha256"]):
                 raise HandoffError("handoff_sha256 must be a SHA-256 hex digest")
@@ -3433,6 +3417,8 @@ def _check_request(request: object) -> tuple[dict, str]:
         normalized_request = {**normalized_request, "source_thread_id": source_id}
         if action in _BEGIN or action == "release_ownership":
             normalized_request["transferred_waits"] = _transferred_waits(request.get("transferred_waits", []))
+        if action == "reconcile_prepared_direction":
+            prepared_direction.check_request(normalized_request, HandoffError, _text)
         return normalized_request, action
 
     project_id = _text(request["project_id"], "project_id", 256)
@@ -3699,6 +3685,8 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
         if not receipt_path.is_file() or not handoff_path.is_file():
             raise HandoffError("checkpoint is missing; prepare it before lifecycle transitions")
         receipt = _read_receipt(receipt_path)
+        if action == "reconcile_prepared_direction":
+            return prepared_direction.reconcile(data, receipt, root, handoff_path, receipt_path, globals(), root_override, mac)
         content = _validate_checkpoint(handoff_path, receipt, source_id)
         state = receipt.get("state")
         if action == "status":

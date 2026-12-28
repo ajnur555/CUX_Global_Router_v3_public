@@ -1,6 +1,7 @@
 """Resolve exact local evidence for a confirmed source, without searching secrets."""
 import hashlib
 import json
+import ntpath
 import os
 import re
 import sys
@@ -14,6 +15,50 @@ if sys.flags.isolated:
     if _tools_dir not in sys.path:
         sys.path.insert(0, _tools_dir)
 
+from cux_routine_evidence_legacy import materialize_legacy_binding
+
+
+def source_mode(purpose, require_legacy_binding, *, core):
+    if (type(require_legacy_binding) is not bool
+            or (require_legacy_binding and (purpose != "source" or core.sys.platform == "darwin"))):
+        raise core.RoutineError("legacy binding requires a supported source")
+    return purpose, require_legacy_binding
+
+
+def legacy_path(value, *, core):
+    if type(value) is not str:
+        raise core.RoutineError("legacy source path is invalid")
+    if os.name == "nt":
+        drive, tail = ntpath.splitdrive(value)
+        parts = re.split(r"[\\/]", tail)
+        reserved = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$", re.I)
+        if (not re.fullmatch(r"[A-Za-z]:", drive) or not tail.startswith(("\\", "/"))
+                or not value.lower().endswith(".dpapi")
+                or any(not p or p in (".", "..") or p[-1] in " ." or reserved.fullmatch(p)
+                       or any(c in ':*?"<>|' or ord(c) < 32 for c in p) for p in parts[1:])):
+            raise core.RoutineError("legacy source path is invalid")
+    path = Path(value)
+    if not path.is_absolute() or ".." in path.parts:
+        raise core.RoutineError("legacy source path is invalid")
+    return path
+
+
+def parse_legacy_binding(clear, identity, requested_path, *, core):
+    """Validate the platform-independent v1 binding before opening its target."""
+    record = json.loads(clear, object_pairs_hook=core._unique_fields)
+    expected = asdict(identity)
+    if (type(record) is not dict or set(record) != {"version", "identity", "path", "sha256"}
+            or type(record["version"]) is not int or record["version"] != 1
+            or type(record["identity"]) is not dict or record["identity"] != expected
+            or core._document_hash(record["identity"]) != core._document_hash(expected)
+            or type(record["path"]) is not str or not core._hex_id(record["sha256"], 64)):
+        raise core.RoutineError("legacy source binding mismatch")
+    path = legacy_path(record["path"], core=core)
+    if ((requested_path is not None and os.path.normcase(os.path.normpath(str(requested_path))) !=
+             os.path.normcase(os.path.normpath(str(path))))):
+        raise core.RoutineError("legacy source path mismatch")
+    return path, record["sha256"]
+
 
 def read_legacy_windows(identity, requested_path, *, core):
     """Use only the separately protected, owner-prepared binding for this thread and role."""
@@ -25,24 +70,45 @@ def read_legacy_windows(identity, requested_path, *, core):
         "legacy-" + identity.profile + "-binding.dpapi")
     core._guard_path(binding_path)
     protected = core.windows_dpapi.read_file(binding_path, limit=16384, error=core.RoutineError)
-    record = json.loads(core._dpapi(protected, protect=False), object_pairs_hook=core._unique_fields)
-    expected = asdict(identity)
-    if (type(record) is not dict or set(record) != {"version", "identity", "path", "sha256"}
-            or type(record["version"]) is not int or record["version"] != 1
-            or type(record["identity"]) is not dict or record["identity"] != expected
-            or core._document_hash(record["identity"]) != core._document_hash(expected)
-            or type(record["path"]) is not str or not core._hex_id(record["sha256"], 64)):
-        raise core.RoutineError("legacy source binding mismatch")
-    path = Path(record["path"])
-    if (not path.is_absolute() or ".." in path.parts or
-            (requested_path is not None and os.path.normcase(os.path.normpath(str(requested_path))) !=
-             os.path.normcase(os.path.normpath(str(path))))):
-        raise core.RoutineError("legacy source path mismatch")
+    path, digest = parse_legacy_binding(core._dpapi(protected, protect=False), identity,
+                                        requested_path, core=core)
     core._guard_path(path)
     data = core.windows_dpapi.read_file(path, limit=4096, error=core.RoutineError)
-    if hashlib.sha256(data).hexdigest() != record["sha256"]:
+    if hashlib.sha256(data).hexdigest() != digest:
         raise core.RoutineError("legacy source protected bytes changed")
     return core._dpapi(data, protect=False)
+
+
+def read_linux_source(slot, *, core):
+    """Read exactly one source slot, recognizing either its existing format or v1."""
+    data = core.linux_credentials.read(slot._path)
+    if not data or len(data) > 4096:
+        raise core.RoutineError("protected credential is invalid")
+    record = json.loads(data, object_pairs_hook=core._unique_fields)
+    if not slot._require_legacy_binding and type(record) is dict and set(record) == {"account", "secret"}:
+        if record["account"] != slot._account or type(record["secret"]) is not str:
+            raise core.RoutineError("protected credential binding mismatch")
+        return record["secret"].encode("ascii")
+    canonical = core.linux_credentials.root() / slot._identity.thread_id / (slot._account + ".json")
+    if slot._path != canonical or core.handoff._current_thread_id() != slot._identity.thread_id:
+        raise core.RoutineError("legacy source binding location mismatch")
+    path, digest = parse_legacy_binding(data, slot._identity, None, core=core)
+    if path == canonical:
+        raise core.RoutineError("legacy source cannot point to its own binding")
+    protected = core.linux_credentials.read(path)
+    if not protected or len(protected) > 4096 or hashlib.sha256(protected).hexdigest() != digest:
+        raise core.RoutineError("legacy source protected bytes changed")
+    target = json.loads(protected, object_pairs_hook=core._unique_fields)
+    if (type(target) is not dict or set(target) != {"account", "secret"}
+            or target["account"] != slot._account or type(target["secret"]) is not str):
+        raise core.RoutineError("legacy source credential binding mismatch")
+    return target["secret"].encode("ascii")
+
+
+def read_source(slot, *, core):
+    if core.sys.platform.startswith("linux"):
+        return read_linux_source(slot, core=core)
+    return read_legacy_windows(slot._identity, slot._path, core=core)
 
 
 def primary_pregrant_path(binding, core):
