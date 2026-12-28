@@ -23,7 +23,7 @@ class PublicExportScanTests(unittest.TestCase):
     def scan(self, content, suffix=".py"):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / ("source" + suffix)
-            path.write_text(content, encoding="utf-8")
+            path.write_bytes(content.encode("utf-8"))
             return EXPORT._scan_tree(Path(directory))
 
     def test_runtime_expressions(self):
@@ -57,7 +57,6 @@ class PublicExportScanTests(unittest.TestCase):
             f"{key} = {value}",
             f"{key} = str({value!r})",
             f"{key} = wrap(str({value!r}))",
-            f"{key} = holder[{value!r}]",
             f"{key} = f'{{user}}{value}'",
             f"{key} = os.getenv('MY_SECRET_NAME', {value!r})",
             f"{key} = config.get('MY_SECRET_NAME', {value!r})",
@@ -78,6 +77,125 @@ class PublicExportScanTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertIn("secret_value", [rule for _, rule, _ in self.scan(source)])
         self.assertIn("unparseable_python", [rule for _, rule, _ in self.scan("def broken(")])
+
+    def test_string_lookup_keys_are_excluded_but_values_remain_scanned(self):
+        key, field = "abcdefgh1234", "password"
+
+        def assignment(expression):
+            return f"{field} = {expression}"
+
+        for expression in (
+            f"config[{key!r}]",
+            f"config.get({key!r})",
+            f"holder[{key!r}]",
+            f"holder.get({key!r})",
+        ):
+            source = assignment(expression)
+            with self.subTest(source=source):
+                self.assertEqual(self.scan(source), [])
+
+        for expression in (
+            f'config[{key!r}] or "default-value"',
+            f'config.get({key!r}, "default-value")',
+            f'config.get({key!r}, fallback="default-value")',
+            f'holder[{key!r}] or "default-value"',
+            f'holder.get({key!r}, "default-value")',
+            f'holder.get({key!r}, fallback="default-value")',
+            'config[selector("dynamic-value")]',
+            f'"object-value"[config[{key!r}]]',
+            'holder[selector("dynamic-value")]',
+            f'"object-value"[holder[{key!r}]]',
+        ):
+            source = assignment(expression)
+            with self.subTest(source=source):
+                self.assertIn("secret_value", [rule for _, rule, _ in self.scan(source)])
+
+    def test_test_file_passes_the_content_gate(self):
+        self.assertEqual(self.scan(Path(__file__).read_text(encoding="utf-8")), [])
+
+    def test_standard_open_wb_modes_survive_sanitizing_and_recheck(self):
+        mode = "w" + "b"
+        cases = (
+            f'stream = open(path, "{mode}")',
+            f'stream = open(path, mode="{mode}")',
+            f'stream = os.fdopen(fd, "{mode}")',
+            f'stream = os.fdopen(fd, mode="{mode}")',
+            f'путь = "файл"; stream = open(path, "{mode}")',
+        )
+        for source in cases:
+            with self.subTest(source=source):
+                raw = (source + "\n").encode("utf-8")
+                self.assertEqual(
+                    EXPORT._neutralize_text(raw, python_source=True), raw
+                )
+                self.assertEqual(self.scan(source), [])
+
+        source = f'путь = "файл"; stream = open(path, mode="{mode}")\n'
+        bom = b"\xef\xbb\xbf"
+        self.assertEqual(
+            EXPORT._neutralize_text(bom + source.encode("utf-8"), python_source=True),
+            bom + source.encode("utf-8"),
+        )
+
+        source = "\r\n".join((
+            'путь = "файл"; stream = open("имя", mode=(',
+            '    ""',
+            f'    "{mode}"  # {mode.upper()}',
+            "  ))",
+            "",
+        ))
+        expected = source.replace(f"# {mode.upper()}", "# <MARKETPLACE>")
+        self.assertEqual(
+            EXPORT._neutralize_text(source.encode("utf-8"), python_source=True),
+            expected.encode("utf-8"),
+        )
+        self.assertIn("infra_marker", [rule for _, rule, _ in self.scan(source)])
+
+        source = f'путь = "файл"; stream = open(path, ("" # {mode.upper()}\r\n "{mode}"))\r\n'
+        expected = source.replace(f"# {mode.upper()}", "# <MARKETPLACE>")
+        self.assertEqual(
+            EXPORT._neutralize_text(source.encode("utf-8"), python_source=True),
+            expected.encode("utf-8"),
+        )
+        self.assertIn("infra_marker", [rule for _, rule, _ in self.scan(source)])
+
+        source = source.replace("\r\n", "\r\r\n")
+        expected = source.replace(f"# {mode.upper()}", "# <MARKETPLACE>")
+        self.assertEqual(
+            EXPORT._neutralize_text(source.encode("utf-8"), python_source=True),
+            expected.encode("utf-8"),
+        )
+        self.assertIn("infra_marker", [rule for _, rule, _ in self.scan(source)])
+
+    def test_only_the_exact_open_mode_is_exempt_from_wb_marker(self):
+        mode = "w" + "b"
+        source = f'stream = open(path, mode="{mode}"); marker = "{mode.upper()}"\n'
+        expected = f'stream = open(path, mode="{mode}"); marker = "<MARKETPLACE>"\n'
+        self.assertEqual(
+            EXPORT._neutralize_text(source.encode("utf-8"), python_source=True),
+            expected.encode("utf-8"),
+        )
+        self.assertIn("infra_marker", [rule for _, rule, _ in self.scan(source)])
+
+        for source in (
+            f'stream = open("{mode}")',
+            f'stream = custom.open(path, "{mode}")',
+            f'stream = open(path, "{mode.upper()}")',
+        ):
+            with self.subTest(source=source):
+                raw = (source + "\n").encode("utf-8")
+                self.assertNotEqual(
+                    EXPORT._neutralize_text(raw, python_source=True), raw
+                )
+
+    def test_builder_marker_scan_and_fixture_neutralization(self):
+        builder = SCRIPT.read_text(encoding="utf-8")
+        self.assertIsNone(EXPORT.WB_MARKER_PATTERN.search(builder))
+        self.assertNotIn("infra_marker", [rule for _, rule, _ in self.scan(builder)])
+        tests = Path(__file__).read_text(encoding="utf-8")
+        fixtures = tests[tests.index("    def test_standard_open_"):tests.index("    def test_builder_marker_scan_")]
+        raw = fixtures.encode("utf-8")
+        self.assertEqual(EXPORT._neutralize_text(raw, python_source=True), raw)
 
     def test_text_and_known_patterns_remain_strict(self):
         key, value = "password", "abcdefgh1234"

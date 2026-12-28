@@ -155,6 +155,23 @@ class ReviewerDeltaTests(unittest.TestCase):
                 ])
                 self.ledger.write_bytes(original)
 
+    def test_xhigh_matching_profile_cannot_use_automatic_delta(self):
+        self.data['reviewer_profile'] = 'cux_v3_astra_xhigh_release_review'
+        self.reserve_primary(1)
+        self.data['reviewer_rotation_continuity'] = {
+            'stage_id': self.data['stage_id'], 'reviewer_profile': self.data['reviewer_profile'],
+            'previous_reviewer_id': 'old', 'successor_reviewer_id': 'new',
+            'previous_parent_id': 'parent-old', 'successor_parent_id': 'parent-new',
+            'reason': 'notLoaded', 'used': 1, 'budget': 20, 'modelsteps': 1,
+            'ledger': {'path': self.ledger.name, 'sha256_before': p.digest(self.ledger)},
+        }
+        self.assertEqual(p.reserve_read(self.save(), self.ledger), 2)
+        self.configure_delta(previous_reads=2, prepare_primary=False)
+        before = self.ledger.read_bytes()
+        with self.assertRaisesRegex(p.PacketError, 'same Astra High stage'):
+            p.reserve_read(self.save(), self.ledger)
+        self.assertEqual(self.ledger.read_bytes(), before)
+
     def test_primary_reads_reject_revision_or_candidate_change_without_delta(self):
         self.reserve_primary(7)
 
@@ -327,6 +344,20 @@ class ReviewerDeltaTests(unittest.TestCase):
         self.assertEqual(p.reserve_read(self.save(), self.ledger), 22)
         state = json.loads(self.ledger.read_text(encoding='utf-8'))
         self.assertEqual((state['reads'], state['read_budget']), (22, 22))
+
+    def test_new_full_budget_delta_allows_only_two_addressed_reads(self):
+        self.data['read_budget'] = 30
+        for expected in range(1, 31):
+            self.assertEqual(p.reserve_read(self.save(), self.ledger), expected)
+        targets, _ = self.configure_delta(previous_reads=30, prepare_primary=False)
+        self.data['reviewer_delta']['previous_cap'] = 30
+        self.assertEqual(p.reserve_read(self.save(), self.ledger), 31)
+        self.data['reviewer_delivery'].update(path=targets[1]['path'], sha256=targets[1]['sha256'])
+        self.assertEqual(p.reserve_read(self.save(), self.ledger), 32)
+        before = self.ledger.read_bytes()
+        with self.assertRaises(p.PacketError):
+            p.reserve_read(self.save(), self.ledger)
+        self.assertEqual(self.ledger.read_bytes(), before)
 
     def test_active_delta_requires_same_authorization_after_first_addressed_read(self):
         targets, _ = self.configure_delta(previous_reads=18)
@@ -528,12 +559,12 @@ class ReviewerDeltaTests(unittest.TestCase):
     def test_oversized_target_is_rejected_before_delivery_read(self):
         targets, _ = self.configure_delta(previous_reads=2, read_count=1)
         oversized = self.root / targets[0]['path']
-        oversized.write_bytes(b'x' * 32769)
+        oversized.write_bytes(b'x' * 18433)
         new_hash = p.digest(oversized)
         self.data['reviewer_delta']['allowed_reads'][0]['sha256'] = new_hash
         self.data['reviewer_delivery']['sha256'] = new_hash
         self.data['evidence'][-1]['sha256'] = new_hash
-        with self.assertRaisesRegex(p.PacketError, 'exceeds 32 KiB'):
+        with self.assertRaisesRegex(p.PacketError, 'exceeds 18 KiB'):
             self.save()
         self.assertEqual(json.loads(self.ledger.read_text(encoding='utf-8'))['reads'], 2)
 

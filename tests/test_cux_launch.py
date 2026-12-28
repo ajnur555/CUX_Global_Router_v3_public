@@ -122,9 +122,11 @@ class LaunchTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_exhausted_ledger_blocks_before_process(self):
-        with patch.object(launch, 'validate_packet', return_value={'role': 'reviewer'}), patch.object(launch, 'bind_request'), patch.object(launch, 'reserve_read', side_effect=PacketError('missing_context_request')), patch.object(launch, 'run_request') as run:
-            with self.assertRaises(PacketError):
+        packet = {'role': 'reviewer'}
+        with patch.object(launch, 'validate_packet', return_value=packet), patch.object(launch, 'bind_request'), patch.object(launch, '_preflight_transient_paths'), patch.object(launch, 'reserve_read', side_effect=PacketError('missing_context_request')) as reserve, patch.object(launch, 'run_request') as run:
+            with self.assertRaisesRegex(PacketError, 'missing_context_request'):
                 launch.launch({'role': 'reviewer', 'packet': 'packet', 'ledger': 'ledger'})
+            reserve.assert_called_once_with(packet, 'ledger')
             run.assert_not_called()
 
     def test_publisher_additional_read_reserves_persistent_ledger(self):
@@ -332,6 +334,147 @@ class LaunchTests(unittest.TestCase):
                             launch.validate_agent_profile(name, model, effort)
 
 
+class ZoneBindingLaunchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name).resolve()
+        self.root = base / 'project'
+        self.worktree = self.root / 'worktree'
+        self.worktree.mkdir(parents=True)
+        self.codex_home = base / 'codex-home'
+        (self.codex_home / 'sessions').mkdir(parents=True)
+        self.card_path = base / 'card.json'
+        self.checkpoint = base / 'CHECKPOINT.md'
+        self.card_path.write_text(json.dumps({
+            'id': 'task-1', 'module': 'alpha', 'stream': 'B', 'status': 'WIP',
+            'updated_at': '2026-01-01T00:00:00Z', 'approval_ref': '',
+            'extra_allowed_paths': [],
+        }), encoding='utf-8')
+        self.checkpoint.write_text('task checkpoint', encoding='utf-8')
+        (self.worktree / 'cux-zones.json').write_text(json.dumps({
+            'mode': 'enforce', 'zones': {
+                'alpha': {'clean_zone': ['alpha/**'], 'legacy_freeze': []},
+            },
+        }), encoding='utf-8')
+        self.assignment = {
+            'project_id': 'project-1', 'owner_id': 'owner-1', 'root': str(self.root),
+            'worktree': str(self.worktree), 'card_path': str(self.card_path),
+            'role': 'worker', 'checkpoint': str(self.checkpoint),
+            'approval_confirmed': False, 'legacy_confirmed': False,
+        }
+
+    def _write_session_meta(self, current_id, *, session_id=None, agent_role=None,
+                            payload_id=None, thread_source=None):
+        session_id = session_id or current_id
+        payload = {'id': payload_id or current_id, 'session_id': session_id}
+        if agent_role is None:
+            payload.update(thread_source=thread_source or 'agent_created_thread', source='vscode')
+        else:
+            payload.update(
+                thread_source=thread_source or 'subagent', agent_role=agent_role,
+                source={'subagent': {'thread_spawn': {
+                    'parent_thread_id': session_id, 'depth': 1, 'agent_role': agent_role,
+                }}},
+            )
+        path = self.codex_home / 'sessions' / ('rollout-test-' + current_id + '.jsonl')
+        path.write_text(json.dumps({'type': 'session_meta', 'payload': payload}) + '\n', encoding='utf-8')
+        return path
+
+    def _runtime(self, current_id):
+        return patch.dict(os.environ, {
+            'CODEX_HOME': str(self.codex_home), 'CODEX_THREAD_ID': current_id,
+        })
+
+    def test_subagent_identity_and_real_binding_create_then_refresh(self):
+        root_id = '00000000-0000-0000-0000-000000000101'
+        agent_id = '00000000-0000-0000-0000-000000000102'
+        profile = 'cux_v3_luna_max_code_worker'
+        self._write_session_meta(agent_id, session_id=root_id, agent_role=profile)
+        request = {'zone_assignment': dict(self.assignment), 'profile': profile}
+        binding_path = (self.codex_home / 'cux-zone-bindings' /
+                        (root_id.encode().hex() + '-' + agent_id.encode().hex() + '.json'))
+        with self._runtime(agent_id), patch.object(Path, 'cwd', return_value=self.worktree), \
+                patch.object(launch, 'run_request', return_value={'status': 'completed'}), \
+                patch.object(launch, 'attach_rotation', side_effect=lambda result, request: result):
+            self.assertEqual(launch.launch(request)['status'], 'completed')
+            created = json.loads(binding_path.read_text(encoding='utf-8'))
+            self.assertEqual((created['session_id'], created['agent_id'], created['role']),
+                             (root_id, agent_id, 'worker'))
+            request['zone_assignment']['legacy_confirmed'] = True
+            self.assertEqual(launch.launch(request)['status'], 'completed')
+            refreshed = json.loads(binding_path.read_text(encoding='utf-8'))
+        self.assertTrue(refreshed['legacy_confirmed'])
+        self.assertEqual(refreshed['role'], 'worker')
+
+    def test_main_solo_identity_comes_from_current_session_meta(self):
+        session_id = '00000000-0000-0000-0000-000000000103'
+        self._write_session_meta(session_id)
+        assignment = dict(self.assignment, role='architect')
+        request = {'zone_assignment': assignment, 'caller_role': 'architect'}
+        binding_path = (self.codex_home / 'cux-zone-bindings' /
+                        (session_id.encode().hex() + '-main.json'))
+        with self._runtime(session_id), patch.object(Path, 'cwd', return_value=self.worktree), \
+                patch.object(launch, 'run_request', return_value={'status': 'completed'}), \
+                patch.object(launch, 'attach_rotation', side_effect=lambda result, request: result):
+            self.assertEqual(launch.launch(request)['status'], 'completed')
+        record = json.loads(binding_path.read_text(encoding='utf-8'))
+        self.assertEqual((record['session_id'], record['agent_id'], record['role']),
+                         (session_id, None, 'architect'))
+
+    def test_session_meta_identity_mismatch_blocks_before_runner(self):
+        current_id = '00000000-0000-0000-0000-000000000104'
+        self._write_session_meta(current_id, payload_id='00000000-0000-0000-0000-000000000105')
+        with self._runtime(current_id), patch.object(Path, 'cwd', return_value=self.worktree), \
+                patch.object(launch, 'run_request') as run:
+            with self.assertRaisesRegex(launch.RequestError, 'runtime identity does not match'):
+                launch.launch({'zone_assignment': self.assignment})
+        run.assert_not_called()
+
+    def test_role_and_environment_profile_substitution_block_assigned_launch(self):
+        agent_id = '00000000-0000-0000-0000-000000000106'
+        profile = 'cux_v3_luna_max_code_worker'
+        self._write_session_meta(agent_id, session_id='00000000-0000-0000-0000-000000000107',
+                                 agent_role=profile)
+        with self._runtime(agent_id), patch.object(Path, 'cwd', return_value=self.worktree), \
+                patch.object(launch, 'run_request') as run:
+            with self.assertRaisesRegex(launch.RequestError, 'role does not match'):
+                launch.launch({'zone_assignment': dict(self.assignment, role='designer')})
+            with self.assertRaisesRegex(launch.RequestError, 'override runtime identity or profile'):
+                launch.launch({'zone_assignment': self.assignment, 'env': {'CODEX_THREAD_ID': 'fake'}})
+        run.assert_not_called()
+
+    def test_missing_assignment_keeps_ordinary_launch_and_assignment_cannot_supply_identity(self):
+        with patch.object(launch, '_session_meta_for_runtime') as identity, \
+                patch.object(launch.subprocess, 'run') as cli, \
+                patch.object(launch, 'run_request', return_value={'status': 'completed'}), \
+                patch.object(launch, 'attach_rotation', side_effect=lambda result, request: result):
+            self.assertEqual(launch.launch({'argv': ['ordinary']})['status'], 'completed')
+        identity.assert_not_called()
+        cli.assert_not_called()
+        invalid = dict(self.assignment, session_id='caller-supplied', agent_id='caller-supplied')
+        with patch.object(launch, 'run_request') as run:
+            with self.assertRaisesRegex(launch.RequestError, 'only the approved card fields'):
+                launch.launch({'zone_assignment': invalid})
+        run.assert_not_called()
+
+    def test_bad_assigned_identity_blocks_before_reviewer_budget_reservation(self):
+        agent_id = '00000000-0000-0000-0000-000000000108'
+        root_id = '00000000-0000-0000-0000-000000000109'
+        profile = 'cux_v3_astra_high_release_review'
+        self._write_session_meta(agent_id, session_id=root_id, agent_role=profile)
+        assignment = dict(self.assignment, role='worker')
+        with self._runtime(agent_id), patch.object(Path, 'cwd', return_value=self.worktree), \
+                patch.object(launch, 'validate_packet', return_value={'role': 'reviewer'}), \
+                patch.object(launch, 'bind_request'), patch.object(launch, '_preflight_transient_paths'), \
+                patch.object(launch, 'reserve_read') as reserve, patch.object(launch, 'run_request') as run:
+            with self.assertRaisesRegex(launch.RequestError, 'role does not match'):
+                launch.launch({'role': 'reviewer', 'packet': 'packet', 'ledger': 'ledger',
+                               'zone_assignment': assignment})
+        reserve.assert_not_called()
+        run.assert_not_called()
+
+
 class LaunchTelemetryTests(unittest.TestCase):
     def test_python_launch_records_specific_refusal_once(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -403,14 +546,14 @@ class RouteTests(unittest.TestCase):
     def test_audit_and_publication_routes(self):
         for model, ordinary, budget, publisher in (
                 ('gpt-6.2-sol', 'cux_v3_sol_high_coordinator', 12, 'cux_v3_sol_max_release_worker'),
-                ('gpt-6.3-astra', 'cux_v3_astra_high_release_review', 20, 'cux_v3_astra_max_release_worker')):
+                ('gpt-6.3-astra', 'cux_v3_astra_high_release_review', 30, 'cux_v3_astra_max_release_worker')):
             with self.subTest(model=model):
                 result = self.route(model, task='review', audit_kind='ordinary')
                 self.assertEqual((result['profile'], result['read_budget']), (ordinary, budget))
                 for kind in ('architectural', 'security'):
                     result = self.route(model, task='review', audit_kind=kind)
                     self.assertEqual((result['profile'], result['read_budget']),
-                                     ('cux_v3_astra_high_release_review', 20))
+                                     ('cux_v3_astra_high_release_review', 30))
                     with self.assertRaises(launch.RequestError):
                         self.route(model, task='review', audit_kind=kind, complexity='xhigh')
                     result = self.route(model, task='review', audit_kind=kind, complexity='xhigh',

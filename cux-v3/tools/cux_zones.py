@@ -269,6 +269,43 @@ def in_zone(path, patterns):
     return any(matches(path, p) for p in patterns)
 
 
+def zone_path_owners(zones, path):
+    """Return every matching zone and kind, using the canonical glob rules."""
+    path_parts(path)
+    return [(name, kind) for name, zone in zones.items()
+            for kind in ("clean_zone", "legacy_freeze")
+            if in_zone(path, zone[kind])]
+
+
+def authorize_zone_paths(zones, card, paths):
+    """Check path ownership, streams and referenced approval for each target."""
+    module, stream = card.get("module"), card.get("stream")
+    extra = card.get("extra_allowed_paths", [])
+    if not isinstance(extra, list):
+        raise ValueError("extra_allowed_paths must be a list")
+    for path in extra:
+        path_parts(path)
+    approved = isinstance(card.get("approval_ref"), str) and bool(card["approval_ref"].strip())
+    issues = []
+    for path in sorted(set(paths)):
+        owned = zone_path_owners(zones, path)
+        if not owned:
+            issues.append(("UNMAPPED_PATH", path))
+            continue
+        if len(owned) != 1:
+            issues.append(("AMBIGUOUS_ZONE", path))
+            continue
+        owner, kind = owned[0]
+        zone = zones[owner]
+        if owner != module and path not in extra:
+            issues.append(("ZONE_BOUNDARY", path))
+        if "streams" in zone and stream not in zone["streams"]:
+            issues.append(("ZONE_BOUNDARY", f"stream is not allowed for {owner}"))
+        if zone.get("requires_extra_approval") and not approved:
+            issues.append(("ZONE_BOUNDARY", f"{owner} requires approval_ref"))
+    return issues
+
+
 def text_lines(data):
     """Count UTF-8 text lines using the same convention as Tangle reports."""
     if data is None or b"\0" in data:
@@ -455,8 +492,7 @@ def check_zones(card, stage, before, after, files, graph, cycles=None):
     if name in changed and card.get("allow_zones_edit") is not True:
         report("ZONES_FILE_PROTECTED", name)
     def owners(path, policy_zones=zones):
-        return [(n, kind) for n, z in policy_zones.items() for kind in ("clean_zone", "legacy_freeze")
-                if in_zone(path, z[kind])]
+        return zone_path_owners(policy_zones, path)
 
     coverage_issues = set()
     map_repair = (card.get("allow_zones_edit") is True and name in changed
@@ -500,20 +536,9 @@ def check_zones(card, stage, before, after, files, graph, cycles=None):
         scope["protected_map_loc"] = {"base": text_lines(before.get(name)),
                                       "target": text_lines(after.get(name)),
                                       "structural_checks": protected_map_edit}
-    touched_owners = set()
-    for path in sorted(changed):
-        if path == name:
-            continue
-        owned = owners(path)
-        touched_owners.update(n for n, _ in owned)
-        if len(owned) == 1 and owned[0][0] != module and path not in extra:
-            report("ZONE_BOUNDARY", path)
-    for owner in sorted(touched_owners - {module} if isinstance(module, str) else touched_owners):
-        owned = zones[owner]
-        if "streams" in owned and card.get("stream") not in owned["streams"]:
-            report("ZONE_BOUNDARY", f"stream is not allowed for {owner}")
-        if owned.get("requires_extra_approval") and not approved:
-            report("ZONE_BOUNDARY", f"{owner} requires approval_ref")
+    for code, message in authorize_zone_paths(zones, card, changed - {name}):
+        if code == "ZONE_BOUNDARY" and not any(i["code"] == code and i["message"] == message for i in issues):
+            report(code, message)
     for file in files:
         old_path, new_path = file["old"], file["new"]
         old_data, new_data = before.get(old_path), after.get(new_path)

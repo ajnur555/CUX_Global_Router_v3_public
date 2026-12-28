@@ -28,9 +28,31 @@ class PacketError(ValueError):
 
 _ROTATION_REVIEWER_STEP_CAPS = {
     'cux_v3_astra_high_release_review': 40,
+    'cux_v3_astra_xhigh_release_review': 40,
     'cux_v3_sol_high_coordinator': 30,
     'cux_v3_sol_high_worker': 30,
 }
+
+_ASTRA_REVIEWERS = ('cux_v3_astra_high_release_review', 'cux_v3_astra_xhigh_release_review')
+_MAX_REVIEW_BYTES = 18432
+
+
+def reviewer_default_cap(profile):
+    if profile in _ASTRA_REVIEWERS:
+        return 30
+    if profile in ('cux_v3_sol_high_coordinator', 'cux_v3_sol_xhigh_coordinator',
+                   'cux_v3_sol_high_worker'):
+        return 12
+    return 20
+
+
+def reviewer_extension_transition(previous, budget, extension, truncation):
+    if not isinstance(extension, dict):
+        return False
+    base = extension.get('previous_cap')
+    return (base in (20, 30) and
+            ((previous == base and budget == base + 1 and truncation is None) or
+             (previous in (base, base + 1) and budget == base + 2 and truncation is not None)))
 
 
 def _is_windows():
@@ -74,7 +96,7 @@ def validate_reviewer_delta(packet, directory=None, verify_sources=False):
         raise PacketError('reviewer revision delta requires an audit finding or ARCH_REJECTED')
     if not isinstance(delta.get('basis_ref'), str) or not delta['basis_ref'].strip():
         raise PacketError('reviewer revision delta missing basis_ref')
-    if (type(delta.get('previous_cap')) is not int or not 1 <= delta['previous_cap'] <= 20 or
+    if (type(delta.get('previous_cap')) is not int or not 1 <= delta['previous_cap'] <= reviewer_default_cap(packet.get('reviewer_profile')) or
             type(delta.get('previous_reads')) is not int or not 1 <= delta['previous_reads'] <= delta['previous_cap'] or
             not isinstance(delta.get('previous_revision'), str) or not delta['previous_revision'].strip() or
             delta['previous_revision'] == packet.get('revision')):
@@ -146,9 +168,9 @@ def validate_reviewer_delta(packet, directory=None, verify_sources=False):
             actual = (directory / rel).resolve(strict=True)
             if not actual.is_relative_to(directory) or not actual.is_file():
                 raise PacketError(label + ' path escapes packet directory')
-            if max_bytes is not None and actual.stat().st_size > max_bytes:
-                raise PacketError(label + ' exceeds 32 KiB')
             data = actual.read_bytes()
+            if max_bytes is not None and len(data) > max_bytes:
+                raise PacketError(label + ' exceeds 18 KiB')
         except PacketError:
             raise
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
@@ -177,7 +199,7 @@ def validate_reviewer_delta(packet, directory=None, verify_sources=False):
             isinstance(item.get('quote'), str) and item['quote'].strip() for item in findings)):
         raise PacketError('reviewer revision delta basis_ref must name a report finding')
     for item in allowed:
-        read_bound_file(item['path'], item['sha256'], 'reviewer revision delta target', max_bytes=32768)
+        read_bound_file(item['path'], item['sha256'], 'reviewer revision delta target', max_bytes=_MAX_REVIEW_BYTES)
     if verify_sources:
         try:
             root = Path(packet['source_root']).resolve(strict=True)
@@ -197,9 +219,7 @@ def validate_reviewer_delta(packet, directory=None, verify_sources=False):
 
 def reviewer_budget(packet):
     """Validate the normal reviewer cap and bounded reviewer continuations."""
-    sol_profiles = ('cux_v3_sol_high_coordinator', 'cux_v3_sol_xhigh_coordinator',
-                    'cux_v3_sol_high_worker')
-    default_cap = 12 if packet.get('reviewer_profile') in sol_profiles else 20
+    default_cap = reviewer_default_cap(packet.get('reviewer_profile'))
     budget = packet.get('read_budget', default_cap)
     extension = packet.get('read_budget_extension')
     truncation = packet.get('read_budget_truncation_extension')
@@ -213,23 +233,24 @@ def reviewer_budget(packet):
         return delta_budget, delta
     if extension is None:
         if truncation is not None:
-            raise PacketError('truncation extension requires the previous 20-to-21 extension')
+            raise PacketError('truncation extension requires the preceding extension')
         if type(budget) is not int or not 1 <= budget <= default_cap:
             raise PacketError(f'review read budget must be 1..{default_cap} without an extension')
         return budget, None
-    if packet.get('role') != 'reviewer' or type(budget) is not int or budget != (22 if truncation is not None else 21):
-        raise PacketError('extension permits only reviewer read 21 or the bounded truncation read 22')
     if not isinstance(extension, dict):
         raise PacketError('invalid read budget extension')
-    if packet.get('reviewer_profile') not in (
-            'cux_v3_astra_high_release_review', 'cux_v3_astra_xhigh_release_review'):
+    base = extension.get('previous_cap')
+    if (packet.get('role') != 'reviewer' or type(base) is not int or base not in (20, 30) or
+            type(budget) is not int or budget != base + (2 if truncation is not None else 1)):
+        raise PacketError('extension permits one read and one separate bounded truncation read')
+    if packet.get('reviewer_profile') not in _ASTRA_REVIEWERS:
         raise PacketError('extension requires an Astra High/XHigh reviewer contract')
     for key in ('stage_id', 'revision', 'environment_digest', 'conditions_digest', 'reviewer_profile'):
         if extension.get(key) != packet.get(key) or not packet.get(key):
             raise PacketError('extension binding mismatch: ' + key)
-    for key, value in (('previous_cap', 20), ('used_preserved', 20), ('new_total_cap', 21)):
+    for key, value in (('previous_cap', base), ('used_preserved', base), ('new_total_cap', base + 1)):
         if type(extension.get(key)) is not int or extension[key] != value:
-            raise PacketError('extension must preserve 20 reads and permit exactly one more')
+            raise PacketError('extension must preserve the prior cap and permit exactly one more')
     approval = extension.get('human_approval')
     if not isinstance(approval, dict) or approval.get('role') != 'reviewer':
         raise PacketError('extension requires direct human reviewer authority')
@@ -299,9 +320,7 @@ def validate_reviewer_rotation_continuity(packet, budget):
     extension = packet.get('read_budget_extension')
     truncation = packet.get('read_budget_truncation_extension')
     same_budget = continuity['budget'] == budget
-    extended_budget = (continuity['budget'] == 20 and budget == 21 and extension is not None and truncation is None) or (
-        continuity['budget'] == 20 and budget == 22 and extension is not None and truncation is not None) or (
-        continuity['budget'] == 21 and budget == 22 and extension is not None and truncation is not None)
+    extended_budget = reviewer_extension_transition(continuity['budget'], budget, extension, truncation)
     delta_budget = (isinstance(delta, dict) and continuity['budget'] == delta.get('previous_cap') and
                     budget == delta.get('previous_reads', -1) + len(delta.get('allowed_reads', [])) and
                     type(continuity.get('used')) is int and type(delta.get('previous_reads')) is int and
@@ -321,9 +340,10 @@ def validate_truncation_extension(packet, previous, extension):
             raise PacketError('truncation binding mismatch: ' + key)
     if 'reviewer_identity' in previous and previous['reviewer_identity'] != packet['previous_reviewer_identity']:
         raise PacketError('truncation must retain the previous reviewer identity')
-    for key, value in (('previous_cap', 21), ('used_preserved', 21), ('new_total_cap', 22)):
+    base = previous['previous_cap']
+    for key, value in (('previous_cap', base + 1), ('used_preserved', base + 1), ('new_total_cap', base + 2)):
         if type(extension.get(key)) is not int or extension[key] != value:
-            raise PacketError('truncation extension must preserve 21 reads and permit exactly one more')
+            raise PacketError('truncation extension must preserve the preceding read and permit exactly one more')
     approval = extension.get('human_approval')
     if not isinstance(approval, dict) or approval.get('role') != 'reviewer':
         raise PacketError('truncation extension requires separate direct human approval')
@@ -365,13 +385,13 @@ def validate_truncation_evidence(packet, directory):
             hashlib.sha256(target_bytes).hexdigest() != extension['allowed_read']['sha256'] or
             hashlib.sha256(proof_bytes).hexdigest() != extension['truncation_evidence']['sha256']):
         raise PacketError('truncation evidence or target hash mismatch')
-    if len(target_bytes) > 32768:
-        raise PacketError('truncation read exceeds 32 KiB')
+    if len(target_bytes) > _MAX_REVIEW_BYTES:
+        raise PacketError('truncation read exceeds 18 KiB')
     proof = json.loads(proof_bytes.decode('utf-8-sig'))
     if not isinstance(proof, dict) or proof.get('source_kind') not in ('tool_delivery', 'reviewer_final_report'):
         raise PacketError('truncation requires actual tool delivery or explicit reviewer final report')
-    if proof.get('truncated') is not True or type(proof.get('read_number')) is not int or proof['read_number'] != 21:
-        raise PacketError('truncation evidence must confirm read 21 was truncated')
+    if proof.get('truncated') is not True or type(proof.get('read_number')) is not int or proof['read_number'] != packet['read_budget_extension']['new_total_cap']:
+        raise PacketError('truncation evidence must confirm the preceding read was truncated')
     for key in ('source_ref', 'quote'):
         if not isinstance(proof.get(key), str) or not proof[key].strip():
             raise PacketError('truncation evidence missing ' + key)
@@ -486,8 +506,8 @@ def validate_packet(path):
         actual = (packet_path.parent / rel).resolve(strict=True)
         if rel.is_absolute() or not actual.is_relative_to(packet_path.parent) or not actual.is_file():
             raise PacketError('evidence escapes packet directory')
-        if role == 'reviewer' and entry.get('path') in delta_read_paths and actual.stat().st_size > 32768:
-            raise PacketError('reviewer revision delta target exceeds 32 KiB')
+        if role == 'reviewer' and entry.get('path') in delta_read_paths and actual.stat().st_size > _MAX_REVIEW_BYTES:
+            raise PacketError('reviewer revision delta target exceeds 18 KiB')
         if digest(actual) != entry.get('sha256') or not isinstance(entry.get('scope'), str) or not entry['scope'].strip():
             raise PacketError('evidence hash/scope mismatch')
     if role == 'reviewer':
@@ -548,7 +568,7 @@ def validate_reviewer_delivery(packet, directory, required=False):
     for extension_key in ('read_budget_extension', 'read_budget_truncation_extension'):
         extension = packet.get(extension_key)
         if extension is not None and extension['allowed_read'] != target:
-            # At read 22 the compact target supersedes the read 21 target.
+            # The compact target supersedes the preceding extension target.
             if extension_key == 'read_budget_extension' and packet.get('read_budget_truncation_extension') is not None:
                 continue
             raise PacketError('missing_context_request: delivery must match the allowed read')
@@ -568,15 +588,15 @@ def validate_reviewer_delivery(packet, directory, required=False):
     if rel.is_absolute() or not actual.is_relative_to(directory) or not actual.is_file():
         raise PacketError('missing_context_request: reviewer delivery escapes packet directory')
     try:
-        if actual.stat().st_size > 32768:
-            raise PacketError('missing_context_request: reviewer delivery exceeds 32 KiB')
         data = actual.read_bytes()
+        if len(data) > _MAX_REVIEW_BYTES:
+            raise PacketError('missing_context_request: reviewer delivery exceeds 18 KiB')
     except PacketError:
         raise
     except OSError as exc:
         raise PacketError('missing_context_request: reviewer delivery unavailable') from exc
     if hashlib.sha256(data).hexdigest() != target['sha256']:
-        raise PacketError('missing_context_request: reviewer delivery allowance size or hash mismatch (32 KiB maximum)')
+        raise PacketError('missing_context_request: reviewer delivery allowance size or hash mismatch (18 KiB maximum)')
     try:
         content = data.decode('utf-8-sig')
     except UnicodeError as exc:
@@ -651,8 +671,7 @@ def record_reviewer_stage_contract(packet, state, budget):
         if previous_budget != budget:
             extension = packet.get('read_budget_extension')
             truncation = packet.get('read_budget_truncation_extension')
-            allowed = ((previous_budget == 20 and budget == 21 and extension is not None and truncation is None) or
-                       (previous_budget == 21 and budget == 22 and extension is not None and truncation is not None))
+            allowed = reviewer_extension_transition(previous_budget, budget, extension, truncation)
             delta = packet.get('reviewer_delta')
             delta_allowed = (isinstance(delta, dict) and previous_budget == delta.get('previous_cap') and
                              budget == delta.get('previous_reads', -1) + len(delta.get('allowed_reads', [])) and
@@ -823,7 +842,7 @@ def record_reviewer_delta(packet, ledger, state, delta, budget, delivery):
 def reserve_read(packet, ledger_path):
     if packet['role'] not in ('reviewer', 'publisher'):
         raise PacketError('read budget is only for reviewer or publisher')
-    default_budget = 25 if packet['role'] == 'publisher' else 20
+    default_budget = 25 if packet['role'] == 'publisher' else reviewer_default_cap(packet.get('reviewer_profile'))
     budget = packet.get('read_budget', default_budget)
     extension = None
     if packet['role'] == 'reviewer':
@@ -882,10 +901,14 @@ def reserve_read(packet, ledger_path):
         os.close(fd)
         if continuity is not None and not ledger.is_file():
             raise PacketError('reviewer rotation continuity requires the existing stage ledger')
-        state = json.loads(ledger.read_text()) if ledger.exists() else {
+        ledger_exists = ledger.exists()
+        state = json.loads(ledger.read_text()) if ledger_exists else {
             'stage_id': packet['stage_id'], 'role': packet['role'], 'reads': 0}
         if state.get('stage_id') != packet['stage_id'] or type(state.get('reads')) is not int or state['reads'] < 0:
             raise PacketError('stage ledger mismatch')
+        if (ledger_exists and packet['role'] == 'reviewer' and 'read_budget' not in state and
+                budget > 20 and not (extension is not None and extension.get('previous_cap') == 20)):
+            raise PacketError('missing_context_request: legacy ledger has no established reviewer cap')
         # Existing reviewer ledgers predate the role field; accept them only as
         # reviewer state, never as publisher budget or a cross-role reset.
         ledger_role = state.get('role', 'reviewer')
@@ -894,7 +917,8 @@ def reserve_read(packet, ledger_path):
         state['role'] = packet['role']
         if extension is not None and delta is None:
             truncation = packet.get('read_budget_truncation_extension')
-            prior_reads = 21 if truncation is not None else 20
+            base = extension['previous_cap']
+            prior_reads = base + (1 if truncation is not None else 0)
             if state['reads'] != prior_reads:
                 raise PacketError(f'missing_context_request: extension requires exactly {prior_reads} prior reads; not PASS')
             binding = truncation['ledger'] if truncation is not None else extension['ledger']
@@ -903,22 +927,22 @@ def reserve_read(packet, ledger_path):
             if truncation is None:
                 state['read_budget_extension'] = {
                     'sha256': extension_hash(extension),
-                    'previous_reads': 20,
-                    'new_total_cap': 21,
+                    'previous_reads': base,
+                    'new_total_cap': base + 1,
                     'allowed_read': extension['allowed_read'],
                     'human_message_ref': extension['human_approval']['message_ref'],
                 }
             else:
                 prior = state.get('read_budget_extension')
                 if (not isinstance(prior, dict) or prior.get('sha256') != extension_hash(extension) or
-                        prior.get('new_total_cap') != 21 or prior.get('previous_reads') != 20 or
+                        prior.get('new_total_cap') != base + 1 or prior.get('previous_reads') != base or
                         prior.get('allowed_read') != extension['allowed_read'] or
                         prior.get('human_message_ref') != extension['human_approval']['message_ref']):
-                    raise PacketError('truncation requires preserved 20-to-21 ledger history')
+                    raise PacketError('truncation requires preserved extension ledger history')
                 if 'reported_by' in state and state['reported_by'] != packet['previous_reviewer_identity']:
                     raise PacketError('truncation reviewer does not match the previous ledger report')
                 state['read_budget_truncation_extension'] = {
-                    'sha256': extension_hash(truncation), 'previous_reads': 21, 'new_total_cap': 22,
+                    'sha256': extension_hash(truncation), 'previous_reads': base + 1, 'new_total_cap': base + 2,
                     'allowed_read': truncation['allowed_read'],
                     'human_message_ref': truncation['human_approval']['message_ref'],
                     'truncation_evidence': truncation['truncation_evidence'],

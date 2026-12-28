@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tomllib
 
@@ -20,28 +21,33 @@ if sys.flags.isolated:
         sys.path.insert(0, _tools_dir)
 
 from cux_artifacts import ArtifactPathError, validate_artifact_path
-from cux_packet import PacketError, reserve_read, validate_packet
+from cux_packet import PacketError, reserve_read, validate_packet, reviewer_default_cap
 from cux_runner import RequestError, attach_rotation, reuse_requested, run_request
 import cux_artifacts_telemetry as telemetry
 
 
-_SOLO_CALLER_ROLES = {'coordinator', 'architect', 'consultant', 'security_officer',
-                      'designer', 'lawyer', 'marketer', 'optimizer'}
+_SOLO_ROLE_ALIASES = json.loads((Path(__file__).resolve().parent.parent / 'registry.json').read_text(encoding='utf-8-sig'))['solo_role_aliases']
 _ROLE_ALIASES = {
-    'coordinator': 'coordinator', 'координатор': 'coordinator',
-    'architect': 'architect', 'архитектор': 'architect',
-    'consultant': 'consultant', 'консультант': 'consultant',
-    'designer': 'designer', 'дизайнер': 'designer',
-    'lawyer': 'lawyer', 'юрист': 'lawyer',
-    'marketer': 'marketer', 'маркетолог': 'marketer',
-    'optimizer': 'optimizer', 'оптимизация': 'optimizer',
-    'security_officer': 'security_officer', 'security-officer': 'security_officer',
-    'security officer': 'security_officer', 'security': 'security_officer', 'безопасность': 'security_officer',
+    **_SOLO_ROLE_ALIASES,
     'executor': 'executor', 'исполнитель': 'executor',
     'publisher': 'publisher', 'github': 'publisher',
 }
 _SUBAGENT_TASKS = {'code', 'review', 'dev_qa', 'safe_analysis', 'capability', 'publisher'}
 _LAUNCH_ROLE_TASKS = {'reviewer': 'review'}
+_ZONE_ASSIGNMENT_FIELDS = {'project_id', 'owner_id', 'root', 'worktree', 'card_path',
+                           'role', 'checkpoint', 'approval_confirmed', 'legacy_confirmed'}
+_RUNTIME_UUID = re.compile(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\Z')
+
+
+def canonical_caller_role(role):
+    if not isinstance(role, str):
+        return None
+    return _ROLE_ALIASES.get(role.strip().casefold())
+
+
+def is_solo_role(role):
+    """Use the same canonical role rule for routing and runtime guards."""
+    return isinstance(role, str) and role.strip().casefold() in _SOLO_ROLE_ALIASES
 
 
 def _is_windows():
@@ -65,10 +71,193 @@ def _check_subagent_caller(request, task, error_type):
         if role is None:
             raise error_type('subagent caller role must be executor or publisher')
         supplied.append((field, role))
-    if any(role in _SOLO_CALLER_ROLES for _, role in supplied):
+    if any(is_solo_role(role) for _, role in supplied):
         raise error_type('solo_role_subagents_forbidden')
     if len({role for _, role in supplied}) > 1:
         raise error_type('conflicting caller_role and main_role')
+
+
+def _session_meta_for_runtime(environ=None):
+    """Resolve only the current native session_meta header, never its history."""
+    env = os.environ if environ is None else environ
+    current_id = env.get('CODEX_THREAD_ID')
+    if not isinstance(current_id, str) or not _RUNTIME_UUID.fullmatch(current_id):
+        raise RequestError('assigned launch requires the actual CODEX_THREAD_ID')
+    home_value = env.get('CODEX_HOME')
+    home = Path(home_value).expanduser() if isinstance(home_value, str) and home_value else Path.home() / '.codex'
+    if not home.is_absolute():
+        raise RequestError('assigned launch requires an absolute CODEX_HOME')
+    try:
+        home = home.resolve(strict=True)
+        sessions = (home / 'sessions').resolve(strict=True)
+        sessions.relative_to(home)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise RequestError('trusted current session metadata is unavailable') from exc
+    if not sessions.is_dir():
+        raise RequestError('trusted current session metadata is unavailable')
+    try:
+        candidates = [path for path in sessions.rglob('*.jsonl')
+                      if path.name.casefold().endswith(current_id.casefold() + '.jsonl')]
+    except OSError as exc:
+        raise RequestError('trusted current session metadata is unavailable') from exc
+    if len(candidates) != 1:
+        raise RequestError('trusted current session metadata is unavailable')
+    path = candidates[0]
+    try:
+        resolved = path.resolve(strict=True)
+        resolved.relative_to(sessions)
+        if path.is_symlink() or not resolved.is_file():
+            raise ValueError('unsafe session metadata path')
+        with resolved.open('rb') as stream:
+            raw = stream.readline(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            raise ValueError('session metadata header too large')
+        header = json.loads(raw.decode('utf-8'))
+    except (OSError, RuntimeError, ValueError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RequestError('trusted current session metadata is unreadable') from exc
+    if not isinstance(header, dict) or header.get('type') != 'session_meta':
+        raise RequestError('trusted current session metadata is invalid')
+    payload = header.get('payload')
+    if (not isinstance(payload, dict) or not isinstance(payload.get('id'), str)
+            or payload['id'].casefold() != current_id.casefold()):
+        raise RequestError('runtime identity does not match trusted session metadata')
+    session_id = payload.get('session_id')
+    if not isinstance(session_id, str) or not _RUNTIME_UUID.fullmatch(session_id):
+        raise RequestError('trusted session metadata has no valid root session id')
+    source = payload.get('source')
+    subagent = source.get('subagent') if isinstance(source, dict) else None
+    spawned = subagent.get('thread_spawn') if isinstance(subagent, dict) else None
+    is_subagent = payload.get('thread_source') == 'subagent'
+    if is_subagent:
+        agent_role = payload.get('agent_role')
+        parent_id = spawned.get('parent_thread_id') if isinstance(spawned, dict) else None
+        if (not isinstance(spawned, dict)
+                or not isinstance(parent_id, str) or not _RUNTIME_UUID.fullmatch(parent_id)
+                or parent_id.casefold() != session_id.casefold()
+                or type(spawned.get('depth')) is not int or spawned['depth'] != 1
+                or not isinstance(agent_role, str) or spawned.get('agent_role') != agent_role):
+            raise RequestError('trusted subagent metadata is incomplete or inconsistent')
+        return {'session_id': session_id, 'agent_id': payload['id'], 'agent_role': agent_role}
+    if spawned is not None or payload.get('agent_role') not in (None, '') or session_id.casefold() != current_id.casefold():
+        raise RequestError('trusted main session metadata is inconsistent')
+    return {'session_id': current_id, 'agent_id': None, 'agent_role': None}
+
+
+def _profile_names():
+    try:
+        registry_path = Path(__file__).resolve().parent.parent / 'registry.json'
+        profiles = json.loads(registry_path.read_text(encoding='utf-8-sig'))['profiles']
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RequestError('named agent profile registry unavailable') from exc
+    if not isinstance(profiles, dict):
+        raise RequestError('named agent profile registry invalid')
+    return set(profiles)
+
+
+def _canonical_zone_role(role):
+    if not isinstance(role, str):
+        return None
+    value = role.strip().casefold()
+    if value in _SOLO_ROLE_ALIASES:
+        return _SOLO_ROLE_ALIASES[value]
+    if value in ('worker', 'reviewer', 'publisher'):
+        return value
+    return None
+
+
+def _validate_zone_assignment_role(request, role, identity):
+    agent_role = identity['agent_role']
+    for field in ('profile', 'agent_profile', 'agent_role'):
+        if field in request:
+            supplied = request[field]
+            if field in ('profile', 'agent_profile') and isinstance(supplied, str) and supplied.endswith('.toml'):
+                supplied = supplied[:-5]
+            if agent_role is None or supplied != agent_role:
+                raise RequestError('request profile does not match the trusted session role')
+    env_overrides = request.get('env', {})
+    if 'env' in request and not isinstance(env_overrides, dict):
+        raise RequestError('assigned launch env must be an object')
+    spoofable = {'codex_thread_id', 'codex_home', 'agent_role', 'agent_profile',
+                 'agent_type', 'profile', 'role', 'cux_role', 'cux_agent_role',
+                 'cux_agent_profile', 'cux_profile'}
+    if any(isinstance(key, str) and key.casefold() in spoofable for key in env_overrides):
+        raise RequestError('assigned launch cannot override runtime identity or profile in env')
+    if agent_role is None:
+        if role not in set(_SOLO_ROLE_ALIASES.values()):
+            raise RequestError('main session assignment must name an approved Solo role')
+        for field in ('caller_role', 'main_role'):
+            if field in request and canonical_caller_role(request[field]) != role:
+                raise RequestError('assigned Solo role does not match the current caller role')
+        return role
+
+    if agent_role not in _profile_names():
+        raise RequestError('trusted agent role is not a named installed profile')
+    if agent_role.endswith('_coordinator'):
+        if role not in set(_SOLO_ROLE_ALIASES.values()):
+            raise RequestError('coordinator profile requires its assigned Solo role')
+        return role
+    if agent_role.endswith('_review'):
+        expected = 'reviewer'
+    elif agent_role.endswith('_release_worker'):
+        expected = 'publisher'
+    elif agent_role.endswith('_worker'):
+        expected = 'reviewer' if request.get('role') == 'reviewer' or request.get('task') == 'review' else 'worker'
+    else:
+        raise RequestError('trusted profile cannot receive a zone assignment')
+    if role != expected:
+        raise RequestError('zone assignment role does not match the trusted agent profile')
+    return role
+
+
+def _zone_binding_payload(request):
+    assignment = request.get('zone_assignment')
+    if assignment is None:
+        return None
+    if not isinstance(assignment, dict) or set(assignment) != _ZONE_ASSIGNMENT_FIELDS:
+        raise RequestError('zone_assignment must contain only the approved card fields')
+    if 'session_id' in request or 'agent_id' in request:
+        raise RequestError('assigned launch identity must come from the trusted runtime')
+    worktree = assignment.get('worktree')
+    try:
+        if not isinstance(worktree, str) or not Path(worktree).is_absolute():
+            raise ValueError('worktree must be absolute')
+        resolved_worktree = Path(worktree).resolve(strict=True)
+        Path.cwd().resolve(strict=True).relative_to(resolved_worktree)
+        requested_cwd = request.get('cwd')
+        if requested_cwd is not None:
+            if not isinstance(requested_cwd, str):
+                raise ValueError('request cwd must be a path')
+            Path(requested_cwd).resolve(strict=True).relative_to(resolved_worktree)
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        raise RequestError('assigned launch cwd is outside its worktree') from exc
+    identity = _session_meta_for_runtime()
+    role = _canonical_zone_role(assignment.get('role'))
+    if role is None:
+        raise RequestError('zone assignment role is invalid')
+    _validate_zone_assignment_role(request, role, identity)
+    return {**assignment, 'role': role, **{key: identity[key] for key in ('session_id', 'agent_id')}}
+
+
+def _refresh_zone_binding(request):
+    data = _zone_binding_payload(request)
+    if data is None:
+        return
+    tools_dir = Path(__file__).resolve(strict=True).parent
+    try:
+        guard_path = (tools_dir / 'cux_zones_pretool_hook.py').resolve(strict=True)
+        if guard_path.parent != tools_dir:
+            raise RequestError('trusted zone guard path is outside the CUX tools directory')
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise RequestError('trusted zone guard CLI is unavailable') from exc
+    try:
+        completed = subprocess.run(
+            [sys.executable, '-I', '-B', str(guard_path), '--binding', 'refresh'],
+            input=json.dumps(data, ensure_ascii=True, separators=(',', ':')),
+            text=True, capture_output=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RequestError('zone binding refresh failed') from exc
+    if completed.returncode != 0:
+        raise RequestError('zone binding refresh failed')
 
 
 def _preflight_transient_paths(request):
@@ -162,12 +351,13 @@ def launch(request):
             if not request.get('ledger'):
                 raise PacketError('persistent stage ledger required')
             _preflight_transient_paths(request)
-            reserve_read(packet, request['ledger'])
         elif role == 'publisher' and additional_read:
             if not request.get('ledger'):
                 raise PacketError('missing_context_request: persistent publication stage ledger required')
             _preflight_transient_paths(request)
-            reserve_read(packet, request['ledger'])
+    _refresh_zone_binding(request)
+    if role == 'reviewer' or (role == 'publisher' and additional_read):
+        reserve_read(packet, request['ledger'])
     result = run_request(request)
     telemetry.observe_remote(result)
     if role is not None and result.get('status') == 'completed':
@@ -322,7 +512,9 @@ def select_route(request):
                 group = 'ordinary'
             key = 'review_' + group + '_' + complexity
         if profile == 'cux_v3_astra_max_review' or (route['mode'] == 'B' and not fallback) or kind != 'ordinary' and not fallback:
-            step_cap, read_budget = 40, 20
+            step_cap = 40
+            read_budget = (20 if profile == 'cux_v3_astra_max_review' else
+                           reviewer_default_cap('cux_v3_astra_high_release_review'))
         else:
             step_cap, read_budget = 30, 12
     elif task == 'publisher':

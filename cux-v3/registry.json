@@ -13,6 +13,17 @@
   "account_or_region_change_allowed": false,
   "non_ai_service_api_allowed": true,
   "fast_default": false,
+  "solo_role_aliases": {
+    "coordinator": "coordinator", "координатор": "coordinator",
+    "architect": "architect", "архитектор": "architect",
+    "consultant": "consultant", "консультант": "consultant",
+    "designer": "designer", "дизайнер": "designer",
+    "lawyer": "lawyer", "юрист": "lawyer",
+    "marketer": "marketer", "маркетолог": "marketer",
+    "optimizer": "optimizer", "оптимизация": "optimizer",
+    "security_officer": "security_officer", "security-officer": "security_officer",
+    "security officer": "security_officer", "security": "security_officer", "безопасность": "security_officer"
+  },
   "profiles": {
     "cux_v3_sol_medium_coordinator": {
       "model": "gpt-6.2-sol",
@@ -594,7 +605,7 @@
       "sol_high_xhigh_audit": 30,
       "astra_high_xhigh_audit": 40
     },
-    "audit_read_budget_cumulative_per_stage": 20,
+    "audit_read_budget_cumulative_per_stage": 30,
     "model_step_counter": "actual_runtime_metadata_excludes_user_turns_and_tool_calls",
     "cap_carries_across_compaction_resume": true,
     "main_stops_own_agent_at_cap": true,
@@ -653,7 +664,7 @@
       "read_only": true,
       "compact_delta_only": true,
       "max_model_steps_per_run": 40,
-      "cumulative_read_budget_per_stage": 20,
+      "cumulative_read_budget_per_stage": 30,
       "ready_packet_only": true,
       "required_packet_sections": [
         "approved_checkpoint",
@@ -691,7 +702,7 @@
       "read_only": true,
       "ready_packet_only": true,
       "max_model_steps_per_run": 40,
-      "cumulative_read_budget_per_stage": 20,
+      "cumulative_read_budget_per_stage": 30,
       "fallback_max_model_steps_per_run": 30,
       "fallback_cumulative_read_budget_per_stage": 12,
       "required_packet_sections": [
@@ -709,7 +720,7 @@
       "output_max_chars": 8000,
       "output_max_lines": 120,
       "model_visible_wait_max_seconds": 60,
-      "review_stage_extra_read_budget": 20,
+      "review_stage_extra_read_budget": 30,
       "capability_requires_explicit_human_approval": true,
       "standard_astra_role_approval_exemptions": [
         "main_xhigh",

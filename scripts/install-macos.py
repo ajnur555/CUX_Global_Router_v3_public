@@ -500,77 +500,15 @@ def _parse_command(command: object) -> list[str] | None:
         return None
 
 
-def _patch_hooks(current_bytes: bytes | None, command: str) -> bytes:
-    if current_bytes is None:
-        document = {}
-    else:
-        try:
-            document = json.loads(current_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise InstallError("CODEX_HOME/hooks.json is invalid UTF-8 JSON") from exc
-    if not isinstance(document, dict):
-        raise InstallError("CODEX_HOME/hooks.json root must be an object")
-    hooks = document.setdefault("hooks", {})
-    if not isinstance(hooks, dict):
-        raise InstallError("hooks.json hooks property must be an object")
-    event = hooks.setdefault(HOOK_EVENT, [])
-    if not isinstance(event, list):
-        raise InstallError("hooks.json UserPromptSubmit property must be an array")
-
-    # shlex handles paths with spaces and non-ASCII characters.
-    intended_tokens = _parse_command(command)
-    if not intended_tokens or not intended_tokens[-1].endswith("/" + HOOK_NAME):
-        raise InstallError("Generated CUX hook command is invalid")
-    intended_path = intended_tokens[-1]
-    matches = []
-    for group_index, group in enumerate(event):
-        if not isinstance(group, dict):
-            continue
-        handlers = group.get("hooks", [])
-        if not isinstance(handlers, list):
-            raise InstallError("UserPromptSubmit hook group has an invalid hooks array")
-        for handler_index, handler in enumerate(handlers):
-            if not isinstance(handler, dict):
-                continue
-            tokens = _parse_command(handler.get("command"))
-            if handler.get("type") != "command" or not tokens:
-                if handler.get("statusMessage") == HOOK_STATUS:
-                    raise InstallError("Ambiguous CUX prompt hook command")
-                continue
-            if not tokens or tokens[-1] != intended_path:
-                continue
-            executable = tokens[0].rsplit("/", 1)[-1]
-            managed = (len(tokens) == 4 and tokens[1:3] == ["-I", "-B"]
-                       and (tokens[0] == intended_tokens[0]
-                            or re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", executable)))
-            if not managed:
-                if (handler.get("statusMessage") == HOOK_STATUS
-                        or tokens[0] == intended_tokens[0]
-                        or re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", executable)):
-                    raise InstallError("Ambiguous CUX prompt hook command")
-                continue
-            if (set(group) != {"hooks"}
-                    or set(handler) - {"type", "command", "timeout", "statusMessage", "async"}
-                    or handler.get("async", False) is not False):
-                raise InstallError("CUX prompt hook must be global and synchronous")
-            matches.append((group_index, handler_index))
-    if len(matches) > 1:
-        raise InstallError("Multiple CUX prompt hooks already target the managed script")
-    new_handler = {"type": "command", "command": command, "timeout": HOOK_TIMEOUT, "statusMessage": HOOK_STATUS}
-    if matches:
-        group_index, handler_index = matches[0]
-        group = event[group_index]
-        handlers = group["hooks"]
-        handlers[handler_index].update(new_handler)
-    else:
-        event.append({"hooks": [new_handler]})
-    return (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-
+def _patch_hooks(current_bytes: bytes | None, command: str, kit_root: Path | None = None) -> bytes:
+    module = __import__("runpy").run_path(str(Path(__file__).with_name("install-macos-hooks.py")))
+    return module["patch_hooks"](current_bytes, command, kit_root or Path(__file__).resolve().parents[1], InstallError)
 
 def _selected_assets(kit_root: Path, indexed: dict[str, dict], code_home: Path, machine_id: str) -> list[dict]:
     profiles = _managed_profiles(kit_root, indexed)
     required = {
         "AGENTS.md", "developer-instructions.txt", "cux-v3/registry.json", f"cux-v3/tools/{HOOK_NAME}",
+        "cux-v3/tools/cux_zones_pretool_hook.py",
         "cux-v3/policies/TASK_SEPARATION.md", "cux-v3/templates/TASK_CARD.md",
         "cux-v3/templates/FEATURE_FLAGS_AND_SHADOW.md", "cux-v3/tools/cux_stream_guard.py",
     }
@@ -649,7 +587,7 @@ def _integration_entries(
     agents_after = _patch_agents(agents_current, agents_text).encode("utf-8")
     config_after = _patch_config(config_current, developer_text).encode("utf-8")
     hook_command = _hook_command(code_home, python_executable)
-    hook_after = _patch_hooks(hooks_before, hook_command)
+    hook_after = _patch_hooks(hooks_before, hook_command, kit_root)
     outputs = {"AGENTS.md": agents_after, "config.toml": config_after, "hooks.json": hook_after}
     sources = {
         "AGENTS.md": sha256(agents_source),

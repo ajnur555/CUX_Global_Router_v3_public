@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tokenize
 
 _TOOLS_DIRECTORY = str(Path(__file__).resolve().parents[1] / "cux-v3" / "tools")
 if _TOOLS_DIRECTORY not in sys.path:
@@ -101,6 +103,11 @@ MARKER_PATTERNS = tuple(
         replacement,
     )
     for rule, parts, replacement in MARKER_SPECS
+)
+WB_MARKER_PATTERN = next(
+    pattern
+    for (rule, parts, replacement), (_, pattern, _) in zip(MARKER_SPECS, MARKER_PATTERNS)
+    if parts == ("W", "B")
 )
 IPV4_PATTERN = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
 THREAD_ID_PATTERN = re.compile(
@@ -239,15 +246,90 @@ def _replace_ipv4(match: re.Match[str]) -> str:
     return "<IP_ADDRESS>" if _valid_ipv4(value) else value
 
 
-def _neutralize_text(data: bytes) -> bytes:
+def _python_wb_mode_spans(content: str) -> dict[int, set[tuple[int, int]]]:
+    """Return source columns for the binary write mode of standard openers."""
+    content = content.replace("\r\n", "\n").replace("\r", "\n")
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError, RecursionError):
+        return {}
+    lines = content.splitlines()
+    tokens = list(tokenize.generate_tokens(io.StringIO(content).readline))
+    spans: dict[int, set[tuple[int, int]]] = {}
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        function = node.func
+        if isinstance(function, ast.Name):
+            is_standard_opener = function.id in {"open", "fdopen"}
+        elif isinstance(function, ast.Attribute):
+            is_standard_opener = (
+                isinstance(function.value, ast.Name)
+                and (
+                    (function.value.id in {"builtins", "io"} and function.attr == "open")
+                    or (function.value.id == "os" and function.attr == "fdopen")
+                )
+            )
+        else:
+            is_standard_opener = False
+        if not is_standard_opener:
+            continue
+
+        mode = next((keyword.value for keyword in node.keywords if keyword.arg == "mode"), None)
+        if mode is None and len(node.args) > 1:
+            mode = node.args[1]
+        if not isinstance(mode, ast.Constant) or type(mode.value) is not str or mode.value != "w" + "b":
+            continue
+        line = lines[mode.lineno - 1]
+        column = len(line.encode("utf-8")[:mode.col_offset].decode("utf-8"))
+        end_line = lines[mode.end_lineno - 1]
+        end_column = len(end_line.encode("utf-8")[:mode.end_col_offset].decode("utf-8"))
+        for token in tokens:
+            if token.type != tokenize.STRING or not (
+                (mode.lineno, column) <= token.start
+                and token.end <= (mode.end_lineno, end_column)
+            ):
+                continue
+            for match in WB_MARKER_PATTERN.finditer(token.string):
+                prefix = token.string[:match.start()]
+                line_breaks = list(re.finditer(r"\r\n|\r|\n", prefix))
+                line_start = line_breaks[-1].end() if line_breaks else 0
+                match_line = token.start[0] + len(line_breaks)
+                match_column = match.start() - line_start
+                if not line_breaks:
+                    match_column += token.start[1]
+                spans.setdefault(match_line, set()).add(
+                    (match_column, match_column + len(match.group(0)))
+                )
+    return spans
+
+
+def _neutralize_text(data: bytes, *, python_source: bool = False) -> bytes:
     bom = b"\xef\xbb\xbf" if data.startswith(b"\xef\xbb\xbf") else b""
     body = data[len(bom) :]
     try:
         text = body.decode("utf-8")
     except UnicodeDecodeError:
         return data
+
+    if python_source:
+        mode_spans = _python_wb_mode_spans(text)
+        lines = text.splitlines(keepends=True)
+        text = "".join(
+            WB_MARKER_PATTERN.sub(
+                lambda match, exempt=mode_spans.get(line_number, set()):
+                    match.group(0)
+                    if (match.start(), match.end()) in exempt
+                    else "<MARKETPLACE>",
+                line,
+            )
+            for line_number, line in enumerate(lines, start=1)
+        )
     text = IPV4_PATTERN.sub(_replace_ipv4, text)
-    for _, pattern, replacement in MARKER_PATTERNS:
+    for (_, parts, replacement), (_, pattern, _) in zip(MARKER_SPECS, MARKER_PATTERNS):
+        if python_source and parts == ("W", "B"):
+            continue
         text = pattern.sub(replacement, text)
     text = THREAD_ID_PATTERN.sub("<INTERNAL_ID>", text)
     text = INTERNAL_PREFIX_PATTERN.sub("<INTERNAL_ID>", text)
@@ -260,7 +342,9 @@ def _write_source_file(source: Path, destination: Path, mode: str) -> None:
     if source.is_symlink() or not source.is_file():
         raise BuildError("An allowlisted source path is not a regular file")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_bytes(_neutralize_text(source.read_bytes()))
+    destination.write_bytes(
+        _neutralize_text(source.read_bytes(), python_source=source.suffix.casefold() == ".py")
+    )
     destination.chmod(0o755 if mode == "100755" else 0o644)
 
 
@@ -318,12 +402,23 @@ def _is_placeholder(value: str) -> bool:
     return lowered.startswith(("os.environ", "process.env", "getenv(", "env."))
 
 
-def _content_rules(line: str, runtime_values: set[int] | None = None) -> set[str]:
+def _content_rules(
+    line: str,
+    runtime_values: set[int] | None = None,
+    mode_wb_spans: set[tuple[int, int]] | None = None,
+) -> set[str]:
     rules: set[str] = set()
     if any(_valid_ipv4(match.group(0)) for match in IPV4_PATTERN.finditer(line)):
         rules.add("ipv4")
-    for rule, pattern, _ in MARKER_PATTERNS:
-        if pattern.search(line):
+    for (rule, parts, _), (_, pattern, _) in zip(MARKER_SPECS, MARKER_PATTERNS):
+        if parts == ("W", "B") and mode_wb_spans is not None:
+            found = any(
+                (match.start(), match.end()) not in mode_wb_spans
+                for match in pattern.finditer(line)
+            )
+        else:
+            found = pattern.search(line) is not None
+        if found:
             rules.add(rule)
     if (
         THREAD_ID_PATTERN.search(line)
@@ -393,12 +488,17 @@ def _python_credentials(content: str) -> tuple[dict[int, set[int]], set[int]]:
                 literals.add(node.lineno)
                 return True
             # Lookup names are references, but defaults and other arguments are values.
-            if (isinstance(node, ast.Subscript) and ast.unparse(node.value) in ("config", "os.environ")
-                    and isinstance(node.slice, ast.Constant)):
+            if (isinstance(node, ast.Subscript)
+                    and isinstance(node.slice, ast.Constant)
+                    and type(node.slice.value) is str):
                 children = [node.value]
-            elif isinstance(node, ast.Call) and ast.unparse(node.func) in (
-                "os.getenv", "config.get", "os.environ.get",
-            ) and node.args and isinstance(node.args[0], ast.Constant):
+            elif (isinstance(node, ast.Call) and ast.unparse(node.func) == "os.getenv"
+                    and node.args and isinstance(node.args[0], ast.Constant)):
+                children = [node.func, *node.args[1:], *node.keywords]
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "get" and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and type(node.args[0].value) is str):
                 children = [node.func, *node.args[1:], *node.keywords]
             else:
                 children = ast.iter_child_nodes(node)
@@ -483,13 +583,17 @@ def _scan_tree(root: Path) -> list[tuple[str, str, int | None]]:
                 continue
             runtime: dict[int, set[int]] = {}
             literals: set[int] = set()
+            mode_wb_spans: dict[int, set[tuple[int, int]]] = {}
             if path.suffix.casefold() == ".py":
                 try:
                     runtime, literals = _python_credentials(content)
+                    mode_wb_spans = _python_wb_mode_spans(content)
                 except (SyntaxError, ValueError, RecursionError):
                     findings.append((relative, "unparseable_python", None))
             for line_number, line in enumerate(content.splitlines(), start=1):
-                rules = _content_rules(line, runtime.get(line_number))
+                rules = _content_rules(
+                    line, runtime.get(line_number), mode_wb_spans.get(line_number)
+                )
                 if line_number in literals:
                     rules.add("secret_value")
                 for rule in sorted(rules):

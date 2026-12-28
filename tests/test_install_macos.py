@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import shlex
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -70,7 +71,7 @@ class MacInstallWorkflowTests(unittest.TestCase):
         digest = INSTALLER_MODULE.sha256(INSTALLER_MODULE.plan_bytes(plan))
         return plan, digest
 
-    def test_hook_preserves_user_command_and_updates_managed_command(self):
+    def test_hook_preserves_user_command_and_rejects_interpreter_drift(self):
         command = INSTALLER_MODULE._hook_command(self.code_home, "/usr/bin/python3")
         target = shlex.split(command)[-1]
         user_handler = {"type": "command", "command": shlex.join(["echo", target])}
@@ -79,12 +80,9 @@ class MacInstallWorkflowTests(unittest.TestCase):
         groups = json.loads(first)["hooks"]["UserPromptSubmit"]
         self.assertEqual(groups[0]["hooks"][0], user_handler)
         updated_command = INSTALLER_MODULE._hook_command(self.code_home, "/opt/bin/python3.11")
-        second = INSTALLER_MODULE._patch_hooks(first, updated_command)
-        updated_groups = json.loads(second)["hooks"]["UserPromptSubmit"]
-        self.assertEqual(updated_groups[0]["hooks"][0], user_handler)
-        self.assertEqual(len(updated_groups), 2)
-        self.assertEqual(updated_groups[1]["hooks"][0]["command"], updated_command)
-        self.assertEqual(INSTALLER_MODULE._patch_hooks(second, updated_command), second)
+        with self.assertRaises(INSTALLER_MODULE.InstallError):
+            INSTALLER_MODULE._patch_hooks(first, updated_command)
+        self.assertEqual(INSTALLER_MODULE._patch_hooks(first, command), first)
 
     def test_hook_conflicts_stop_prepare_without_writing(self):
         command = INSTALLER_MODULE._hook_command(self.code_home, sys.executable)
@@ -166,9 +164,61 @@ class MacInstallWorkflowTests(unittest.TestCase):
             str(self.code_home / "cux-v3" / "tools" / "cux_prompt_hook.py"),
         ])
         self.assertEqual(cux_handlers[0]["command"], expected_command)
+        pretool = hook_document["hooks"]["PreToolUse"]
+        self.assertEqual(len(pretool), 1)
+        self.assertEqual(pretool[0]["matcher"], "*")
+        self.assertEqual(pretool[0]["hooks"][0], {
+            "type": "command", "command": shlex.join([
+                sys.executable, "-I", "-B", str(self.code_home / "cux-v3" / "tools" / "cux_zones_pretool_hook.py"),
+                "--auto-mode"]),
+            "timeout": 30, "async": False, "onFailure": "continue",
+        })
         self.assertNotIn("bypass-hook-trust", cux_handlers[0]["command"])
         self.assertEqual(self.projects_agents.read_bytes(), initial_projects)
         self.assertEqual(self.user_profile.read_bytes(), initial_profile)
+
+        canonical_hooks = self.hooks_path.read_bytes()
+        legacy = json.loads(canonical_hooks)
+        legacy_handler = legacy["hooks"]["PreToolUse"][0]["hooks"][0]
+        legacy_handler["command"] = legacy_handler["command"].removesuffix(" --auto-mode") + " --mode enforce"
+        legacy_handler["onFailure"] = "block"
+        legacy["hooks"]["PreToolUse"].append(json.loads(json.dumps(legacy["hooks"]["PreToolUse"][0])))
+        self.hooks_path.write_text(json.dumps(legacy), encoding="utf-8")
+        legacy_bytes = self.hooks_path.read_bytes()
+        migration = self.apply(action="update")
+        self.assertEqual(migration["status"], "UPDATED")
+        self.assertTrue(INSTALLER_MODULE.verify_transaction(migration["transaction"], self.code_home)["hook_review_required"])
+        migrated = json.loads(self.hooks_path.read_bytes())["hooks"]["PreToolUse"]
+        self.assertEqual(len(migrated), 1)
+        self.assertTrue(migrated[0]["hooks"][0]["command"].endswith(" --auto-mode"))
+        self.assertEqual(migrated[0]["hooks"][0]["onFailure"], "continue")
+        INSTALLER_MODULE.rollback_transaction(migration["transaction"], migration["transaction_sha256"], self.code_home)
+        self.assertEqual(self.hooks_path.read_bytes(), legacy_bytes)
+        self.hooks_path.write_bytes(canonical_hooks)
+
+        # A fresh interpreter loads the installer and continues from the on-disk transaction.
+        restart = """
+import importlib.util, json, pathlib, sys
+root, home, transaction = map(pathlib.Path, sys.argv[1:])
+spec = importlib.util.spec_from_file_location('resumed_installer', root / 'scripts/install-macos.py')
+installer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(installer)
+installer.verify_transaction(transaction, home)
+plan = installer.prepare_plan(root, home, python_executable=sys.executable)
+digest = installer.sha256(installer.plan_bytes(plan))
+print(json.dumps(installer.apply_plan(plan, digest, root, home, action='update')))
+"""
+        resumed = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", restart, str(ROOT), str(self.code_home), first["transaction"]],
+            check=True, text=True, capture_output=True,
+        )
+        resumed_transaction = json.loads(resumed.stdout)
+        self.assertEqual(resumed_transaction["status"], "UPDATED")
+        self.assertEqual(resumed_transaction["changed_files"], 0)
+        INSTALLER_MODULE.verify_transaction(resumed_transaction["transaction"], self.code_home)
+        INSTALLER_MODULE.rollback_transaction(
+            resumed_transaction["transaction"], resumed_transaction["transaction_sha256"], self.code_home
+        )
 
         source_registry = json.loads((ROOT / "cux-v3" / "registry.json").read_text(encoding="utf-8"))
         installed_registry = json.loads((self.code_home / "cux-v3" / "registry.json").read_text(encoding="utf-8"))

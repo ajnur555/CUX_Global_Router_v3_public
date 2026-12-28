@@ -333,6 +333,52 @@ function Get-CuxPromptHookInterpreter([string]$Command, [string]$HookPath) {
     return $pythonPath
 }
 
+function Set-CuxPreToolHook([Collections.IDictionary]$Hooks, [string]$CodexHome, [string]$PythonExecutable, [switch]$Verify) {
+    $hookPath = if (Test-CuxWindowsAbsolutePath $CodexHome) {
+        [IO.Path]::Combine($CodexHome, 'cux-v3', 'tools', 'cux_zones_pretool_hook.py').Replace('/','\')
+    } else {
+        [IO.Path]::GetFullPath((Join-Path $CodexHome 'cux-v3/tools/cux_zones_pretool_hook.py'))
+    }
+    if ($Verify -and -not (Test-Path -LiteralPath $hookPath -PathType Leaf)) { throw 'Installed CUX PreToolUse script is missing' }
+    $baseCommand = Get-CuxPromptHookCommand $PythonExecutable $hookPath
+    $command = $baseCommand + ' --auto-mode'
+    if (-not $Hooks.Contains('PreToolUse')) { $Hooks['PreToolUse'] = @() }
+    $groups = $Hooks['PreToolUse']
+    if ($groups -isnot [Collections.IList] -or $groups -is [string]) { throw 'PreToolUse must be an array' }
+    $matches = 0
+    $keptGroups = [Collections.Generic.List[object]]::new()
+    foreach ($group in $groups) {
+        if ($group -isnot [Collections.IDictionary]) { throw 'PreToolUse group must be an object' }
+        if (-not $group.Contains('hooks')) { $keptGroups.Add($group); continue }
+        if ($group['hooks'] -isnot [Collections.IList] -or $group['hooks'] -is [string]) { throw 'PreToolUse handlers must be an array' }
+        $keptHandlers = [Collections.Generic.List[object]]::new()
+        foreach ($handler in $group['hooks']) {
+            if ($handler -isnot [Collections.IDictionary]) { throw 'PreToolUse handler must be an object' }
+            if ($handler['command'] -isnot [string] -or $handler['command'].IndexOf('cux_zones_pretool_hook.py', [StringComparison]::OrdinalIgnoreCase) -lt 0) { $keptHandlers.Add($handler); continue }
+            $legacyEnforce = $handler['command'] -ceq ($baseCommand + ' --mode enforce')
+            $validCommand = $handler['command'] -ceq $command -or $legacyEnforce -or $handler['command'] -ceq ($baseCommand + ' --mode warn')
+            $failure = if ($legacyEnforce) { 'block' } else { 'continue' }
+            if (@($group.Keys | Where-Object { $_ -cne 'matcher' -and $_ -cne 'hooks' }).Count -ne 0 -or
+                ($group.Contains('matcher') -and $group['matcher'] -cne '*') -or $handler.Count -ne 5 -or
+                $handler['type'] -cne 'command' -or -not $validCommand -or ($Verify -and $handler['command'] -cne $command) -or
+                ($handler['timeout'] -isnot [int] -and $handler['timeout'] -isnot [long]) -or $handler['timeout'] -ne 30 -or
+                $handler['async'] -isnot [bool] -or $handler['async'] -ne $false -or $handler['onFailure'] -cne $failure) {
+                throw 'CUX PreToolUse hook configuration drift'
+            }
+            $matches++
+        }
+        if ($keptHandlers.Count -gt 0 -or $group['hooks'].Count -eq 0) {
+            $group['hooks'] = @($keptHandlers.ToArray())
+            $keptGroups.Add($group)
+        }
+    }
+    if ($Verify -and $matches -ne 1) { throw 'Exactly one CUX PreToolUse hook is required' }
+    if (-not $Verify) {
+        $keptGroups.Add([ordered]@{matcher='*';hooks=@([ordered]@{type='command';command=$command;timeout=30;async=$false;onFailure='continue'})})
+        $Hooks['PreToolUse'] = @($keptGroups.ToArray())
+    }
+}
+
 function Get-CuxPatchedHooks([AllowNull()][object]$Current, [string]$CodexHome, [string]$PythonExecutable) {
     if ($null -eq $Current) {
         $document = [ordered]@{}
@@ -390,6 +436,7 @@ function Get-CuxPatchedHooks([AllowNull()][object]$Current, [string]$CodexHome, 
         $groups.Add([ordered]@{hooks=@($handler)})
         $hooks['UserPromptSubmit'] = @($groups.ToArray())
     }
+    Set-CuxPreToolHook $hooks $CodexHome $PythonExecutable
     return ((ConvertTo-Json -InputObject $document -Depth 100) + "`n")
 }
 
@@ -432,6 +479,7 @@ function Assert-CuxPromptHookInstalled([string]$HooksPath, [string]$CodexHome) {
     $null = Get-CuxPythonVersion $pythonPath
     $expectedCommand = Get-CuxPromptHookCommand $pythonPath $hookPath
     if ([string]$handler['command'] -cne $expectedCommand) { throw 'CUX UserPromptSubmit hook command is not canonical' }
+    Set-CuxPreToolHook $hookConfig $CodexHome $pythonPath -Verify
     return $true
 }
 

@@ -39,7 +39,7 @@ assert execution['model_step_caps_per_run'] == {
     'luna': 60, 'terra': 60, 'sol_high_code': 100, 'sol_xhigh_code': 100,
     'sol_high_xhigh_audit': 30, 'astra_high_xhigh_audit': 40,
 }
-assert execution['audit_read_budget_cumulative_per_stage'] == 20
+assert execution['audit_read_budget_cumulative_per_stage'] == 30
 assert execution['model_step_counter'] == 'actual_runtime_metadata_excludes_user_turns_and_tool_calls'
 assert execution['cap_carries_across_compaction_resume'] is True
 assert execution['main_stops_own_agent_at_cap'] is True
@@ -161,7 +161,7 @@ for effort in ('high', 'xhigh'):
     reviewer = tomllib.loads((root / f'agents/cux_v3_astra_{effort}_release_review.toml').read_text(encoding='utf-8'))
     assert reviewer['model'] == 'gpt-6.3-astra' and reviewer['model_reasoning_effort'] == effort
     assert 'reviewer' in reviewer['developer_instructions']
-    assert '21→22' in reviewer['developer_instructions'] and '32 KiB' in reviewer['developer_instructions']
+    assert '21→22' in reviewer['developer_instructions'] and '18 KiB' in reviewer['developer_instructions']
     assert 'Не меняй файлы' in reviewer['developer_instructions']
     assert 'не запускай агентов' in reviewer['developer_instructions']
 for word in ('defect_id', 'revision', 'не полный', 'двух', 'финальный пункт', 'Astra Max'):
@@ -177,7 +177,7 @@ assert audit['default_profile'] == 'cux_v3_astra_high_release_review'
 assert audit['fallback_model'] == 'gpt-6.2-sol'
 assert audit['fallback_profiles'] == ['cux_v3_sol_high_worker', 'cux_v3_sol_xhigh_coordinator']
 assert audit['fallback_efforts'] == ['high', 'xhigh']
-assert audit['max_model_steps_per_run'] == 40 and audit['cumulative_read_budget_per_stage'] == 20
+assert audit['max_model_steps_per_run'] == 40 and audit['cumulative_read_budget_per_stage'] == 30
 assert audit['fallback_max_model_steps_per_run'] == 30 and audit['fallback_cumulative_read_budget_per_stage'] == 12
 assert audit['reject_author_model_effort_pair'] is True
 assert audit['verify_actual_runtime'] is True
@@ -197,7 +197,7 @@ assert not (root / 'artifacts').exists()
 assert not (root / 'backups').exists()
 efficiency = registry['routing_policy']['efficiency']
 assert efficiency['output_max_chars'] == 8000
-assert efficiency['review_stage_extra_read_budget'] == 20
+assert efficiency['review_stage_extra_read_budget'] == 30
 assert efficiency['native_tool_interception'] is False
 assert efficiency['capability_requires_explicit_human_approval'] is True
 assert efficiency['standard_astra_role_approval_exemptions'] == [
@@ -336,19 +336,19 @@ assert audit['read_only'] is True and audit['ready_packet_only'] is True
 assert audit['required_packet_sections'] == ['approved_checkpoint', 'criteria', 'goal', 'changed_diff', 'invariants', 'tests_readbacks']
 astra_release = registry['routing_policy']['astra_release_review']
 assert astra_release['read_only'] is True and astra_release['ready_packet_only'] is True
-assert astra_release['max_model_steps_per_run'] == 40 and astra_release['cumulative_read_budget_per_stage'] == 20
+assert astra_release['max_model_steps_per_run'] == 40 and astra_release['cumulative_read_budget_per_stage'] == 30
 assert astra_release['required_packet_sections'] == ['approved_checkpoint', 'criteria', 'goal', 'changed_diff', 'invariants', 'tests_readbacks']
 for effort in ('high', 'xhigh'):
     reviewer = tomllib.loads((root / f'agents/cux_v3_astra_{effort}_release_review.toml').read_text(encoding='utf-8'))
     assert '40 model steps/run' in reviewer['developer_instructions']
-    assert 'cumulative read_budget<=20' in reviewer['developer_instructions']
-    assert '21→22' in reviewer['developer_instructions'] and '32 KiB' in reviewer['developer_instructions']
+    assert 'cumulative read_budget<=30' in reviewer['developer_instructions']
+    assert '21→22' in reviewer['developer_instructions'] and '18 KiB' in reviewer['developer_instructions']
     assert 'Не меняй файлы' in reviewer['developer_instructions']
 for path in profiles:
     if path.name.startswith(('cux_v3_astra_high_', 'cux_v3_astra_xhigh_')):
         instructions = tomllib.loads(path.read_text(encoding='utf-8-sig'))['developer_instructions']
         assert '40 model steps/run' in instructions, path.name
-        assert 'cumulative read_budget<=20' in instructions, path.name
+        assert 'cumulative read_budget<=30' in instructions, path.name
 high_reviewer = (root / 'agents/cux_v3_astra_high_release_review.toml').read_text(encoding='utf-8')
 internal_id = re.compile(r'\b(?:r\d{4,}-[a-z0-9-]+-\d{8}|inc\d{3,}-id\d+-[a-z0-9-]+|01a[0-9a-f]{5}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b', re.IGNORECASE)
 assert not internal_id.search(high_reviewer), 'Public reviewer profile must not contain internal identifiers'
