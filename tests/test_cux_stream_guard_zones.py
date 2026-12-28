@@ -415,7 +415,7 @@ class ZoneTests(unittest.TestCase):
                     result = self.check_zones(target, stage, **card)
                     self.assertNotIn("CLEAN_LOC", self.codes(result))
                     self.assertFalse(result["zone_scope"]["protected_map_loc"]["structural_checks"])
-                mixed = {**target, "orders/a.py": b"pass\n" * 801, "orders/test_adapter.js": b"line\n" * 801}
+                mixed = {**target, "orders/a.py": b"pass\n" * 2501, "orders/test_adapter.js": b"line\n" * 2501}
                 result = self.check_zones(mixed, stage, **authorization)
                 loc_paths = {i["message"].split(":", 1)[0]
                              for i in result["warnings"] if i["code"] == "CLEAN_LOC_WARN"}
@@ -490,16 +490,18 @@ class ZoneTests(unittest.TestCase):
 
     def test_text_limits_and_frozen_paths(self):
         lines = lambda n: b"pass\n" * n
-        for path, count, expected in (("orders/new.py", 800, set()),
-                                      ("orders/test_adapter.js", 1001, {"CLEAN_LOC"}),
-                                      ("orders/test_adapter.ts", 1001, {"CLEAN_LOC"}),
-                                      ("orders/test_adapter.py", 1001, set()),
-                                      ("orders/new.py", 1001, {"CLEAN_LOC"}),
-                                      ("orders/a.py", 1001, {"CLEAN_LOC"}),
-                                      ("old.py", 1, set()), ("old.py", 3, {"LEGACY_RATCHET"})):
+        cases = (("orders/new.py", 2500, set(), set()),
+                 ("orders/test_adapter.js", 2501, set(), {"CLEAN_LOC_WARN"}),
+                 ("orders/test_adapter.ts", 2501, set(), {"CLEAN_LOC_WARN"}),
+                 ("orders/test_adapter.py", 2501, set(), set()),
+                 ("orders/new.py", 2501, set(), {"CLEAN_LOC_WARN"}),
+                 ("orders/a.py", 2501, set(), {"CLEAN_LOC_WARN"}),
+                 ("old.py", 1, set(), set()), ("old.py", 3, {"LEGACY_RATCHET"}, set()))
+        for path, count, errors, warnings in cases:
             with self.subTest(path=path, count=count):
                 result = self.check_zones({**self.base, path: lines(count)})
-                self.assertEqual(self.codes(result), expected)
+                self.assertEqual(self.codes(result), errors)
+                self.assertEqual(self.codes(result, "warnings"), warnings)
         self.assertIsNone(self.zones.text_lines(b"binary\0data"))
         self.assertIsNone(self.zones.text_lines(b"\xff"))
         self.assertEqual(self.zones.text_lines(b"\xef\xbb\xbfline\r\nlast"), 2)
@@ -519,7 +521,7 @@ class ZoneTests(unittest.TestCase):
         self.assertIn("LEGACY_RATCHET", issues(base, {**renamed, "orders/m.py": lines(3)}, "old.py", "orders/m.py"))
         self.assertIn("LEGACY_RATCHET", issues(base, {**base, "frozen/new.py": lines(1)}, "old.py", "frozen/new.py"))
         self.assertIn("LEGACY_RATCHET", issues(base, {**base, "frozen/new.py": lines(1)}, None, "frozen/new.py"))
-        self.assertIn("CLEAN_LOC_WARN", issues(base, {**base, "orders/copy.py": lines(801)}, "old.py", "orders/copy.py"))
+        self.assertIn("CLEAN_LOC_WARN", issues(base, {**base, "orders/copy.py": lines(2501)}, "old.py", "orders/copy.py"))
         invalid_base = {**base, "old.py": b"one\0\ntwo\n"}
         self.assertIn("ANALYSIS_GAP", issues(invalid_base, base, "old.py", "old.py"))
         self.assertIn("ANALYSIS_GAP", issues(base, {**base, "orders/source": "pass\n".encode("utf-16")},
@@ -531,7 +533,7 @@ class ZoneTests(unittest.TestCase):
         self.policy["zones"]["orders"]["legacy_freeze"].append("frozen/**")
         self.policy["zones"]["billing"]["requires_extra_approval"] = True
         self.base["cux-zones.json"] = json.dumps(self.policy).encode()
-        long_text = b"line\n" * 801
+        long_text = b"line\n" * 2501
         for name in names:
             with self.subTest(name=name):
                 target = {**self.base, "orders/" + name: long_text, "frozen/" + name: long_text}

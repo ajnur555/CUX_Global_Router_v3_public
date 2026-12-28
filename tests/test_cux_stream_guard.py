@@ -724,7 +724,7 @@ class TangleTests(unittest.TestCase):
             base = git("rev-parse", "HEAD")
             write("c.py", "import a\n")
             write("web/b.ts", quote + "import './a';\nexport const b = 1;\n")
-            write("large.py", "# line\n" * 801)
+            write("large.py", "# line\n" * 2501)
             write("copy.sh", "echo hello\n")
             write("other.sh", "echo hello\n")
             git("add", ".")
@@ -741,10 +741,23 @@ class TangleTests(unittest.TestCase):
             self.assertIn(["web/a.ts", "web/b.ts"], report["new_cyclic_edges"])
             self.assertIn(["web/b.ts", "web/a.ts"], report["new_imports"])
             self.assertIn(["web/b.ts", "web/a.ts"], report["new_cyclic_edges"])
-            self.assertEqual(report["growing_files_over_800"][0]["target_lines"], 801)
+            self.assertEqual(report["growing_files_over_2500"][0]["target_lines"], 2501)
+            self.assertEqual(report["delta"]["files_over_2500"], 1)
+            self.assertNotIn("growing_files_over_800", report)
+            self.assertNotIn("files_over_800", report["delta"])
             self.assertIn(["copy.sh", "other.sh"], report["new_duplicate_groups"])
             self.assertEqual(report["loc"]["net"], report["loc"]["added"] - report["loc"]["removed"])
             self.assertEqual(report["delta"]["cyclic_edges"], 5)
+
+    def test_inventory_tangle_uses_the_same_2500_line_fields(self):
+        base = {"large.py": b"# line\n" * 2500}
+        target = {"large.py": b"# line\n" * 2501}
+        report = guard.inventory_tangle((base, target))
+        self.assertEqual(report["growing_files_over_2500"], [
+            {"path": "large.py", "base_lines": 2500, "target_lines": 2501}])
+        self.assertEqual(report["delta"]["files_over_2500"], 1)
+        self.assertNotIn("growing_files_over_800", report)
+        self.assertNotIn("files_over_800", report["delta"])
 
     def test_cli_errors_and_legacy_mode_conflict(self):
         for args in (["--tangle-report"], ["--tangle-report", "--base", "HEAD", "--target", "HEAD"],

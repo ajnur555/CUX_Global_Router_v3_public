@@ -10,6 +10,7 @@
       ]
     },
     "reporting": {
+      "performance_sensitive": true,
       "clean_zone": [
         "src/reporting/**"
       ],
@@ -17,6 +18,7 @@
     },
     "deployment": {
       "security_sensitive": true,
+      "performance_sensitive": false,
       "clean_zone": [
         "infra/deploy/**"
       ],
@@ -24,6 +26,17 @@
       "streams": [
         "A"
       ]
+    },
+    "standards": {
+      "clean_zone": [
+        "docs/DESIGN_STANDARD.md",
+        "docs/design-samples/**",
+        "docs/LEGAL_STANDARD.md",
+        "docs/MARKETING_STANDARD.md",
+        "docs/PERFORMANCE_STANDARD.md"
+      ],
+      "legacy_freeze": [],
+      "requires_extra_approval": true
     },
     "shared": {
       "clean_zone": [

@@ -75,46 +75,39 @@ def check_legacy(source, document, migration, *, source_slot=None):
     projection_fields = wire._B | {"operation_id", "successor_thread_id", "source_token_id", "status", "stage_digest"}
     if (_authorized_g8_g9_pair(source, migration) and type(source_slot) is SourceSlot
             and _exact_source_slot(source_slot._core, source, migration, source_slot)):
-        if document is None:
-            status = migration.get("legacy_status")
-            if status not in ("absent", "pending", "confirmed"):
-                raise wire.RoutineError("G8→G9 operation outcome is incomplete")
-            fields = projection_fields - {"stage_digest"} if (
-                status == "absent" and type(old) is dict and "stage_digest" not in old
-            ) else projection_fields
-            wire._fields(old, fields)
-            expected = {key: source[key] for key in wire._B}
-            expected.update(operation_id=_G8_G9_OPERATION, successor_thread_id=_G8_G9_SUCCESSOR,
-                            source_token_id=source["bindings"][0]["token_id"], status=status)
-            if (not wire._same({key: old[key] for key in projection_fields - {"stage_digest"}}, expected)
-                    or migration.get("stage_bytes") is not None):
-                raise wire.RoutineError("G8→G9 projection does not match the authorized source")
-            digest = old.get("stage_digest")
-            if status == "absent":
-                if digest is not None:
-                    raise wire.RoutineError("absent G8→G9 projection contains a stage digest")
-            else:
-                wire._digest(digest)
-            return {"status": status, "stage_digest": digest}
-
-        wire._fields(old, projection_fields)
         status = migration.get("legacy_status")
         if status not in ("absent", "pending", "confirmed"):
             raise wire.RoutineError("G8→G9 operation outcome is incomplete")
+        fields = projection_fields - {"stage_digest"} if (
+            status == "absent" and type(old) is dict and "stage_digest" not in old
+        ) else projection_fields
+        wire._fields(old, fields)
         expected = {key: source[key] for key in wire._B}
-        expected.update(operation_id=document["operation_id"], successor_thread_id=document["successor_thread_id"],
+        expected.update(operation_id=_G8_G9_OPERATION, successor_thread_id=_G8_G9_SUCCESSOR,
                         source_token_id=source["bindings"][0]["token_id"], status=status)
         if (not wire._same({key: old[key] for key in projection_fields - {"stage_digest"}}, expected)
-                or document["operation_id"] != _G8_G9_OPERATION
-                or document["successor_thread_id"] != _G8_G9_SUCCESSOR
                 or migration.get("stage_bytes") is not None):
             raise wire.RoutineError("G8→G9 projection does not match the authorized source")
-        digest = old["stage_digest"]
+        digest = old.get("stage_digest")
         if status == "absent":
             if digest is not None:
                 raise wire.RoutineError("absent G8→G9 projection contains a stage digest")
-        elif digest != wire.request_digest(wire.stage_bytes(document)):
-            raise wire.RoutineError("G8→G9 stage digest does not match local protected data")
+        else:
+            wire._digest(digest)
+        if document is not None:
+            stage = wire.stage_bytes(document)
+            shared_fields = wire._B - {"principal_user_id", "thread_id"}
+            if (document["operation_id"] != _G8_G9_OPERATION
+                    or document["source_thread_id"] != source["thread_id"]
+                    or document["successor_thread_id"] != _G8_G9_SUCCESSOR
+                    or document["grant_id"] != source["grant_id"]
+                    or document["creation_attempt"] != 1
+                    or not wire._same({key: document[key] for key in shared_fields},
+                                      {key: source[key] for key in shared_fields})
+                    or [binding["source_token_id"] for binding in document["bindings"]]
+                    != [binding["token_id"] for binding in source["bindings"]]
+                    or (status != "absent" and digest != wire.request_digest(stage))):
+                raise wire.RoutineError("G8→G9 stage digest does not match local protected data")
         return {"status": status, "stage_digest": digest}
 
     if _authorized_g8_g9_pair(source, migration) and document is None:

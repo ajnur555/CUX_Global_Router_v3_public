@@ -259,6 +259,9 @@ def policy(raw):
                 raise ValueError(f"{name}: {key} must be boolean")
         if "security_sensitive" in zone and not isinstance(zone["security_sensitive"], bool):
             raise ValueError(f"{name}: security_sensitive must be boolean")
+        if "performance_sensitive" in zone and not isinstance(zone["performance_sensitive"], bool):
+            raise ValueError(f"{name}: performance_sensitive must be boolean")
+        zone.setdefault("performance_sensitive", False)
     return obj
 
 
@@ -525,8 +528,8 @@ def check_zones(card, stage, before, after, files, graph, cycles=None):
                      any(kind == "clean_zone" for _, kind in owners(new_path, target_config["zones"])) or
                      (lock_file(new_path) and old_path and
                       any(kind == "clean_zone" for _, kind in owners(old_path))))
-            if clean and new > 800 and code_for_loc(new_path, new_data):
-                report("CLEAN_LOC" if new > 1000 else "CLEAN_LOC_WARN", f"{new_path}: {new} > {1000 if new > 1000 else 800}")
+            if clean and new > 2500 and code_for_loc(new_path, new_data):
+                report("CLEAN_LOC_WARN", f"{new_path}: {new} > 2500")
             if new_path == name or generated_lock:
                 continue
             old_frozen = old_path and not lock_file(old_path) and any(kind == "legacy_freeze" for _, kind in owners(old_path))

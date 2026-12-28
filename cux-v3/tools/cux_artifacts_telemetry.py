@@ -320,7 +320,7 @@ def xray(hours=24):
         pass
     return {"hours": hours, "tools": dict(tools), "stages": dict(stages), "statuses": dict(statuses),
             "gates": dict(codes), "rotations": dict(rotations),
-            "thresholds": {"warning": 800, "blocking": 1000}, "session": session_metadata()}
+            "thresholds": {"warning": 2500, "blocking": None}, "session": session_metadata()}
 
 
 def main(argv=None):

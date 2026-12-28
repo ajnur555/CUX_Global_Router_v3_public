@@ -31,7 +31,7 @@ def _origin(receipt, history):
         operation = attempts[0].get("operation_id")
         matches = [index for index, digest in enumerate(history)
                    if str(uuid.uuid5(namespace, digest)) == operation]
-        if len(matches) != 1:
+        if not matches or any(history[index] != history[matches[0]] for index in matches[1:]):
             raise ValueError("first attempt has no unique checkpoint revision")
         return matches[0]
     marker = receipt["routine_creation_checkpoint"]
@@ -50,7 +50,7 @@ def operation_origin(receipt):
         raise ValueError("invalid creation attempts")
     operation = attempts[0].get("operation_id") if attempts else receipt.get("operation_id")
     marker = receipt.get("routine_operation_checkpoint")
-    if marker is not None:
+    if "routine_operation_checkpoint" in receipt:
         if (not isinstance(marker, dict) or set(marker) != {"handoff_sha256", "revision_count"}
                 or type(marker["revision_count"]) is not int
                 or not 0 <= marker["revision_count"] < len(history)
@@ -63,7 +63,7 @@ def operation_origin(receipt):
             matches = [i for i, digest in enumerate(history) if str(uuid.uuid5(source, digest)) == operation]
         except (ValueError, KeyError, TypeError, AttributeError):
             raise ValueError("invalid operation origin") from None
-        if len(matches) != 1:
+        if not matches or any(history[index] != history[matches[0]] for index in matches[1:]):
             raise ValueError("operation origin missing or ambiguous in checkpoint history")
         index = matches[0]
     try:

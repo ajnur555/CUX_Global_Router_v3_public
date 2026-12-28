@@ -25,11 +25,16 @@ from cux_runner import RequestError, attach_rotation, reuse_requested, run_reque
 import cux_artifacts_telemetry as telemetry
 
 
-_SOLO_CALLER_ROLES = {'coordinator', 'architect', 'consultant', 'security_officer'}
+_SOLO_CALLER_ROLES = {'coordinator', 'architect', 'consultant', 'security_officer',
+                      'designer', 'lawyer', 'marketer', 'optimizer'}
 _ROLE_ALIASES = {
     'coordinator': 'coordinator', 'координатор': 'coordinator',
     'architect': 'architect', 'архитектор': 'architect',
     'consultant': 'consultant', 'консультант': 'consultant',
+    'designer': 'designer', 'дизайнер': 'designer',
+    'lawyer': 'lawyer', 'юрист': 'lawyer',
+    'marketer': 'marketer', 'маркетолог': 'marketer',
+    'optimizer': 'optimizer', 'оптимизация': 'optimizer',
     'security_officer': 'security_officer', 'security-officer': 'security_officer',
     'security officer': 'security_officer', 'security': 'security_officer', 'безопасность': 'security_officer',
     'executor': 'executor', 'исполнитель': 'executor',

@@ -1,5 +1,6 @@
 """Regression cases for the 0028 wire and operation identity primitives."""
 import copy
+from datetime import datetime, timezone
 import hashlib
 import importlib
 import inspect
@@ -22,7 +23,9 @@ import cux_routine_client_device_grants_g9 as g9
 import cux_routine_client_device_grants_g8 as g8
 import cux_routine_client_device_grants as grants
 import cux_routine_client_device_grants_origin as origin
+import cux_routine_client_device_grants_storage as grant_storage
 import cux_routine_client_creation as creation
+import cux_routine_evidence as routine_evidence
 
 
 class G8ReceiptProjectionTests(unittest.TestCase):
@@ -310,8 +313,7 @@ class DeviceGrantTests(unittest.TestCase):
         receipt["creation_attempts"] = [{"operation_id": operation}]
         self.assertEqual(origin.operation_origin(receipt), 0)
         receipt["checkpoint_revisions"].append(old)
-        with self.assertRaises(ValueError):
-            origin.operation_origin(receipt)
+        self.assertEqual(origin.operation_origin(receipt), 0)
         receipt["checkpoint_revisions"] = [fresh]
         with self.assertRaises(ValueError):
             origin.operation_origin(receipt)
@@ -375,9 +377,17 @@ class DeviceGrantTests(unittest.TestCase):
 
         ambiguous = copy.deepcopy(base)
         ambiguous["checkpoint_revisions"] = [initial]
+        ambiguous["handoff_sha256"] = refreshed
         ambiguous.pop("routine_operation_checkpoint", None)
-        with self.assertRaises(ValueError):
-            origin.remember_operation(ambiguous, ValueError, refresh_digest=initial)
+        original_uuid5 = uuid.uuid5
+
+        def colliding_uuid5(namespace, digest):
+            if digest in (initial, refreshed):
+                return uuid.UUID(operation)
+            return original_uuid5(namespace, digest)
+        with patch.object(origin.uuid, "uuid5", side_effect=colliding_uuid5):
+            with self.assertRaises(ValueError):
+                origin.remember_operation(ambiguous, ValueError, refresh_digest=initial)
 
     def test_registration_digest_and_ordered_successor_keys(self):
         keys = ["a" * 32, "b" * 32]
@@ -712,6 +722,356 @@ class DeviceGrantFlowTests(unittest.TestCase):
                 core.RecipientClient.prepare_device_grants(source)
             prepare.assert_not_called()
         self.transport.assert_not_called()
+
+    def test_save_device_key_once_is_idempotent_and_rejects_a_conflicting_key(self):
+        operation = str(uuid.uuid4())
+        slot = core.ProtectedStorage.device_key(self.owner, operation, "issuer-source")
+        first = b"A" * 43
+        other = b"B" * 43
+
+        grant_storage.save_device_key_once(slot, first, operation)
+        self.assertEqual(slot.read(), first)
+        grant_storage.save_device_key_once(slot, first, operation)
+        self.assertEqual(slot.read(), first)
+        with self.assertRaises(core.RoutineError):
+            grant_storage.save_device_key_once(slot, other, operation)
+        self.assertEqual(slot.read(), first)
+
+
+class RoutineClientTwoGenerationIssuerTests(unittest.TestCase):
+    """Standard 0028 issuer transitions across a real local CUX release/accept."""
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.xdg = self.root / "xdg"
+        self.codex_home = self.root / "codex"
+        stack.enter_context(patch.dict(os.environ, {
+            "XDG_DATA_HOME": str(self.xdg),
+            "XDG_STATE_HOME": str(self.root / "state"),
+            "CODEX_HOME": str(self.codex_home),
+        }))
+        stack.enter_context(patch.object(
+            core.handoff, "_successor_profile",
+            side_effect=lambda source_id, thinking=None, **kwargs: {
+                "successor_model": "gpt-6.3-astra",
+                "successor_thinking": thinking or "xhigh",
+            },
+        ))
+        self.transport = stack.enter_context(patch.object(grants.DeviceGrantTransport, "request"))
+        self.project_id = str(uuid.uuid4())
+        self.direction_id = "issuer.rotate"
+
+    def _handle(self, actor, request):
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": actor}):
+            return core.handoff.handle(request)
+
+    def _receipt(self, source_id):
+        root = core.handoff._test_root(None, source_id, create=False)
+        return core.handoff._read_receipt(root / "CREATION-RECEIPT.json")
+
+    def _write_native_session_input(self, thread_id):
+        """Use isolated native session metadata input for the standard context reader."""
+        now = datetime.now(timezone.utc)
+        day = now.strftime("%Y/%m/%d")
+        stamp = now.strftime("%Y-%m-%dT%H-%M-%S")
+        directory = self.codex_home / "sessions" / day
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"rollout-{stamp}-{thread_id}.jsonl"
+        record = {
+            "type": "session_meta",
+            "payload": {
+                "id": thread_id,
+                "timestamp": now.isoformat().replace("+00:00", "Z"),
+            },
+        }
+        path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    def _create_pair(self, source_id, successor_id, source_title):
+        request = {
+            "action": "prepare",
+            "source_thread_id": source_id,
+            "project_id": self.project_id,
+            "source_title": source_title,
+            "goal": "Exercise the standard issuer succession path.",
+            "status": "Isolated Linux client test setup.",
+            "active_dev_assignments": [],
+            "evidence_hashes": ["a" * 64],
+            "next_action": "Continue with the next issuer generation.",
+            "user_constraints": ["Use only local test storage and transport inputs."],
+            "non_goals": ["No publication, installation, or project access."],
+            "exact_checkout": "isolated <DEV_SERVER> test checkout",
+            "changed_files": ["tests/test_cux_routine_client_device_grants.py"],
+            "dirty_state": "Isolated test data only.",
+            "clean_checkpoint": True,
+            "cleanup_confirmed": True,
+            "active_subagents": 0,
+            "pending_operations": [],
+            "admission_closed": True,
+            "main_current_context_reviewed": True,
+            "work_inventory_complete": True,
+            "drain_evidence_ref": "test-input:empty-started-work-inventory",
+            "drain_status": "complete",
+            "open_started_work": [],
+            "completed_work": ["No active operation before pair creation."],
+            "unstarted_backlog": ["No additional work in this isolated test."],
+            "project_connection": "connected",
+            "canonical_direction": self.direction_id,
+            "project_readback_confirmed": True,
+            "project_readback_ref": "test-input:initial-project-readback",
+        }
+        prepared = self._handle(source_id, request)
+        self.assertEqual(prepared["status"], "prepared")
+
+        pending = self._handle(source_id, {
+            "action": "mark_pending_creation",
+            "source_thread_id": source_id,
+            "clean_checkpoint": True,
+            "cleanup_confirmed": True,
+            "active_subagents": 0,
+            "pending_operations": [],
+            "admission_closed": True,
+            "main_current_context_reviewed": True,
+            "work_inventory_complete": True,
+            "drain_evidence_ref": "test-input:empty-started-work-inventory",
+            "drain_status": "complete",
+            "active_dev_assignments": [],
+            "open_started_work": [],
+            "completed_work": ["No active operation before pair creation."],
+            "unstarted_backlog": ["No additional work in this isolated test."],
+            "native_identity": {
+                "host_id": "local",
+                "project_id": self.project_id,
+                "cwd": "F:\\GPT",
+            },
+            "successor_access_preflight": {
+                "project_id": self.project_id,
+                "canonical_direction": self.direction_id,
+                "access_mode": "existing_credential",
+                "access_evidence_ref": "test-input:existing-credential-readback",
+                "continuation_evidence_ref": "test-input:continuation-readback",
+            },
+        })
+        self.assertEqual(pending["status"], "pending_creation")
+        self._write_native_session_input(successor_id)
+
+        created = self._handle(source_id, {
+            "action": "record_created",
+            "source_thread_id": source_id,
+            "successor_thread_id": successor_id,
+            "successor_id_kind": "thread_id",
+            "project_id": self.project_id,
+            "tool_ref": "test-input:native-created-thread-readback",
+        })
+        self.assertEqual(created["status"], "created")
+        self.assertEqual(created["receipt"]["successor_thread_id"], successor_id)
+        return created["receipt"]
+
+    def _assignment(self, thread_id, token_id):
+        owner = dict(project_id="workspace", native_project_id=self.project_id,
+                     device_id="device-issuer", direction_id=self.direction_id,
+                     principal_user_id="issuer-subject", thread_id=thread_id)
+        restrictions = dict(project_id=owner["project_id"], native_project_id=self.project_id,
+                            device_id=owner["device_id"], approval_ref="issuer-approval",
+                            deny=[], not_before=None, expires_at=None,
+                            conditions={"issuer_generation": True})
+        binding = dict(token_id=token_id, profile="issuer", scope=["issuer.rotate"],
+                       restrictions=restrictions)
+        return dict(owner, grant_id="issuer-grant", bindings=[binding])
+
+    @staticmethod
+    def _owner(assignment):
+        return {key: assignment[key] for key in grants._B}
+
+    @staticmethod
+    def _me(assignment, binding):
+        return 200, dict(RoutineClientTwoGenerationIssuerTests._owner(assignment),
+                         grant_id=assignment["grant_id"], bindings=[binding],
+                         current=True, confirmed=True)
+
+    @staticmethod
+    def _pending(sender):
+        pending = {key: sender.document[key] for key in grants._R}
+        pending.update(
+            stage_handoff_sha256=sender.document["handoff_sha256"],
+            stage_digest=grants.request_digest(sender.raw),
+            principal_user_id=sender.source["principal_user_id"],
+            status="pending",
+            old_credential_revoked=False,
+            event_id="stage",
+            bindings=[dict(binding, source_token_id=binding["token_id"], token_id=None)
+                      for binding in sender.source["bindings"]],
+        )
+        return pending
+
+    def _rotate(self, source, targets, credentials, source_id, successor_id, new_token_id):
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": source_id}):
+            sender = core.SourceClient.device_grants(
+                source, targets, credentials, g8=None, g9=None)
+        self.assertIsNone(sender.g8)
+        self.assertIsNone(sender._g9_evidence)
+        pending = self._pending(sender)
+        self.transport.reset_mock()
+        self.transport.side_effect = [
+            (404, {"code": "rotation_absent"}),
+            self._me(source, source["bindings"][0]),
+            (201, pending),
+            (200, pending),
+        ]
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": source_id}):
+            self.assertEqual(sender.stage_once(), pending)
+
+        confirmed = dict(
+            pending,
+            status="confirmed",
+            old_credential_revoked=True,
+            event_id="confirm",
+            bindings=[dict(pending["bindings"][0], token_id=new_token_id)],
+        )
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": successor_id}):
+            recipient = core.RecipientClient.device_grants(source, targets)
+            self.transport.reset_mock()
+            self.transport.side_effect = [
+                (200, pending),
+                (200, confirmed),
+                (200, confirmed),
+                self._me(dict(source, thread_id=successor_id),
+                         {key: value for key, value in confirmed["bindings"][0].items()
+                          if key != "source_token_id"}),
+            ]
+            self.assertEqual(recipient.confirm_once(), confirmed)
+        self.assertIsNone(recipient.g8)
+        self.assertIsNone(recipient._g9_evidence)
+
+        revoked = dict(confirmed)
+        revoked.pop("principal_user_id")
+        revoked["bindings"] = [
+            {key: binding[key] for key in ("source_token_id", "token_id")}
+            for binding in confirmed["bindings"]
+        ]
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": source_id}):
+            self.transport.reset_mock()
+            self.transport.side_effect = [(200, revoked)]
+            self.assertEqual(sender.readback(), revoked)
+            readback_ref = sender.readback_ref()
+        return sender, recipient, confirmed, readback_ref
+
+    def _release_accept(self, source_id, successor_id, readback_ref):
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": source_id}):
+            connected = core.handoff.handle({
+                "action": "mark_project_connected",
+                "source_thread_id": source_id,
+                "successor_thread_id": successor_id,
+                "project_id": self.project_id,
+                "canonical_direction": self.direction_id,
+                "project_readback_confirmed": True,
+                "tool_ref": readback_ref,
+            })
+            self.assertEqual(connected["status"], "connected")
+            receipt = self._receipt(source_id)
+            release = core.handoff.handle({
+                "action": "release_ownership",
+                "source_thread_id": source_id,
+                "successor_thread_id": successor_id,
+                "project_id": self.project_id,
+                "checkpoint_sha256": receipt["handoff_sha256"],
+                "clean_checkpoint": True,
+                "cleanup_confirmed": True,
+                "active_subagents": 0,
+                "pending_operations": [],
+                **receipt["drain_snapshot"],
+            })
+            self.assertTrue(release["ownership_released"])
+        receipt = self._receipt(source_id)
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": successor_id}):
+            accepted = core.handoff.handle({
+                "action": "accept_ownership",
+                "source_thread_id": source_id,
+                "successor_thread_id": successor_id,
+                "project_id": self.project_id,
+                "operation_id": receipt["operation_id"],
+                "release_id": release["release_id"],
+                "handoff_sha256": receipt["handoff_sha256"],
+            })
+        self.assertTrue(accepted["ownership_accepted"])
+        return accepted, receipt
+
+    def test_issuer_continues_through_two_standard_generations_after_real_accept(self):
+        source_id, successor_id, final_id = (str(uuid.uuid4()) for _ in range(3))
+        first_receipt = self._create_pair(source_id, successor_id, "Issuer flow v1.8")
+        first_operation = first_receipt["operation_id"]
+        first_source = self._assignment(source_id, "issuer-v18")
+
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": source_id}):
+            source_owner = self._owner(first_source)
+            source_slot = core.ProtectedStorage.device_key(
+                source_owner, str(uuid.uuid4()), first_source["bindings"][0]["token_id"])
+            source_slot.prepare_device_key()
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": successor_id}):
+            first_targets = core.RecipientClient.prepare_device_grants(first_source)
+        first_sender, _, first_confirmed, first_ref = self._rotate(
+            first_source, first_targets, [source_slot], source_id, successor_id, "issuer-v19")
+        self.assertEqual(first_sender.document["operation_id"], first_operation)
+        first_accepted, _ = self._release_accept(source_id, successor_id, first_ref)
+        self.assertTrue(first_accepted["ownership_accepted"])
+
+        first_stage = grants._saved(first_sender.origin.load("T"), grants.stage_bytes)
+        first_source_binding_id = first_stage["bindings"][0]["source_token_id"]
+        self.assertEqual(first_source_binding_id, first_confirmed["bindings"][0]["source_token_id"])
+        second_source = dict(
+            first_source,
+            thread_id=successor_id,
+            bindings=[{key: value for key, value in first_confirmed["bindings"][0].items()
+                       if key != "source_token_id"}],
+        )
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": successor_id}):
+            second_source_owner = self._owner(second_source)
+            inherited_slot = core.ProtectedStorage.device_key(
+                second_source_owner, first_operation, first_source_binding_id)
+            inherited_key = inherited_slot.read()
+        self.assertEqual(inherited_slot._identity.label, "key:" + first_source_binding_id)
+        self.assertEqual(inherited_slot._identity.account(first_operation), inherited_slot._account)
+
+        identity = core.AssignmentIdentity(
+            project_id=second_source["project_id"],
+            native_project_id=second_source["native_project_id"],
+            thread_id=second_source["thread_id"],
+            device_id=second_source["device_id"],
+            direction_id=second_source["direction_id"],
+            principal_user_id=second_source["principal_user_id"],
+            token_id=second_source["bindings"][0]["token_id"],
+            profile="issuer",
+            created_epoch=1,
+            api_only=True,
+            courier_continuity=False,
+            previous_known=True,
+            previous=core.PreviousAssignment(
+                first_operation, source_id, first_source["device_id"], first_source_binding_id),
+            issuer_grant_id=second_source["grant_id"],
+        )
+        first_binding = second_source["bindings"][0]
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": successor_id}):
+            routine_evidence.check_r2_device_journal(
+                identity, second_source, first_binding, inherited_slot,
+                inherited_key.decode("ascii"), first_operation, core=core, wire=grants)
+            self.transport.reset_mock()
+            self.transport.side_effect = [self._me(second_source, first_binding)]
+            routine_evidence.check_r2_current(
+                identity, second_source, first_binding, inherited_key.decode("ascii"), wire=grants)
+            self.assertEqual([call.args[0] for call in self.transport.call_args_list], ["me"])
+
+        self._create_pair(successor_id, final_id, "Issuer flow v1.9")
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": final_id}):
+            second_targets = core.RecipientClient.prepare_device_grants(second_source)
+        self.assertEqual(second_targets[0]["source_token_id"], second_source["bindings"][0]["token_id"])
+        second_sender, _, second_confirmed, second_ref = self._rotate(
+            second_source, second_targets, [inherited_slot], successor_id, final_id, "issuer-v110")
+        self.assertEqual(second_sender.keys, [inherited_key.decode("ascii")])
+        self.assertEqual(second_sender.document["bindings"][0]["source_token_id"], "issuer-v19")
+        self.assertEqual(second_confirmed["bindings"][0]["source_token_id"], "issuer-v19")
+        second_accepted, _ = self._release_accept(successor_id, final_id, second_ref)
+        self.assertTrue(second_accepted["ownership_accepted"])
 
 
 class DeviceGrantTransportTests(unittest.TestCase):

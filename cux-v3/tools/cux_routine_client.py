@@ -115,7 +115,7 @@ def prepared_source(source_id, project_id, direction):
             or receipt.get("project_id") != project_id or not direction
             or receipt.get("canonical_direction") != direction
             or type(receipt.get("creation_attempt")) is not int or receipt["creation_attempt"] != 0
-            or receipt.get("creation_attempts") != [] or receipt.get("successor_thread_id") is not None
+            or receipt.get("creation_attempts", []) != [] or receipt.get("successor_thread_id") is not None
             or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
             or not creation.operation_origin_valid(receipt)):
         raise RoutineError("source receipt is not a connected first-attempt preparation")

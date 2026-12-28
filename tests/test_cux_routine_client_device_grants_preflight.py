@@ -354,6 +354,127 @@ class ReadOnlyPreflightTests(ExactPairTestCase):
 
 
 class G9LocalReadyTests(ExactPairTestCase):
+    def test_confirm_lost_response_pending_does_not_repeat_and_confirmed_reads_back(self):
+        rotation = object.__new__(flow.Rotation)
+        rotation.sender = False
+        rotation.document = dict(operation_id=OPERATION, source_thread_id=SOURCE,
+                                 successor_thread_id=TARGET)
+        records = {}
+        rotation.journal = SimpleNamespace(load=Mock(side_effect=records.get),
+                                           save=Mock(side_effect=records.__setitem__))
+        rotation._validate = Mock()
+        rotation._load = Mock()
+        rotation._check_response = Mock(side_effect=lambda response, **kwargs: response)
+        rotation._remember = Mock()
+        rotation._confirmation = Mock(return_value=b"confirmation")
+        pending, confirmed = {"status": "pending"}, {"status": "confirmed"}
+        rotation._request = Mock(side_effect=[(200, pending), (None, None), (200, pending),
+                                              (200, pending), (200, confirmed)])
+        with self.assertRaises(wire.RoutineError):
+            rotation.confirm_once()
+        with self.assertRaises(wire.RoutineError):
+            rotation.confirm_once()
+        self.assertEqual(rotation.confirm_once(), confirmed)
+        self.assertEqual([call.args[0] for call in rotation._request.call_args_list],
+                         ["rotation", "rotate-confirm", "rotation", "rotation", "rotation"])
+        self.assertEqual(records["rotate-confirm"], b"confirmation")
+        self.assertEqual(rotation._remember.call_args.args[0], confirmed)
+
+    def test_confirmed_get_is_not_published_by_status_read(self):
+        operation = object.__new__(flow.Rotation)
+        operation.sender = False
+        operation.document = dict(operation_id=OPERATION, source_thread_id=SOURCE,
+                                  successor_thread_id=TARGET)
+        operation._validate = Mock()
+        operation._request = Mock(return_value=(200, {"status": "confirmed"}))
+        operation._check_response = Mock(return_value={"status": "confirmed"})
+        operation._remember = Mock()
+        self.assertEqual(operation._get(), {"status": "confirmed"})
+        operation._remember.assert_not_called()
+
+    def test_confirmed_post_and_get_must_match_before_record(self):
+        for get_result, should_publish in (({"status": "confirmed"}, True),
+                                           ({"status": "confirmed", "event_id": "other"}, False)):
+            with self.subTest(get_result=get_result):
+                operation = object.__new__(flow.Rotation)
+                operation.sender = False
+                operation.document = dict(operation_id=OPERATION, source_thread_id=SOURCE,
+                                          successor_thread_id=TARGET)
+                operation._g9_evidence = {"exact": True}
+                operation.journal = SimpleNamespace(load=Mock(return_value=None), save=Mock())
+                operation._validate = Mock()
+                operation._request = Mock(side_effect=[(200, {"status": "confirmed"}),
+                                                       (200, {"status": "confirmed"})])
+                operation._check_response = Mock(side_effect=[{"status": "confirmed"}, get_result])
+                operation._remember = Mock()
+                if should_publish:
+                    self.assertEqual(operation._post("rotate-confirm", b"confirmation", 200,
+                                                     "confirmed"), get_result)
+                    operation._remember.assert_called_once_with(get_result)
+                else:
+                    with self.assertRaises(wire.RoutineError):
+                        operation._post("rotate-confirm", b"confirmation", 200, "confirmed")
+                    operation._remember.assert_not_called()
+
+    def test_confirm_other_rotation_and_registration_keep_existing_behavior(self):
+        for cls in (flow.Rotation, flow.Registration):
+            with self.subTest(operation=cls.__name__):
+                operation = object.__new__(cls)
+                operation.sender = False
+                operation.document = dict(operation_id="other", source_thread_id=SOURCE,
+                                          successor_thread_id=TARGET)
+                operation.journal = SimpleNamespace(load=Mock(return_value=b"previous attempt"))
+                operation._validate = Mock()
+                operation._load = Mock()
+                operation._get = Mock(return_value={"status": "pending"})
+                operation._confirmation = Mock(return_value=b"confirmation")
+                operation._post = Mock(return_value={"status": "confirmed"})
+                self.assertEqual(operation.confirm_once(), {"status": "confirmed"})
+                operation._post.assert_called_once()
+                operation.journal.load.assert_not_called()
+
+    def test_source_rotation_collects_target_from_local_verifier(self):
+        source = assignment()
+        migration = migration_for(source)
+        migration.update(source=copy.deepcopy(source), operation_id=OPERATION,
+                         successor_thread_id=TARGET, creation_attempt=1, stage_digest=None)
+        receipt = dict(source_thread_id=SOURCE, successor_thread_id=TARGET,
+                       project_id=source["native_project_id"], operation_id=OPERATION,
+                       canonical_direction=source["direction_id"], creation_attempt=1,
+                       handoff_sha256="a" * 64)
+        context = core.LocalContext(Path("C:/local/Handoffs/source"), "source", SOURCE, receipt, 123)
+        client = SimpleNamespace(ProtectedStorage=core.ProtectedStorage,
+                                 created_context=Mock(return_value=context), _revalidate=Mock(),
+                                 handoff=SimpleNamespace(_current_thread_id=Mock(return_value=SOURCE)),
+                                 creation=SimpleNamespace(known_binding_digest=Mock(return_value=True)))
+        slot = object.__new__(g8.SourceSlot)
+        slot._core = client
+        slot._identity = SimpleNamespace(thread_id=SOURCE, profile="issuer")
+        slot._current = copy.deepcopy(source)
+        slot._migration = copy.deepcopy(migration)
+        slot.matches = Mock(return_value=True)
+        slot._check_assignment = Mock()
+        slot.read = Mock(return_value=b"A" * 32)
+        evidence = dict(migration=migration, plan_bytes=b"plan", plan_sha="b" * 64,
+                        ready_sha="c" * 64)
+        target_hash = hashlib.sha256(b"B" * 32).hexdigest()
+        with patch.object(g9, "read_prepared_hash", return_value=target_hash) as read_hash, \
+             patch.object(flow, "DeviceJournal"), patch.object(wire, "DeviceGrantTransport"):
+            rotation = flow.Rotation(client, source, None, None, role="source", g9=evidence, g8=slot)
+            self.assertEqual(rotation.document["bindings"], [dict(
+                source_token_id=source["bindings"][0]["token_id"], new_token_hash=target_hash)])
+            rotation._validate()
+            self.assertEqual(read_hash.call_count, 2)
+            with self.assertRaises(wire.RoutineError):
+                flow.Rotation(client, source, rotation.document["bindings"], None,
+                              role="source", g9=evidence, g8=slot)
+            rotation.journal.load.side_effect = lambda name: b"previous attempt" if name == "rotate-stage" else None
+            with patch.object(rotation, "_load"), patch.object(rotation, "_get", return_value=None), \
+                 patch.object(rotation, "_post") as post:
+                with self.assertRaises(wire.RoutineError):
+                    rotation.stage_once()
+                post.assert_not_called()
+
     def test_successor_rotation_requires_confirmed_exact_source_and_target(self):
         source = assignment()
         receipt = dict(source_thread_id=SOURCE, successor_thread_id=TARGET,
@@ -363,9 +484,9 @@ class G9LocalReadyTests(ExactPairTestCase):
         context = core.LocalContext(Path("C:/local/Handoffs/source"), "successor", TARGET,
                                     receipt, 123)
         client = SimpleNamespace(created_context=Mock(return_value=context), _revalidate=Mock(),
+                                 handoff=SimpleNamespace(_current_thread_id=Mock(return_value=TARGET)),
                                  creation=SimpleNamespace(receipt_revision=Mock(return_value=True)))
         token = "A" * 32
-        targets = [dict(source_token_id="issuer-a", new_token_hash=hashlib.sha256(token.encode()).hexdigest())]
         projection = dict(source=copy.deepcopy(source), operation_id=OPERATION,
                           successor_thread_id=TARGET, creation_attempt=1, confirmed=True)
         evidence = dict(plan_bytes=b"plan", plan_sha="b" * 64, ready_sha="c" * 64,
@@ -375,15 +496,17 @@ class G9LocalReadyTests(ExactPairTestCase):
         with patch.object(flow, "DeviceJournal", return_value=journal), \
              patch.object(wire, "DeviceGrantTransport"), \
              patch.object(g9, "_validated_plan", return_value=plan), \
-             patch.object(g9, "_read_prepared", return_value=token) as read_slot:
-            rotation = flow.Rotation(client, source, targets, None, role="successor", g9=evidence)
+             patch.object(g9, "_read_prepared", return_value=token) as read_slot, \
+             patch.object(g9, "_read_prepared_verifier", return_value=(
+                 hashlib.sha256(token.encode()).hexdigest().encode(), plan)):
+            rotation = flow.Rotation(client, source, None, None, role="successor", g9=evidence)
             self.assertEqual(rotation.keys, [token])
             client.creation.receipt_revision.assert_called()
             read_slot.assert_called()
             for change in ("missing", "grant", "binding", "target_binding", "target_key"):
                 with self.subTest(change=change):
                     actual_source = copy.deepcopy(source)
-                    actual_targets = copy.deepcopy(targets)
+                    actual_targets = None
                     actual_evidence = copy.deepcopy(evidence)
                     if change == "missing":
                         del actual_evidence["source_projection"]
@@ -392,13 +515,121 @@ class G9LocalReadyTests(ExactPairTestCase):
                     elif change == "binding":
                         actual_source["bindings"][0]["restrictions"]["approval_ref"] = "other"
                     elif change == "target_binding":
-                        actual_targets[0]["source_token_id"] = "other"
+                        actual_targets = [dict(source_token_id="other", new_token_hash="f" * 64)]
                     else:
-                        actual_targets[0]["new_token_hash"] = "f" * 64
+                        actual_targets = [dict(source_token_id="issuer-a", new_token_hash="f" * 64)]
                     with self.assertRaises(wire.RoutineError):
                         flow.Rotation(client, actual_source, actual_targets, None,
                                       role="successor", g9=actual_evidence)
             journal.save.assert_not_called()
+
+    def test_confirmed_key_is_read_back_before_recipient_record_is_saved(self):
+        source = assignment()
+        receipt = dict(source_thread_id=SOURCE, successor_thread_id=TARGET,
+                       project_id=source["native_project_id"], operation_id=OPERATION,
+                       canonical_direction=source["direction_id"], creation_attempt=1,
+                       handoff_sha256="a" * 64)
+        context = core.LocalContext(Path("C:/local/Handoffs/source"), "successor", TARGET,
+                                    receipt, 123)
+        events = []
+
+        def before_write(_):
+            from contextlib import contextmanager
+            @contextmanager
+            def locked():
+                events.append("lock")
+                yield
+                events.append("unlock")
+            return locked()
+
+        client = SimpleNamespace(handoff=SimpleNamespace(_current_thread_id=Mock(return_value=TARGET)),
+                                 _before_write=before_write)
+        rotation = object.__new__(flow.Rotation)
+        rotation.sender = False
+        rotation.context = context
+        rotation.document = dict(operation_id=OPERATION, source_thread_id=SOURCE,
+                                 successor_thread_id=TARGET, bindings=[])
+        rotation.source = source
+        rotation.owner = dict(source, thread_id=TARGET)
+        rotation.raw = b"stage"
+        rotation.keys = ["A" * 32]
+        rotation.core = client
+        rotation._g9_evidence = {"exact": True}
+        rotation._validate = Mock(side_effect=lambda: events.append("validate"))
+        rotation._current = Mock(side_effect=lambda _: events.append("me"))
+        rotation.journal = SimpleNamespace(load=Mock(return_value=None),
+                                           save=Mock(side_effect=lambda *args: events.append("confirmed")))
+        result = rotation_response(source, receipt, "confirmed", "e" * 64)
+        result["bindings"] = [dict(source["bindings"][0], source_token_id="issuer-a",
+                                   token_id="next-issuer")]
+        slot = object()
+
+        def store(*args):
+            events.append("store")
+
+        def readback(*args, **kwargs):
+            events.append("readback")
+            return rotation.keys
+
+        with patch.object(flow, "_target_slots", return_value=[slot]), \
+             patch.object(flow, "save_device_key_once", side_effect=store), \
+             patch.object(flow, "_read_keys", side_effect=readback), \
+             patch.object(wire, "check_rotation", return_value=result), \
+             patch.object(wire, "check_new_keys"):
+            flow.Rotation._remember(rotation, result)
+
+        self.assertEqual(events, ["me", "validate", "lock", "store", "readback", "unlock", "confirmed"])
+        expected_assignment = dict(flow._target(source, context), grant_id=source["grant_id"],
+                                   bindings=[dict(source["bindings"][0], token_id="next-issuer")])
+        rotation._current.assert_called_once_with(expected_assignment)
+
+    def test_g9_write_or_lock_conflict_does_not_publish_confirmed(self):
+        source = assignment()
+        receipt = dict(source_thread_id=SOURCE, successor_thread_id=TARGET,
+                       project_id=source["native_project_id"], operation_id=OPERATION,
+                       canonical_direction=source["direction_id"], creation_attempt=1,
+                       handoff_sha256="a" * 64)
+        context = core.LocalContext(Path("C:/local/Handoffs/source"), "successor", TARGET,
+                                    receipt, 123)
+        for failure in ("concurrent write lock", "different protected key", "readback mismatch"):
+            with self.subTest(failure=failure):
+                client = SimpleNamespace(handoff=SimpleNamespace(_current_thread_id=Mock(return_value=TARGET)))
+                if failure == "concurrent write lock":
+                    client._before_write = Mock(side_effect=wire.RoutineError("locked"))
+                else:
+                    from contextlib import nullcontext
+                    client._before_write = Mock(return_value=nullcontext())
+                rotation = object.__new__(flow.Rotation)
+                rotation.sender = False
+                rotation.context = context
+                rotation.document = dict(operation_id=OPERATION, source_thread_id=SOURCE,
+                                         successor_thread_id=TARGET, bindings=[])
+                rotation.source = source
+                rotation.owner = dict(source, thread_id=TARGET)
+                rotation.raw = b"stage"
+                rotation.keys = ["A" * 32]
+                rotation.core = client
+                rotation._g9_evidence = {"exact": True}
+                rotation._validate = Mock()
+                rotation._current = Mock()
+                rotation.journal = SimpleNamespace(load=Mock(return_value=None), save=Mock())
+                result = rotation_response(source, receipt, "confirmed", "e" * 64)
+                result["bindings"] = [dict(source["bindings"][0], source_token_id="issuer-a",
+                                           token_id="next-issuer")]
+                with patch.object(flow, "_target_slots", return_value=[object()]), \
+                     patch.object(flow, "save_device_key_once",
+                                  side_effect=wire.RoutineError(failure) if failure == "different protected key" else None) as store, \
+                     patch.object(flow, "_read_keys", return_value=["B" * 32]) as readback, \
+                     patch.object(wire, "check_rotation", return_value=result), \
+                     patch.object(wire, "check_new_keys"):
+                    with self.assertRaises(wire.RoutineError):
+                        flow.Rotation._remember(rotation, result)
+                if failure == "readback mismatch":
+                    store.assert_called_once()
+                    readback.assert_called_once()
+                else:
+                    readback.assert_not_called()
+                rotation.journal.save.assert_not_called()
 
     def test_exact_plan_ready_and_protected_target_are_read_locally(self):
         source = assignment()
@@ -449,6 +680,8 @@ class G9LocalReadyTests(ExactPairTestCase):
         client = SimpleNamespace(windows_dpapi=SimpleNamespace(local_appdata=lambda **_: local),
                                  RoutineError=wire.RoutineError,
                                  created_context=Mock(return_value=context), _revalidate=Mock(),
+                                 handoff=SimpleNamespace(_current_thread_id=Mock(return_value=TARGET)),
+                                 _native_epoch=Mock(return_value=123),
                                  creation=SimpleNamespace(receipt_revision=Mock(return_value=True)))
         reads = []
 
@@ -474,17 +707,29 @@ class G9LocalReadyTests(ExactPairTestCase):
             with self.assertRaises(wire.RoutineError):
                 g9._read_prepared(client, context, validated, plan_sha, "0" * 64,
                                   expected_device_id=source["device_id"])
+            reads.clear()
+            source_context = core.LocalContext(context.root, "source", SOURCE, receipt, 456)
+            client.handoff._current_thread_id.return_value = SOURCE
+            source_hash = g9.read_prepared_hash(
+                client, source_context, source, plan_bytes, plan_sha, ready_sha)
+            self.assertEqual(source_hash, hashlib.sha256(token).hexdigest())
+            self.assertNotIn(recipient_path, reads)
             projection = dict(source=copy.deepcopy(source), operation_id=OPERATION,
                               successor_thread_id=TARGET, creation_attempt=1, confirmed=True)
-            target = [dict(source_token_id=source["bindings"][0]["token_id"],
-                           new_token_hash=hashlib.sha256(token).hexdigest())]
             evidence = dict(plan_bytes=plan_bytes, plan_sha=plan_sha, ready_sha=ready_sha,
                             source_projection=projection)
-            self.assertEqual(flow.Rotation(client, source, target, None, role="successor",
-                                           g9=evidence).keys, [token.decode("ascii")])
+            client.handoff._current_thread_id.return_value = TARGET
+            rotation = flow.Rotation(client, source, None, None, role="successor", g9=evidence)
+            self.assertEqual(rotation.keys, [token.decode("ascii")])
+            self.assertEqual(rotation.document["bindings"], [dict(
+                source_token_id=source["bindings"][0]["token_id"],
+                new_token_hash=hashlib.sha256(token).hexdigest())])
+            with self.assertRaises(wire.RoutineError):
+                flow.Rotation(client, source, rotation.document["bindings"], None,
+                              role="successor", g9=evidence)
             evidence["ready_sha"] = "0" * 64
             with self.assertRaises(wire.RoutineError):
-                flow.Rotation(client, source, target, None, role="successor", g9=evidence)
+                flow.Rotation(client, source, None, None, role="successor", g9=evidence)
         self.assertIn(context.root / ready_name, reads)
         self.assertIn(verifier_path, reads)
         self.assertIn(recipient_path, reads)

@@ -133,7 +133,7 @@ class TelemetryTests(unittest.TestCase):
         path.write_text(json.dumps(packet), encoding="utf-8")
         return path
 
-    def test_zone_checks_keep_warning_blocking_and_nested_event_distinct(self):
+    def test_zone_checks_keep_warning_and_nested_event_distinct_at_2500(self):
         tasks = Path(self.tmp.name) / "tasks"
         tasks.mkdir()
         policy = {"mode": "enforce", "zones": {
@@ -157,27 +157,38 @@ class TelemetryTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return json.loads(result.stdout), event
 
-        direct_warning, warning_event = check(801, "zones")
-        direct_blocked, blocked_event = check(1001, "zones")
+        direct_warning, warning_event = check(2501, "zones")
+        direct_at_limit, limit_event = check(2500, "zones")
         self.assertEqual((warning_event["tool"], warning_event["stage"], warning_event["status"],
                           warning_event["warnings"], warning_event["errors"]),
                          ("cux_zones", "pre-install", "ok", ["CLEAN_LOC_WARN"], []))
-        self.assertEqual((blocked_event["tool"], blocked_event["stage"], blocked_event["status"],
-                          blocked_event["warnings"], blocked_event["errors"]),
-                         ("cux_zones", "pre-install", "blocked", [], ["CLEAN_LOC"]))
+        self.assertEqual((limit_event["tool"], limit_event["stage"], limit_event["status"],
+                          limit_event["warnings"], limit_event["errors"]),
+                         ("cux_zones", "pre-install", "ok", [], []))
         self.assertIn("CLEAN_LOC_WARN", {item["code"] for item in direct_warning[1]})
-        self.assertIn("CLEAN_LOC", {item["code"] for item in direct_blocked[1]})
+        self.assertNotIn("CLEAN_LOC", {item["code"] for item in direct_warning[1]})
+        self.assertEqual(direct_at_limit[1], [])
 
-        nested_warning, warning_event = check(801, "guard")
-        nested_blocked, blocked_event = check(1001, "guard")
+        nested_warning, warning_event = check(2501, "guard")
+        nested_at_limit, limit_event = check(2500, "guard")
         self.assertTrue(nested_warning["ok"], nested_warning)
-        self.assertFalse(nested_blocked["ok"], nested_blocked)
+        self.assertTrue(nested_at_limit["ok"], nested_at_limit)
         self.assertEqual((warning_event["tool"], warning_event["stage"], warning_event["status"],
                           warning_event["warnings"], warning_event["errors"]),
                          ("cux_stream_guard", "pre-install", "ok", ["CLEAN_LOC_WARN"], []))
-        self.assertEqual((blocked_event["tool"], blocked_event["stage"], blocked_event["status"],
-                          blocked_event["warnings"], blocked_event["errors"]),
-                         ("cux_stream_guard", "pre-install", "blocked", [], ["CLEAN_LOC"]))
+        self.assertEqual((limit_event["tool"], limit_event["stage"], limit_event["status"],
+                          limit_event["warnings"], limit_event["errors"]),
+                         ("cux_stream_guard", "pre-install", "ok", [], []))
+
+    def test_xray_keeps_historical_clean_loc_gate_codes(self):
+        path = telemetry.event_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        event = {"utc": datetime.now(timezone.utc).isoformat(), "tool": "cux_stream_guard",
+                 "stage": "pre-install", "status": "blocked", "warnings": [],
+                 "errors": ["CLEAN_LOC"], "rotation_status": "clear"}
+        path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+        report = telemetry.xray(1)
+        self.assertEqual(report["gates"], {"CLEAN_LOC": 1})
 
     def test_security_gate_codes_block_warn_and_missing_scope(self):
         for scope in ({"mode": "warn"}, None):
@@ -355,7 +366,7 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(short["stages"], {"pre-install": 1})
         self.assertEqual(short["rotations"], {"pending": 1})
         self.assertEqual(short["gates"], {"CLEAN_LOC_WARN": 1})
-        self.assertEqual(short["thresholds"], {"warning": 800, "blocking": 1000})
+        self.assertEqual(short["thresholds"], {"warning": 2500, "blocking": None})
         self.assertEqual(short["session"], {"status": "complete", "modelsteps": 1,
                                              "latest_input_tokens": 9, "total_tokens": 28,
                                              "subagent_calls": 1})

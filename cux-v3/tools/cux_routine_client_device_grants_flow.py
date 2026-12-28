@@ -9,7 +9,7 @@ from copy import deepcopy
 import cux_routine_client_device_grants_g9 as g9_reader
 import cux_routine_client_device_grants_g8 as g8_reader
 import cux_routine_client_device_grants as wire
-from cux_routine_client_device_grants_storage import DeviceJournal
+from cux_routine_client_device_grants_storage import DeviceJournal, save_device_key_once
 
 
 def _check(condition, reason="device-grant evidence mismatch"):
@@ -82,6 +82,16 @@ def _target_slots(core, source, context):
     owner = _target(source, context)
     return [core.ProtectedStorage.device_key(owner, context.receipt["operation_id"], b["token_id"])
             for b in source["bindings"]]
+
+
+def _targets_from_hashes(source, hashes):
+    _check(type(hashes) is list and len(hashes) == len(source["bindings"]))
+    _check(all(type(value) is str for value in hashes))
+    for value in hashes:
+        wire._digest(value)
+    _check(len(set(hashes)) == len(hashes))
+    return [{"source_token_id": binding["token_id"], "new_token_hash": value}
+            for binding, value in zip(source["bindings"], hashes)]
 
 
 def _preflight_snapshot(core, source, slot, migration, context, receipt, journal):
@@ -218,6 +228,8 @@ def prepare_targets(core, source, *, named=None, native=None):
     """Prepare real successor credentials once. Only ordered public verifier hashes leave here."""
     source = _assignment(source)
     context = _context(core, source, "successor")
+    _check(context.receipt["operation_id"] != g9_reader._G8_G9_OPERATION,
+           "the exact G8→G9 pair must use its existing preparation")
     if named is not None:
         _named_context(core, named, source, context, native)
     _check(not g9_reader.is_prepared(context), "G9 requires its existing preparation")
@@ -263,7 +275,8 @@ class _Operation:
             return None
         _check(code == 200 and type(response) is dict, "device-grant status not established")
         result = self._check_response(response)
-        self._remember(result)
+        if result["status"] != "confirmed":
+            self._remember(result)
         return result
 
     def _remember(self, result):
@@ -273,7 +286,11 @@ class _Operation:
             self.journal.save("pending", wire._encode(result))
         elif not self.sender:
             self._current(self._confirmed_assignment(result))
+            self._confirmed_readback(result)
             self.journal.save("confirmed", wire._encode(result))
+
+    def _confirmed_readback(self, result):
+        pass
 
     def _post(self, route, body, expected_code, status, previous=None):
         _check(self.journal.load("denied") is None, "device-grant rejection requires reconciliation")
@@ -286,7 +303,11 @@ class _Operation:
             try:
                 checked = self._check_response(response, status=status, previous=previous)
             except wire.RoutineError:
+                if getattr(self, "_g9_evidence", None) is not None:
+                    raise
                 checked = None
+        elif getattr(self, "_g9_evidence", None) is not None and code == expected_code:
+            raise wire.RoutineError("G9 confirmation response is incomplete")
         else:
             checked = None
         result = self._get()
@@ -294,12 +315,17 @@ class _Operation:
             _check(wire._same(checked, result), "device-grant POST and independent GET disagree")
         _check(result["status"] == status or (self.sender and result["status"] == "confirmed"),
                "device-grant transition not confirmed")
+        if result["status"] == "confirmed":
+            self._remember(result)
         return result
 
     def readback(self):
         self._validate()
         self._load()
-        return self._get()
+        result = self._get()
+        if result["status"] == "confirmed":
+            self._remember(result)
+        return result
 
     def confirm_once(self):
         _check(not self.sender, "only the recipient can confirm")
@@ -307,7 +333,14 @@ class _Operation:
         self._load()
         pending = self._get()
         if pending["status"] == "confirmed":
+            self._remember(pending)
             return pending
+        if (self.route == "rotation"
+                and self.document["operation_id"] == g9_reader._G8_G9_OPERATION
+                and self.document["source_thread_id"] == g9_reader._G8_G9_SOURCE
+                and self.document["successor_thread_id"] == g9_reader._G8_G9_SUCCESSOR):
+            _check(self.journal.load("rotate-confirm") is None,
+                   "G8→G9 confirm was already attempted; reconcile its outcome")
         return self._post(self.confirm_route, self._confirmation(pending), 200, "confirmed", pending)
 
 
@@ -389,6 +422,46 @@ class Rotation(_Operation):
                    and receipt["creation_attempt"] == 1
                    and wire._same(g8._current, self.source),
                    "accepted G8 evidence does not match the authorized pair and assignment")
+        exact_pair = (receipt["operation_id"] == g9_reader._G8_G9_OPERATION
+                      and receipt["source_thread_id"] == g9_reader._G8_G9_SOURCE
+                      and receipt["successor_thread_id"] == g9_reader._G8_G9_SUCCESSOR)
+        prepared_keys = None
+        self._g9_evidence = None
+        if exact_pair:
+            _check(targets is None, "G8→G9 targets are collected inside the participant flow")
+            _check(type(g9) is dict, "the exact G8→G9 preparation evidence is required")
+            _check(receipt["creation_attempt"] == 1 and self.context.role == role
+                   and self.context.actor == (receipt["source_thread_id"] if self.sender
+                                              else receipt["successor_thread_id"])
+                   and core.handoff._current_thread_id() == self.context.actor
+                   and self.source["bindings"][0]["profile"] == "issuer",
+                   "the exact created/1 actor and issuer are required")
+            self._g9_evidence = deepcopy(g9)
+            if self.sender:
+                wire._fields(g9, {"migration", "plan_bytes", "plan_sha", "ready_sha"})
+                migration = g9["migration"]
+                _check(g8 is not None and type(g8) is g8_reader.SourceSlot
+                       and wire._same(g8._migration, migration)
+                       and migration.get("legacy_status") in ("absent", "pending", "confirmed")
+                       and migration.get("stage_bytes") is None,
+                       "G8→G9 source must have an exact, resolved preflight")
+                g8._check_assignment()
+                g8_reader.check_legacy(self.source, None, migration, source_slot=g8)
+                target_hash = g9_reader.read_prepared_hash(
+                    core, self.context, self.source, g9["plan_bytes"], g9["plan_sha"], g9["ready_sha"])
+                targets = _targets_from_hashes(self.source, [target_hash])
+            else:
+                wire._fields(g9, {"plan_bytes", "plan_sha", "ready_sha", "source_projection"})
+                _check(g8 is None and credentials is None,
+                       "G9 reads only its own existing protected preparation")
+                target_key = g9_reader.read_existing(
+                    core, self.context, self.source, g9["plan_bytes"], g9["plan_sha"],
+                    g9["ready_sha"], source_projection=g9["source_projection"])
+                prepared_keys = [target_key]
+                targets = _targets_from_hashes(
+                    self.source, [hashlib.sha256(target_key.encode("ascii")).hexdigest()])
+        else:
+            _check(type(targets) is list, "device-grant targets are required")
         self.owner = _owner(self.source) if self.sender else _target(self.source, self.context)
         self.document = dict(_identity(self.source), native_project_id=receipt["project_id"],
                              grant_id=self.source["grant_id"], source_thread_id=receipt["source_thread_id"],
@@ -403,7 +476,7 @@ class Rotation(_Operation):
         self.migration = None
         self._g8_slot = None
         if g9 is not None:
-            self._g9_keys(g9, credentials)
+            self._g9_keys(g9, credentials, prepared_keys=prepared_keys)
         else:
             _check(not g9_reader.is_prepared(self.context), "G9 requires the original preparation")
             if not self.sender and credentials is None:
@@ -413,10 +486,35 @@ class Rotation(_Operation):
         if not self.sender:
             wire.check_new_keys(self.raw, self.keys, rotation=True)
 
-    def _g9_keys(self, evidence, credentials):
+    def _confirmed_readback(self, result):
+        if self._g9_evidence is None:
+            return
+        _check(not self.sender and self.context.role == "successor"
+               and self.document["operation_id"] == g9_reader._G8_G9_OPERATION
+               and self.document["source_thread_id"] == g9_reader._G8_G9_SOURCE
+               and self.document["successor_thread_id"] == g9_reader._G8_G9_SUCCESSOR
+               and self.context.actor == g9_reader._G8_G9_SUCCESSOR
+               and self.core.handoff._current_thread_id() == self.context.actor,
+               "the exact G9 recipient is required to materialize its confirmed key")
+        checked = wire.check_rotation(result, self.raw, self.source["bindings"],
+                                      self.source["principal_user_id"], status="confirmed")
+        _check(wire._same(checked, result))
+        wire.check_new_keys(self.raw, self.keys, rotation=True)
+        self._validate()
+        slots = _target_slots(self.core, self.source, self.context)
+        _check(len(slots) == 1 and len(self.keys) == 1)
+        key = self.keys[0].encode("ascii")
+        with self.core._before_write(self.context):
+            save_device_key_once(slots[0], key, self.document["operation_id"])
+            _check(_read_keys(self.core, self.owner, slots) == self.keys,
+                   "confirmed G9 key does not match the ordinary protected slot")
+
+    def _g9_keys(self, evidence, credentials, *, prepared_keys=None):
         _check(len(self.source["bindings"]) == 1 and self.source["bindings"][0]["profile"] == "issuer")
         if self.sender:
-            wire._fields(evidence, {"migration"})
+            exact_pair = self.context.receipt["operation_id"] == g9_reader._G8_G9_OPERATION
+            wire._fields(evidence, {"migration", "plan_bytes", "plan_sha", "ready_sha"}
+                         if exact_pair else {"migration"})
             self.migration = deepcopy(evidence["migration"])
             migration = self.migration
             migrated_g8 = (self.g8 is not None or (
@@ -460,13 +558,30 @@ class Rotation(_Operation):
             fields = {"plan_bytes", "plan_sha", "ready_sha"}
             wire._fields(evidence, fields | {"source_projection"} if exact_pair else fields)
             _check(credentials is None)
-            self.keys = [g9_reader.read_existing(self.core, self.context, self.source, **evidence)]
+            if prepared_keys is not None:
+                self.keys = prepared_keys
+            else:
+                self.keys = [g9_reader.read_existing(self.core, self.context, self.source, **evidence)]
 
     def _validate(self):
         self.core._revalidate(self.context)
         _check(wire.stage_bytes(self.document) == self.raw)
         _check(self.core.creation.known_binding_digest(self.context.receipt, self.document["handoff_sha256"]),
                "device-grant stage revision is unproven")
+        if self._g9_evidence is not None:
+            if self.sender:
+                current_hash = g9_reader.read_prepared_hash(
+                    self.core, self.context, self.source, self._g9_evidence["plan_bytes"],
+                    self._g9_evidence["plan_sha"], self._g9_evidence["ready_sha"])
+                _check(current_hash == self.document["bindings"][0]["new_token_hash"],
+                       "G8→G9 stage target no longer matches the local verifier")
+            else:
+                current_key = g9_reader.read_existing(
+                    self.core, self.context, self.source, self._g9_evidence["plan_bytes"],
+                    self._g9_evidence["plan_sha"], self._g9_evidence["ready_sha"],
+                    source_projection=self._g9_evidence["source_projection"])
+                _check(self.keys == [current_key], "G9 prepared key changed during rotation")
+                wire.check_new_keys(self.raw, self.keys, rotation=True)
         if self.g8 is not None:
             _check(wire._same(self.g8._current, self.source)
                    and wire._same(self.g8._migration, self.migration)
@@ -592,9 +707,14 @@ class Rotation(_Operation):
         self._load(create=True)
         result = self._get(allow_absent=True)
         if result is not None:
+            if result["status"] == "confirmed":
+                self._remember(result)
             return result
         _check(self.migration is None or self.migration["legacy_status"] == "absent",
                "previously migrated rotation cannot be staged again")
+        if self.g8 is not None:
+            _check(self.journal.load("rotate-stage") is None,
+                   "G8→G9 stage was already attempted; reconcile its outcome")
         _check(self.journal.load("pending") is None and self.journal.load("confirmed") is None,
                "established rotation disappeared")
         self._current(self.source)
@@ -607,7 +727,7 @@ class SourceGrants:
         return Registration(cls._core, document, issuer=issuer, credentials=[credential])
 
     @classmethod
-    def device_grants(cls, source, targets, credentials, *, readback_only=False, g9=None, g8=None):
+    def device_grants(cls, source, targets=None, credentials=None, *, readback_only=False, g9=None, g8=None):
         return Rotation(cls._core, source, targets, credentials, role="source",
                         readback_only=readback_only, g9=g9, g8=g8)
 
@@ -622,7 +742,7 @@ class RecipientGrants:
         return prepare_targets(cls._core, source)
 
     @classmethod
-    def device_grants(cls, source, targets, credentials=None, *, g9=None):
+    def device_grants(cls, source, targets=None, credentials=None, *, g9=None):
         return Rotation(cls._core, source, targets, credentials, role="successor", g9=g9)
 
 

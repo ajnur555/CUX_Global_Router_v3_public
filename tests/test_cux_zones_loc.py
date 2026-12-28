@@ -30,24 +30,25 @@ class CleanLocTests(unittest.TestCase):
                     self.assertNotIn("FAKE_SOURCE_TEST", self.fixture.codes(result, "warnings"))
                     self.assertEqual(result["ok"], not detected)
 
-    def test_code_thresholds_and_stages(self):
+    def test_code_thresholds_modes_and_stages(self):
         for stage in ("pre-install", "release"):
-            for count, code in ((800, None), (801, "CLEAN_LOC_WARN"),
-                                (1000, "CLEAN_LOC_WARN"), (1001, "CLEAN_LOC")):
-                with self.subTest(stage=stage, count=count):
-                    result = self.fixture.check_zones({**self.fixture.base, "orders/new.py": b"pass\n" * count}, stage)
-                    self.assertEqual("CLEAN_LOC" in self.fixture.codes(result), code == "CLEAN_LOC")
-                    self.assertEqual("CLEAN_LOC_WARN" in self.fixture.codes(result, "warnings"), code == "CLEAN_LOC_WARN")
-                    self.assertEqual(result["ok"], code != "CLEAN_LOC")
+            for mode in ("enforce", "warn"):
+                for count, warning in ((2500, False), (2501, True)):
+                    with self.subTest(stage=stage, mode=mode, count=count):
+                        result = self.check_fake_source("orders/new.py", ["pass"] * count,
+                                                        stage=stage, mode=mode)
+                        self.assertNotIn("CLEAN_LOC", self.fixture.codes(result))
+                        self.assertEqual("CLEAN_LOC_WARN" in self.fixture.codes(result, "warnings"), warning)
+                        self.assertTrue(result["ok"])
 
     def test_exclusions_preserve_boundary(self):
         for path in ("orders/data.json", "orders/readme.md", "orders/yarn.lock",
                      "orders/tests/a.py", "orders/test_a.py", "orders/a.test.js", "orders/a.spec.ts"):
             with self.subTest(path=path):
-                result = self.fixture.check_zones({**self.fixture.base, path: b"line\n" * 1001})
+                result = self.fixture.check_zones({**self.fixture.base, path: b"line\n" * 2501})
                 self.assertNotIn("CLEAN_LOC", self.fixture.codes(result))
                 self.assertNotIn("CLEAN_LOC_WARN", self.fixture.codes(result, "warnings"))
-        result = self.fixture.check_zones({**self.fixture.base, "billing/test_a.py": b"line\n" * 1001})
+        result = self.fixture.check_zones({**self.fixture.base, "billing/test_a.py": b"line\n" * 2501})
         self.assertIn("ZONE_BOUNDARY", self.fixture.codes(result))
 
     def test_fake_source_test_detects_added_substring_execution(self):
@@ -433,6 +434,21 @@ class CleanLocTests(unittest.TestCase):
         policy["zones"]["orders"]["security_sensitive"] = 1
         with self.assertRaises(ValueError):
             self.fixture.zones.policy(json.dumps(policy).encode())
+
+    def test_performance_sensitive_policy_is_bool_and_defaults_false(self):
+        for value in (True, False):
+            policy = {"mode": "enforce", "zones": {"orders": {
+                "clean_zone": ["orders/**"], "legacy_freeze": [], "performance_sensitive": value}}}
+            parsed = self.fixture.zones.policy(json.dumps(policy).encode())
+            self.assertIs(parsed["zones"]["orders"]["performance_sensitive"], value)
+        policy = {"mode": "enforce", "zones": {"orders": {
+            "clean_zone": ["orders/**"], "legacy_freeze": []}}}
+        parsed = self.fixture.zones.policy(json.dumps(policy).encode())
+        self.assertIs(parsed["zones"]["orders"]["performance_sensitive"], False)
+        for invalid in (1, "false", None):
+            policy["zones"]["orders"]["performance_sensitive"] = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.fixture.zones.policy(json.dumps(policy).encode())
 
     def test_security_gate_is_hard_in_warn_and_accepts_only_nonblank_ref(self):
         for ref, blocked in ((None, True), ("", True), ("   ", True), ("SEC-APPROVED", False)):

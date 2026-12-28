@@ -78,6 +78,20 @@ class LaunchTests(unittest.TestCase):
                 validate.assert_not_called()
                 run.assert_not_called()
 
+    def test_new_solo_specialists_block_launch_for_both_caller_fields(self):
+        roles = ('designer', 'Дизайнер', 'lawyer', 'Юрист',
+                 'marketer', 'Маркетолог', 'optimizer', 'Оптимизация')
+        for field in ('caller_role', 'main_role'):
+            for role in roles:
+                request = {'role': 'reviewer', 'packet': 'packet', field: role}
+                with self.subTest(field=field, role=role), \
+                        patch.object(launch, 'validate_packet') as validate, \
+                        patch.object(launch, 'run_request') as run:
+                    with self.assertRaisesRegex(launch.RequestError, 'solo_role_subagents_forbidden'):
+                        launch.launch(request)
+                    validate.assert_not_called()
+                    run.assert_not_called()
+
     def test_conflicting_role_aliases_cannot_authorize_subagent_launch(self):
         request = {'role': 'publisher', 'packet': 'packet',
                    'caller_role': 'executor', 'main_role': 'Координатор'}
@@ -455,7 +469,9 @@ class RouteTests(unittest.TestCase):
 
     def test_solo_roles_cannot_select_any_subagent_scope(self):
         solo_roles = ('coordinator', 'architect', 'consultant', 'security_officer',
-                      'Координатор', 'Архитектор', 'Консультант', 'Безопасность')
+                      'Координатор', 'Архитектор', 'Консультант', 'Безопасность',
+                      'designer', 'Дизайнер', 'lawyer', 'Юрист',
+                      'marketer', 'Маркетолог', 'optimizer', 'Оптимизация')
         tasks = ('code', 'review', 'dev_qa', 'safe_analysis', 'capability', 'publisher')
         for field in ('caller_role', 'main_role'):
             for role in solo_roles:

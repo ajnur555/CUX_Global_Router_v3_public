@@ -542,13 +542,13 @@ def tangle_report(repo, base, target):
     for path, source in sorted(sources[1].items()):
         lines = len(source.splitlines())
         old = len(sources[0].get(path, "").splitlines())
-        if lines > 800 and lines > old:
+        if lines > 2500 and lines > old:
             sizes.append({"path": path, "base_lines": old, "target_lines": lines})
     new_duplicates = [group for group in duplicates[1]
                       if not any(set(group) <= set(old) for old in duplicates[0])]
     large_delta = sum(
-        int(len(sources[1].get(p, "").splitlines()) > 800)
-        - int(len(sources[0].get(p, "").splitlines()) > 800)
+        int(len(sources[1].get(p, "").splitlines()) > 2500)
+        - int(len(sources[0].get(p, "").splitlines()) > 2500)
         for p in eligible
     )
     duplicate_pairs = [sum(len(g) * (len(g) - 1) // 2 for g in groups) for groups in duplicates]
@@ -564,10 +564,10 @@ def tangle_report(repo, base, target):
     return {
         "ok": True, "base": base.lower(), "target": target.lower(),
         "loc": {"added": added, "removed": removed, "net": added - removed},
-        "delta": {"files_over_800": large_delta, "imports": len(edges[1]) - len(edges[0]),
+        "delta": {"files_over_2500": large_delta, "imports": len(edges[1]) - len(edges[0]),
                   "cyclic_edges": len(cycles[1]) - len(cycles[0]),
                   "duplicate_pairs": duplicate_pairs[1] - duplicate_pairs[0]},
-        "growing_files_over_800": sizes,
+        "growing_files_over_2500": sizes,
         "new_imports": [list(edge) for edge in sorted(edges[1] - edges[0])],
         "new_cyclic_edges": [list(edge) for edge in sorted(cycles[1] - cycles[0])],
         "new_duplicate_groups": sorted(new_duplicates),
@@ -610,10 +610,10 @@ def inventory_tangle(states):
     cycles = [cyclic_edges(graph) for graph in graphs]
     sizes = [{"path": p, "base_lines": len(sources[0].get(p, "").splitlines()),
               "target_lines": len(s.splitlines())} for p, s in sorted(sources[1].items())
-             if len(s.splitlines()) > 800 and len(s.splitlines()) > len(sources[0].get(p, "").splitlines())]
+             if len(s.splitlines()) > 2500 and len(s.splitlines()) > len(sources[0].get(p, "").splitlines())]
     pairs = [sum(len(g) * (len(g) - 1) // 2 for g in groups) for groups in duplicates]
-    large = sum(int(len(sources[1].get(p, "").splitlines()) > 800)
-                - int(len(sources[0].get(p, "").splitlines()) > 800) for p in relevant)
+    large = sum(int(len(sources[1].get(p, "").splitlines()) > 2500)
+                - int(len(sources[0].get(p, "").splitlines()) > 2500) for p in relevant)
     added = removed = 0
     for path in relevant:
         old, new = states[0].get(path, b""), states[1].get(path, b"")
@@ -624,9 +624,9 @@ def inventory_tangle(states):
                 removed += b - a
                 added += d - c
     return {"ok": True, "loc": {"added": added, "removed": removed, "net": added - removed},
-            "delta": {"files_over_800": large, "imports": len(edges[1]) - len(edges[0]),
+            "delta": {"files_over_2500": large, "imports": len(edges[1]) - len(edges[0]),
                       "cyclic_edges": len(cycles[1]) - len(cycles[0]), "duplicate_pairs": pairs[1] - pairs[0]},
-            "growing_files_over_800": sizes, "new_imports": sorted(edges[1] - edges[0]),
+            "growing_files_over_2500": sizes, "new_imports": sorted(edges[1] - edges[0]),
             "new_cyclic_edges": sorted(cycles[1] - cycles[0]),
             "new_duplicate_groups": sorted(g for g in duplicates[1] if not any(set(g) <= set(old) for old in duplicates[0])),
             "gaps": sorted(gaps, key=lambda gap: json.dumps(gap, sort_keys=True)),

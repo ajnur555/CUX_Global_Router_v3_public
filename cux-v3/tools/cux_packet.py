@@ -41,14 +41,176 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def reviewer_candidate_sha256(packet):
+    files = packet.get('files')
+    if not isinstance(files, list) or not files:
+        raise PacketError('reviewer candidate requires source files')
+    entries = []
+    for item in files:
+        if not isinstance(item, dict) or not isinstance(item.get('path'), str):
+            raise PacketError('invalid reviewer candidate file')
+        sha = item.get('sha256')
+        if not isinstance(sha, str) or len(sha) != 64 or any(c not in '0123456789abcdef' for c in sha):
+            raise PacketError('invalid reviewer candidate file hash')
+        entries.append({'path': item['path'].replace('\\', '/'), 'sha256': sha})
+    entries.sort(key=lambda item: item['path'])
+    raw = json.dumps(entries, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def validate_reviewer_delta(packet, directory=None, verify_sources=False):
+    delta = packet.get('reviewer_delta')
+    keys = {'stage_id', 'reviewer_profile', 'basis', 'basis_ref',
+            'basis_evidence', 'previous_cap', 'previous_reads', 'previous_revision',
+            'previous_candidate_sha256', 'candidate_sha256', 'ledger', 'allowed_reads'}
+    if not isinstance(delta, dict) or set(delta) != keys:
+        raise PacketError('invalid reviewer revision delta authorization')
+    if (packet.get('role') != 'reviewer' or
+            delta.get('stage_id') != packet.get('stage_id') or
+            delta.get('reviewer_profile') != packet.get('reviewer_profile') or
+            packet.get('reviewer_profile') != 'cux_v3_astra_high_release_review'):
+        raise PacketError('reviewer revision delta requires the same Astra High stage')
+    if delta.get('basis') not in ('audit_finding', 'ARCH_REJECTED'):
+        raise PacketError('reviewer revision delta requires an audit finding or ARCH_REJECTED')
+    if not isinstance(delta.get('basis_ref'), str) or not delta['basis_ref'].strip():
+        raise PacketError('reviewer revision delta missing basis_ref')
+    if (type(delta.get('previous_cap')) is not int or not 1 <= delta['previous_cap'] <= 20 or
+            type(delta.get('previous_reads')) is not int or not 1 <= delta['previous_reads'] <= delta['previous_cap'] or
+            not isinstance(delta.get('previous_revision'), str) or not delta['previous_revision'].strip() or
+            delta['previous_revision'] == packet.get('revision')):
+        raise PacketError('reviewer revision delta requires the prior read count and a new revision')
+    for key in ('previous_candidate_sha256', 'candidate_sha256'):
+        value = delta.get(key)
+        if not isinstance(value, str) or len(value) != 64 or any(c not in '0123456789abcdef' for c in value):
+            raise PacketError('reviewer revision delta has an invalid ' + key)
+    if delta['previous_candidate_sha256'] == delta['candidate_sha256']:
+        raise PacketError('reviewer revision delta requires a changed candidate SHA')
+    if reviewer_candidate_sha256(packet) != delta['candidate_sha256']:
+        raise PacketError('reviewer revision delta candidate SHA mismatch')
+    ledger_binding = delta.get('ledger')
+    if not isinstance(ledger_binding, dict) or set(ledger_binding) != {'path', 'sha256_before'}:
+        raise PacketError('reviewer revision delta requires the existing stage ledger binding')
+    ledger_rel = ledger_binding.get('path')
+    ledger_sha = ledger_binding.get('sha256_before')
+    if (not isinstance(ledger_rel, str) or not ledger_rel or Path(ledger_rel).is_absolute() or
+            '..' in Path(ledger_rel).parts or not isinstance(ledger_sha, str) or len(ledger_sha) != 64 or
+            any(c not in '0123456789abcdef' for c in ledger_sha)):
+        raise PacketError('reviewer revision delta ledger binding is invalid')
+
+    evidence = packet.get('evidence')
+    if not isinstance(evidence, list):
+        raise PacketError('reviewer revision delta requires packet evidence')
+    basis = delta.get('basis_evidence')
+    if not isinstance(basis, dict) or set(basis) != {'path', 'sha256'}:
+        raise PacketError('reviewer revision delta requires hash-bound audit evidence')
+    basis_matches = [item for item in evidence if isinstance(item, dict) and
+                     item.get('path') == basis.get('path') and item.get('sha256') == basis.get('sha256')]
+    if len(basis_matches) != 1 or basis_matches[0].get('status') == 'not-run':
+        raise PacketError('reviewer revision delta audit evidence is missing or not-run')
+
+    allowed = delta.get('allowed_reads')
+    if not isinstance(allowed, list) or not 1 <= len(allowed) <= 2:
+        raise PacketError('reviewer revision delta permits one or two targeted reads')
+    seen = set()
+    for item in allowed:
+        if not isinstance(item, dict) or set(item) != {'path', 'sha256', 'scope'}:
+            raise PacketError('reviewer revision delta target must bind path, SHA and scope')
+        if not isinstance(item.get('path'), str) or not item['path']:
+            raise PacketError('reviewer revision delta target is invalid')
+        rel = Path(item['path'])
+        sha = item.get('sha256')
+        scope = item.get('scope')
+        if (rel.is_absolute() or '..' in rel.parts or
+                not isinstance(sha, str) or len(sha) != 64 or any(c not in '0123456789abcdef' for c in sha) or
+                not isinstance(scope, str) or not scope.strip() or delta['basis_ref'] not in scope):
+            raise PacketError('reviewer revision delta target is invalid')
+        key = (item['path'], sha)
+        if key in seen or any(prior[0] == item['path'] for prior in seen):
+            raise PacketError('reviewer revision delta targets must be unique')
+        seen.add(key)
+        matches = [entry for entry in evidence if isinstance(entry, dict) and
+                   entry.get('path') == item['path'] and entry.get('sha256') == sha and
+                   entry.get('scope') == scope and isinstance(scope, str) and scope.strip()]
+        if len(matches) != 1:
+            raise PacketError('reviewer revision delta target must bind one evidence scope')
+
+    if directory is None:
+        return delta
+    directory = Path(directory).resolve(strict=True)
+
+    def read_bound_file(rel_value, expected_sha, label, max_bytes=None):
+        rel = Path(rel_value)
+        if rel.is_absolute() or '..' in rel.parts:
+            raise PacketError(label + ' path escapes packet directory')
+        try:
+            actual = (directory / rel).resolve(strict=True)
+            if not actual.is_relative_to(directory) or not actual.is_file():
+                raise PacketError(label + ' path escapes packet directory')
+            if max_bytes is not None and actual.stat().st_size > max_bytes:
+                raise PacketError(label + ' exceeds 32 KiB')
+            data = actual.read_bytes()
+        except PacketError:
+            raise
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise PacketError(label + ' is unavailable') from exc
+        if hashlib.sha256(data).hexdigest() != expected_sha:
+            raise PacketError(label + ' hash mismatch')
+        return data
+
+    basis_bytes = read_bound_file(basis['path'], basis['sha256'], 'reviewer revision delta audit evidence')
+    try:
+        report = json.loads(basis_bytes.decode('utf-8-sig'))
+    except (UnicodeError, ValueError) as exc:
+        raise PacketError('reviewer revision delta audit evidence must be a JSON report') from exc
+    if (not isinstance(report, dict) or report.get('schema_version') != 1 or
+            report.get('stage_id') != delta['stage_id'] or
+            report.get('reviewer_profile') != delta['reviewer_profile'] or
+            report.get('revision') != delta['previous_revision'] or
+            report.get('candidate_sha256') != delta['previous_candidate_sha256'] or
+            report.get('verdict') not in ('ARCH_APPROVED', 'ARCH_REJECTED')):
+        raise PacketError('reviewer revision delta report must bind the prior SHA, stage and Astra High verdict')
+    if delta['basis'] == 'ARCH_REJECTED' and report['verdict'] != 'ARCH_REJECTED':
+        raise PacketError('ARCH_REJECTED basis requires an actual ARCH_REJECTED report')
+    findings = report.get('findings')
+    if (not isinstance(findings, list) or not any(
+            isinstance(item, dict) and item.get('id') == delta['basis_ref'] and
+            isinstance(item.get('quote'), str) and item['quote'].strip() for item in findings)):
+        raise PacketError('reviewer revision delta basis_ref must name a report finding')
+    for item in allowed:
+        read_bound_file(item['path'], item['sha256'], 'reviewer revision delta target', max_bytes=32768)
+    if verify_sources:
+        try:
+            root = Path(packet['source_root']).resolve(strict=True)
+            for item in packet['files']:
+                rel = Path(item['path'])
+                actual = (root / rel).resolve(strict=True)
+                if rel.is_absolute() or '..' in rel.parts or not actual.is_relative_to(root) or not actual.is_file():
+                    raise PacketError('reviewer revision delta source escapes packet root')
+                if digest(actual) != item['sha256']:
+                    raise PacketError('reviewer revision delta source hash mismatch')
+        except PacketError:
+            raise
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+            raise PacketError('reviewer revision delta source is unavailable') from exc
+    return delta
+
+
 def reviewer_budget(packet):
-    """Validate a bounded human-authorized extension, not human authority itself."""
+    """Validate the normal reviewer cap and bounded reviewer continuations."""
     sol_profiles = ('cux_v3_sol_high_coordinator', 'cux_v3_sol_xhigh_coordinator',
                     'cux_v3_sol_high_worker')
     default_cap = 12 if packet.get('reviewer_profile') in sol_profiles else 20
     budget = packet.get('read_budget', default_cap)
     extension = packet.get('read_budget_extension')
     truncation = packet.get('read_budget_truncation_extension')
+    if 'reviewer_delta' in packet:
+        if 'read_budget_extension' in packet or 'read_budget_truncation_extension' in packet:
+            raise PacketError('reviewer revision delta cannot be combined with a prior read extension')
+        delta = validate_reviewer_delta(packet)
+        delta_budget = delta['previous_reads'] + len(delta['allowed_reads'])
+        if type(budget) is not int or budget != delta_budget:
+            raise PacketError('reviewer revision delta budget must match its one or two targeted reads')
+        return delta_budget, delta
     if extension is None:
         if truncation is not None:
             raise PacketError('truncation extension requires the previous 20-to-21 extension')
@@ -116,10 +278,15 @@ def validate_reviewer_rotation_continuity(packet, budget):
         raise PacketError('reviewer rotation continuity must name a new reviewer and parent')
     if continuity.get('reason') not in ('notLoaded', 'agent not found'):
         raise PacketError('reviewer rotation continuity requires a confirmed unavailable-agent reason')
+    delta = packet.get('reviewer_delta')
+    delta_continuity = (isinstance(delta, dict) and continuity.get('budget') == delta.get('previous_cap') and
+                        type(continuity.get('used')) is int and type(delta.get('previous_reads')) is int and
+                        continuity['used'] <= delta['previous_reads'] and
+                        budget == delta.get('previous_reads', -1) + len(delta.get('allowed_reads', [])))
     if (type(continuity.get('used')) is not int or type(continuity.get('budget')) is not int or
             type(continuity.get('modelsteps')) is not int or continuity['used'] < 0 or
-            continuity['budget'] < 1 or continuity['used'] > continuity['budget'] or
-            continuity['budget'] > budget or not 1 <= continuity['modelsteps'] < cap):
+            continuity['budget'] < 1 or continuity['used'] > budget or
+            continuity['budget'] > budget and not delta_continuity or not 1 <= continuity['modelsteps'] < cap):
         raise PacketError('reviewer rotation continuity counters are invalid')
     ledger = continuity.get('ledger')
     if not isinstance(ledger, dict) or set(ledger) != {'path', 'sha256_before'}:
@@ -135,7 +302,12 @@ def validate_reviewer_rotation_continuity(packet, budget):
     extended_budget = (continuity['budget'] == 20 and budget == 21 and extension is not None and truncation is None) or (
         continuity['budget'] == 20 and budget == 22 and extension is not None and truncation is not None) or (
         continuity['budget'] == 21 and budget == 22 and extension is not None and truncation is not None)
-    if not same_budget and not extended_budget:
+    delta_budget = (isinstance(delta, dict) and continuity['budget'] == delta.get('previous_cap') and
+                    budget == delta.get('previous_reads', -1) + len(delta.get('allowed_reads', [])) and
+                    type(continuity.get('used')) is int and type(delta.get('previous_reads')) is int and
+                    continuity['used'] <= delta['previous_reads'] and
+                    packet.get('reviewer_profile') == 'cux_v3_astra_high_release_review')
+    if not same_budget and not extended_budget and not delta_budget:
         raise PacketError('reviewer rotation continuity budget changed without the approved extension')
     return continuity
 
@@ -297,6 +469,16 @@ def validate_packet(path):
     evidence = packet.get('evidence')
     if not isinstance(evidence, list) or not evidence:
         raise PacketError('missing evidence and coverage')
+    delta_read_paths = set()
+    delta = packet.get('reviewer_delta')
+    if isinstance(delta, dict):
+        allowed_reads = delta.get('allowed_reads')
+        if isinstance(allowed_reads, list):
+            delta_read_paths.update(item['path'] for item in allowed_reads
+                                    if isinstance(item, dict) and isinstance(item.get('path'), str))
+        delivery = packet.get('reviewer_delivery')
+        if isinstance(delivery, dict) and isinstance(delivery.get('path'), str):
+            delta_read_paths.add(delivery['path'])
     for entry in evidence:
         if not isinstance(entry, dict) or entry.get('status') not in ('pass', 'partial', 'failed', 'not-run'):
             raise PacketError('invalid evidence status')
@@ -304,11 +486,15 @@ def validate_packet(path):
         actual = (packet_path.parent / rel).resolve(strict=True)
         if rel.is_absolute() or not actual.is_relative_to(packet_path.parent) or not actual.is_file():
             raise PacketError('evidence escapes packet directory')
+        if role == 'reviewer' and entry.get('path') in delta_read_paths and actual.stat().st_size > 32768:
+            raise PacketError('reviewer revision delta target exceeds 32 KiB')
         if digest(actual) != entry.get('sha256') or not isinstance(entry.get('scope'), str) or not entry['scope'].strip():
             raise PacketError('evidence hash/scope mismatch')
     if role == 'reviewer':
         budget, _ = reviewer_budget(packet)
         validate_reviewer_rotation_continuity(packet, budget)
+        if 'reviewer_delta' in packet:
+            validate_reviewer_delta(packet, packet_path.parent, verify_sources=True)
         validate_truncation_evidence(packet, packet_path.parent)
         validate_reviewer_delivery(packet, packet_path.parent)
         if packet.get('reviewer_profile') == 'cux_v3_astra_max_review':
@@ -320,7 +506,8 @@ def validate_packet(path):
             for key in ('message_ref', 'scope'):
                 if not isinstance(approval.get(key), str) or not approval[key].strip():
                     raise PacketError('Astra Max reviewer approval missing human ' + key)
-    elif 'read_budget_extension' in packet or 'read_budget_truncation_extension' in packet:
+    elif ('read_budget_extension' in packet or 'read_budget_truncation_extension' in packet or
+          'reviewer_delta' in packet):
         raise PacketError('read budget extensions are only for Astra reviewers')
     if role == 'publisher':
         budget = packet.get('read_budget', 25)
@@ -349,7 +536,7 @@ def validate_reviewer_delivery(packet, directory, required=False):
     """Check one exact evidence target against the remaining tool allowance."""
     delivery = packet.get('reviewer_delivery')
     if delivery is None:
-        if required or packet.get('read_budget_truncation_extension') is not None:
+        if required or packet.get('read_budget_truncation_extension') is not None or 'reviewer_delta' in packet:
             raise PacketError('missing_context_request: reviewer delivery allowance required')
         return
     if not isinstance(delivery, dict) or set(delivery) != {'path', 'sha256', 'available_chars', 'available_lines'}:
@@ -365,6 +552,12 @@ def validate_reviewer_delivery(packet, directory, required=False):
             if extension_key == 'read_budget_extension' and packet.get('read_budget_truncation_extension') is not None:
                 continue
             raise PacketError('missing_context_request: delivery must match the allowed read')
+    delta = packet.get('reviewer_delta')
+    if delta is not None:
+        allowed = [item for item in delta['allowed_reads'] if item['path'] == target['path'] and
+                   item['sha256'] == target['sha256']]
+        if len(allowed) != 1 or allowed[0]['scope'] != matches[0]['scope']:
+            raise PacketError('missing_context_request: delivery must match one addressed revision-delta target')
     if any(type(delivery[k]) is not int or delivery[k] < 1 for k in ('available_chars', 'available_lines')):
         raise PacketError('missing_context_request: invalid reviewer delivery allowance')
     try:
@@ -375,10 +568,14 @@ def validate_reviewer_delivery(packet, directory, required=False):
     if rel.is_absolute() or not actual.is_relative_to(directory) or not actual.is_file():
         raise PacketError('missing_context_request: reviewer delivery escapes packet directory')
     try:
+        if actual.stat().st_size > 32768:
+            raise PacketError('missing_context_request: reviewer delivery exceeds 32 KiB')
         data = actual.read_bytes()
+    except PacketError:
+        raise
     except OSError as exc:
         raise PacketError('missing_context_request: reviewer delivery unavailable') from exc
-    if len(data) > 32768 or hashlib.sha256(data).hexdigest() != target['sha256']:
+    if hashlib.sha256(data).hexdigest() != target['sha256']:
         raise PacketError('missing_context_request: reviewer delivery allowance size or hash mismatch (32 KiB maximum)')
     try:
         content = data.decode('utf-8-sig')
@@ -399,6 +596,47 @@ def bind_reviewer_rotation_ledger(packet, ledger, continuity):
         raise PacketError('reviewer rotation continuity must use the existing stage ledger')
 
 
+def bind_reviewer_delta_ledger(packet, ledger, delta):
+    packet_path = Path(packet.get('_packet_path', ''))
+    root = packet_path.parent.resolve(strict=True)
+    expected = (root / delta['ledger']['path']).resolve(strict=True)
+    actual = ledger.resolve(strict=True)
+    if not expected.is_relative_to(root) or expected != actual:
+        raise PacketError('reviewer revision delta must use the existing stage ledger')
+
+
+def valid_reviewer_read_record(record, read_number, stage_id, revision, reviewer_profile,
+                               environment_digest, conditions_digest, candidate_sha256,
+                               reviewer_delta_sha256=None):
+    keys = {
+        'path', 'sha256', 'available_chars', 'available_lines', 'scope', 'read_number', 'stage_id',
+        'revision', 'reviewer_profile', 'environment_digest', 'conditions_digest',
+        'candidate_sha256', 'packet_sha256',
+    }
+    if reviewer_delta_sha256 is not None:
+        keys.add('reviewer_delta_sha256')
+    return (
+        isinstance(record, dict) and set(record) == keys and
+        type(record.get('read_number')) is int and record['read_number'] == read_number and
+        record.get('stage_id') == stage_id and record.get('revision') == revision and
+        record.get('reviewer_profile') == reviewer_profile and
+        record.get('environment_digest') == environment_digest and
+        record.get('conditions_digest') == conditions_digest and
+        record.get('candidate_sha256') == candidate_sha256 and
+        all(isinstance(record.get(key), str) and record[key].strip() for key in ('path', 'scope')) and
+        all(isinstance(record.get(key), str) and len(record[key]) == 64 and
+            all(char in '0123456789abcdef' for char in record[key])
+            for key in ('sha256', 'packet_sha256')) and
+        all(type(record.get(key)) is int and record[key] >= 1
+            for key in ('available_chars', 'available_lines')) and
+        (reviewer_delta_sha256 is None or
+         (record.get('reviewer_delta_sha256') == reviewer_delta_sha256 and
+          isinstance(record.get('reviewer_delta_sha256'), str) and
+          len(record['reviewer_delta_sha256']) == 64 and
+          all(char in '0123456789abcdef' for char in record['reviewer_delta_sha256'])))
+    )
+
+
 def record_reviewer_stage_contract(packet, state, budget):
     profile = packet.get('reviewer_profile')
     if 'reviewer_profile' in state:
@@ -415,7 +653,13 @@ def record_reviewer_stage_contract(packet, state, budget):
             truncation = packet.get('read_budget_truncation_extension')
             allowed = ((previous_budget == 20 and budget == 21 and extension is not None and truncation is None) or
                        (previous_budget == 21 and budget == 22 and extension is not None and truncation is not None))
-            if not allowed:
+            delta = packet.get('reviewer_delta')
+            delta_allowed = (isinstance(delta, dict) and previous_budget == delta.get('previous_cap') and
+                             budget == delta.get('previous_reads', -1) + len(delta.get('allowed_reads', [])) and
+                             state.get('reads') == delta.get('previous_reads') and
+                             'read_budget_extension' not in state and
+                             'read_budget_truncation_extension' not in state)
+            if not allowed and not delta_allowed:
                 raise PacketError('stage ledger reviewer budget changed without the approved extension')
     state['read_budget'] = budget
 
@@ -452,8 +696,13 @@ def record_reviewer_rotation_continuity(packet, ledger, state, continuity, budge
         if state['reads'] < continuity['used']:
             raise PacketError('reviewer rotation continuity ledger counters moved backwards')
         return
+    delta = packet.get('reviewer_delta')
+    delta_budget_shrink = (isinstance(delta, dict) and current.get('budget') == delta.get('previous_cap') and
+                           continuity.get('budget') == budget and state['reads'] == continuity['used'] and
+                           continuity['used'] > delta.get('previous_reads', -1) and
+                           continuity['budget'] == delta.get('previous_reads', -1) + len(delta.get('allowed_reads', [])))
     if (continuity['budget'] != budget or state['reads'] != continuity['used'] or
-            continuity['used'] < current['used'] or continuity['budget'] < current['budget'] or
+            continuity['used'] < current['used'] or continuity['budget'] < current['budget'] and not delta_budget_shrink or
             continuity['stage_id'] != current['stage_id'] or
             continuity['reviewer_profile'] != current['reviewer_profile'] or
             continuity['ledger']['path'] != current['ledger']['path'] or
@@ -468,6 +717,109 @@ def record_reviewer_rotation_continuity(packet, ledger, state, continuity, budge
     state['reviewer_rotation_continuity'] = continuity
 
 
+def record_reviewer_delta(packet, ledger, state, delta, budget, delivery):
+    reads = state.get('reviewer_reads')
+    if not isinstance(reads, list):
+        raise PacketError('stage ledger reviewer history is invalid')
+    preserved = delta['previous_reads']
+    target_cap = budget
+    target = {'path': delivery['path'], 'sha256': delivery['sha256'], 'scope': delivery['scope']}
+    authorization_sha256 = extension_hash(delta)
+    current = state.get('reviewer_delta')
+    def validate_primary_reads():
+        for expected_number, record in enumerate(reads[:preserved], 1):
+            if not valid_reviewer_read_record(
+                    record, expected_number, delta['stage_id'], delta['previous_revision'],
+                    packet['reviewer_profile'], packet['environment_digest'], packet['conditions_digest'],
+                    delta['previous_candidate_sha256']):
+                raise PacketError('reviewer revision delta does not continue the complete prior SHA history')
+    if current is None:
+        if ('reviewer_delta' in state or state.get('reads') != preserved or
+                state.get('read_budget') != delta['previous_cap'] or
+                'read_budget_extension' in state or 'read_budget_truncation_extension' in state or
+                'reviewer_delta_history' in state or len(reads) != preserved):
+            raise PacketError('reviewer revision delta must continue the existing primary ledger without extensions')
+        validate_primary_reads()
+        if digest(ledger) != delta['ledger']['sha256_before']:
+            raise PacketError('reviewer revision delta ledger hash mismatch')
+        if state.get('reviewer_profile') != packet['reviewer_profile']:
+            raise PacketError('reviewer revision delta profile does not match the existing stage ledger')
+        current = {
+            'authorization_sha256': authorization_sha256,
+            'stage_id': delta['stage_id'],
+            'reviewer_profile': delta['reviewer_profile'],
+            'revision': packet['revision'],
+            'environment_digest': packet['environment_digest'],
+            'conditions_digest': packet['conditions_digest'],
+            'previous_cap': delta['previous_cap'],
+            'previous_reads': preserved,
+            'previous_revision': delta['previous_revision'],
+            'previous_candidate_sha256': delta['previous_candidate_sha256'],
+            'candidate_sha256': delta['candidate_sha256'],
+            'ledger': delta['ledger'],
+            'basis': delta['basis'],
+            'basis_ref': delta['basis_ref'],
+            'basis_evidence': delta['basis_evidence'],
+            'allowed_reads': delta['allowed_reads'],
+            'used_reads': [],
+        }
+    else:
+        if not isinstance(current, dict):
+            raise PacketError('stage ledger reviewer revision delta history is invalid')
+        expected = {
+            'authorization_sha256': authorization_sha256,
+            'stage_id': delta['stage_id'],
+            'reviewer_profile': delta['reviewer_profile'],
+            'revision': packet['revision'],
+            'environment_digest': packet['environment_digest'],
+            'conditions_digest': packet['conditions_digest'],
+            'previous_cap': delta['previous_cap'],
+            'previous_reads': preserved,
+            'previous_revision': delta['previous_revision'],
+            'previous_candidate_sha256': delta['previous_candidate_sha256'],
+            'candidate_sha256': delta['candidate_sha256'],
+            'ledger': delta['ledger'],
+            'basis': delta['basis'],
+            'basis_ref': delta['basis_ref'],
+            'basis_evidence': delta['basis_evidence'],
+            'allowed_reads': delta['allowed_reads'],
+        }
+        if (set(current) != (set(expected) | {'used_reads'}) or
+                any(current.get(key) != value for key, value in expected.items()) or
+                'read_budget_extension' in state or 'read_budget_truncation_extension' in state):
+            raise PacketError('reviewer revision delta changed after its first reserved read')
+        if state.get('read_budget') != target_cap:
+            raise PacketError('reviewer revision delta ledger budget changed')
+        used = current.get('used_reads')
+        if (not isinstance(used, list) or state.get('reads') != preserved + len(used) or
+                len(used) >= len(delta['allowed_reads']) or len(reads) != preserved + len(used)):
+            raise PacketError('reviewer revision delta history is not continuous')
+        validate_primary_reads()
+        used_pairs = set()
+        for index, used_item in enumerate(used):
+            row = reads[preserved + index]
+            if (not isinstance(used_item, dict) or set(used_item) != {'path', 'sha256'} or
+                    not valid_reviewer_read_record(
+                        row, preserved + index + 1, delta['stage_id'], packet['revision'],
+                        packet['reviewer_profile'], packet['environment_digest'], packet['conditions_digest'],
+                        delta['candidate_sha256'], authorization_sha256) or
+                    used_item != {'path': row['path'], 'sha256': row['sha256']} or
+                    (used_item['path'], used_item['sha256']) in used_pairs or
+                    not any(item['path'] == used_item['path'] and item['sha256'] == used_item['sha256'] and
+                            item['scope'] == row['scope'] for item in delta['allowed_reads'])):
+                raise PacketError('reviewer revision delta read history was rewritten')
+            used_pairs.add((used_item['path'], used_item['sha256']))
+    used = current['used_reads']
+    if any(item.get('path') == target['path'] and item.get('sha256') == target['sha256'] for item in used):
+        raise PacketError('reviewer revision delta target was already consumed')
+    if not any(item['path'] == target['path'] and item['sha256'] == target['sha256'] and
+               item['scope'] == target['scope'] for item in delta['allowed_reads']):
+        raise PacketError('reviewer revision delta target is not authorized')
+    if state.get('reviewer_delta') is None:
+        state['reviewer_delta'] = current
+    used.append({'path': target['path'], 'sha256': target['sha256']})
+
+
 def reserve_read(packet, ledger_path):
     if packet['role'] not in ('reviewer', 'publisher'):
         raise PacketError('read budget is only for reviewer or publisher')
@@ -477,11 +829,13 @@ def reserve_read(packet, ledger_path):
     if packet['role'] == 'reviewer':
         budget, extension = reviewer_budget(packet)
         continuity = validate_reviewer_rotation_continuity(packet, budget)
+        delta = packet.get('reviewer_delta')
     elif ('read_budget_extension' in packet or 'read_budget_truncation_extension' in packet or
-          type(budget) is not int or not 1 <= budget <= 25):
+          'reviewer_delta' in packet or type(budget) is not int or not 1 <= budget <= 25):
         raise PacketError('publisher additional-read budget must be 1..25 without extensions')
     else:
         continuity = None
+        delta = None
     if _is_windows():
         try:
             validate_artifact_path(ledger_path)
@@ -505,14 +859,18 @@ def reserve_read(packet, ledger_path):
         if (hashlib.sha256(packet_bytes).hexdigest() != packet.get('_packet_sha256') or
                 json.loads(packet_bytes.decode('utf-8-sig')) != public_packet):
             raise PacketError('missing_context_request: unchanged validated packet required')
-    if extension is not None:
+    if extension is not None and delta is None:
         validate_truncation_evidence(packet, packet_path.parent)
         truncation = packet.get('read_budget_truncation_extension')
         ledger_binding = truncation['ledger'] if truncation is not None else extension['ledger']
         actual = (packet_path.parent / ledger_binding['path']).resolve(strict=True)
         if not actual.is_relative_to(packet_path.parent) or actual != ledger or not ledger.is_file():
             raise PacketError('extension cannot create or replace the stage ledger')
-    if continuity is None:
+    if delta is not None and not ledger.is_file():
+        raise PacketError('reviewer revision delta requires the existing stage ledger')
+    if delta is not None:
+        bind_reviewer_delta_ledger(packet, ledger, delta)
+    if continuity is None and delta is None:
         ledger.parent.mkdir(parents=True, exist_ok=True)
     # Never create a fresh ledger to reset the budget on continuation/restart.
     lock = ledger.with_name(ledger.name + '.lock')
@@ -534,7 +892,7 @@ def reserve_read(packet, ledger_path):
         if ledger_role != packet['role']:
             raise PacketError('stage ledger role mismatch')
         state['role'] = packet['role']
-        if extension is not None:
+        if extension is not None and delta is None:
             truncation = packet.get('read_budget_truncation_extension')
             prior_reads = 21 if truncation is not None else 20
             if state['reads'] != prior_reads:
@@ -569,21 +927,47 @@ def reserve_read(packet, ledger_path):
             label = 'publication' if packet['role'] == 'publisher' else 'review'
             raise PacketError(f'missing_context_request: {label} read budget exhausted; not PASS')
         if packet['role'] == 'reviewer':
-            previous_budget = state.get('read_budget', (truncation or extension)['previous_cap'] if extension else budget)
+            previous_budget = state['read_budget'] if 'read_budget' in state else (
+                (truncation or extension)['previous_cap'] if extension is not None and delta is None else budget)
+            if delta is not None:
+                validate_reviewer_delta(packet, packet_path.parent, verify_sources=True)
+                initial_delivery = validate_reviewer_delivery(packet, packet_path.parent, required=True)
+                record_reviewer_delta(packet, ledger, state, delta, budget, initial_delivery)
             record_reviewer_stage_contract(packet, state, budget)
+            if state.get('reviewer_delta') is not None and delta is None:
+                raise PacketError('reviewer revision delta is required to continue the existing stage')
             if continuity is not None:
                 record_reviewer_rotation_continuity(packet, ledger, state, continuity, previous_budget)
             elif ('reviewer_rotation_continuity' in state or
                   'reviewer_rotation_continuity_history' in state):
                 raise PacketError('stage ledger reviewer rotation continuity is required')
             # Check under the ledger lock immediately before debiting the read.
+            if delta is None:
+                previous_reads = state.get('reviewer_reads', [])
+                candidate_sha256 = reviewer_candidate_sha256(packet)
+                if ('reviewer_delta_history' in state or not isinstance(previous_reads, list) or
+                        len(previous_reads) > state['reads'] or
+                        any(not valid_reviewer_read_record(
+                            record, state['reads'] - len(previous_reads) + index + 1,
+                            packet['stage_id'], packet['revision'], packet.get('reviewer_profile'),
+                            packet['environment_digest'], packet['conditions_digest'], candidate_sha256)
+                            for index, record in enumerate(previous_reads))):
+                    raise PacketError(
+                        'reviewer revision or candidate changed without an approved revision delta')
             delivery = validate_reviewer_delivery(packet, packet_path.parent, required=True)
             records = state.setdefault('reviewer_reads', [])
             if not isinstance(records, list):
                 raise PacketError('stage ledger reviewer history is invalid')
-            records.append(dict(delivery, read_number=state['reads'] + 1,
-                                stage_id=packet['stage_id'], revision=packet['revision'],
-                                packet_sha256=packet['_packet_sha256']))
+            read_record = dict(delivery, read_number=state['reads'] + 1,
+                               stage_id=packet['stage_id'], revision=packet['revision'],
+                               reviewer_profile=packet.get('reviewer_profile'),
+                               environment_digest=packet['environment_digest'],
+                               conditions_digest=packet['conditions_digest'],
+                               candidate_sha256=reviewer_candidate_sha256(packet),
+                               packet_sha256=packet['_packet_sha256'])
+            if delta is not None:
+                read_record['reviewer_delta_sha256'] = extension_hash(delta)
+            records.append(read_record)
         state['reads'] += 1
         temp = ledger.with_name(ledger.name + '.tmp')
         with temp.open('x', encoding='utf-8') as out:

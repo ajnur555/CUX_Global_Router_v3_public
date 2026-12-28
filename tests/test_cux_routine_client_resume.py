@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 import test_cux_handoff as handoff_tests
 import test_cux_routine_client as routine_tests
 import cux_routine_client as routine
+import cux_routine_client_device_grants_origin as origin
 import cux_creation_recovery as recovery
 
 SOURCE = handoff_tests.SOURCE
@@ -320,6 +321,71 @@ class ResumeTests(unittest.TestCase):
         (self.root / "HANDOFF.md").write_bytes(b"changed")
         with self.assertRaises(routine.handoff.HandoffError):
             self.context("source")
+
+    def test_legacy_origin_uses_first_repeated_digest_and_rejects_invalid_cases(self):
+        first, middle = "a" * 64, "b" * 64
+        operation = str(uuid.uuid5(uuid.UUID(SOURCE), first))
+        receipt = dict(source_thread_id=SOURCE, operation_id=operation,
+                       creation_attempts=[{"operation_id": operation}],
+                       checkpoint_revisions=[first, middle], handoff_sha256=first)
+        history = routine.creation._history(receipt)
+        self.assertEqual(history, [first, middle, first])
+        self.assertEqual(origin._origin(receipt, history), 0)
+        self.assertEqual(origin.operation_origin(receipt), 0)
+
+        missing = copy.deepcopy(receipt)
+        missing_operation = str(uuid.uuid5(uuid.UUID(SOURCE), "c" * 64))
+        missing["operation_id"] = missing_operation
+        missing["creation_attempts"][0]["operation_id"] = missing_operation
+        with self.assertRaises(ValueError):
+            origin._origin(missing, routine.creation._history(missing))
+        with self.assertRaises(ValueError):
+            origin.operation_origin(missing)
+
+        invalid_creation_marker = dict(receipt, routine_creation_checkpoint=None)
+        with self.assertRaises(ValueError):
+            origin._origin(invalid_creation_marker, history)
+        invalid_operation_marker = dict(receipt, routine_operation_checkpoint=None)
+        with self.assertRaises(ValueError):
+            origin.operation_origin(invalid_operation_marker)
+
+        original_uuid5 = uuid.uuid5
+
+        def colliding_uuid5(namespace, digest):
+            if digest in (first, middle):
+                return uuid.UUID(operation)
+            return original_uuid5(namespace, digest)
+        distinct_digests = dict(receipt, checkpoint_revisions=[first], handoff_sha256=middle)
+        with patch.object(origin.uuid, "uuid5", side_effect=colliding_uuid5):
+            with self.assertRaises(ValueError):
+                origin._origin(distinct_digests, routine.creation._history(distinct_digests))
+            with self.assertRaises(ValueError):
+                origin.operation_origin(distinct_digests)
+
+    def test_legacy_prepared_source_accepts_missing_creation_attempts_only(self):
+        receipt = self.prepare()
+        receipt.pop("creation_attempts")
+        self.path.write_text(json.dumps(receipt), encoding="utf-8")
+        expected = {"operation_id": receipt["operation_id"],
+                    "handoff_sha256": receipt["handoff_sha256"]}
+        self.assertEqual(routine.prepared_source(SOURCE, PROJECT, DIRECTION), expected)
+
+        invalid_receipts = []
+        for attempts in (None, [{"operation_id": receipt["operation_id"]}]):
+            invalid = copy.deepcopy(receipt)
+            invalid["creation_attempts"] = attempts
+            invalid_receipts.append(invalid)
+        for field, value in (("creation_attempt", False), ("creation_attempt", None),
+                             ("creation_attempt", 1), ("state", "created")):
+            invalid = copy.deepcopy(receipt)
+            invalid[field] = value
+            invalid_receipts.append(invalid)
+        for invalid in invalid_receipts:
+            with self.subTest(creation_attempts=invalid.get("creation_attempts"),
+                              creation_attempt=invalid.get("creation_attempt"), state=invalid.get("state")):
+                self.path.write_text(json.dumps(invalid), encoding="utf-8")
+                with self.assertRaises(routine.RoutineError):
+                    routine.prepared_source(SOURCE, PROJECT, DIRECTION)
 
     def test_reset_refresh_b_then_c_keeps_new_operation_origin_and_fresh_inventory(self):
         first_digest, second_digest, current_digest = "a" * 64, "b" * 64, "c" * 64
