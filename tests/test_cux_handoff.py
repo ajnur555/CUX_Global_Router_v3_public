@@ -40,7 +40,7 @@ class FakeWindowsApi:
         self.known_local = str(known_local)
         self.family = family
         self.reparse_paths = {Path(path) for path in reparse_paths}
-        self.closed = []
+        self.opened = []; self.closed = []
 
     def known_local_app_data(self):
         return self.known_local
@@ -49,7 +49,7 @@ class FakeWindowsApi:
         return {700: 701, 701: 0}
 
     def open_process(self, pid):
-        return pid
+        self.opened.append(pid); return pid
 
     def process_creation_time(self, handle):
         return {700: 300, 701: 200}[handle]
@@ -59,6 +59,9 @@ class FakeWindowsApi:
 
     def close_handle(self, handle):
         self.closed.append(handle)
+
+    def assert_all_closed(self, *, expect_open=False):
+        if (expect_open and not self.opened) or self.closed != self.opened: raise AssertionError("not all process handles were closed")
 
     def is_reparse_point(self, path):
         return Path(path) in self.reparse_paths
@@ -464,7 +467,8 @@ class HandoffTests(unittest.TestCase):
         receipt.pop("prepared_at_epoch_ms", None)
         path = self.base / SOURCE / "CREATION-RECEIPT.json"
         path.write_text(json.dumps(receipt), encoding="utf-8")
-        self.assertTrue(handoff._release_create_lock(SOURCE, receipt["operation_id"], self.base))
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": SOURCE}):
+            self.assertTrue(handoff._release_create_lock(SOURCE, receipt["operation_id"], self.base))
         return receipt
 
     def start_retry(self):
@@ -749,7 +753,7 @@ class HandoffTests(unittest.TestCase):
                     local / "OtherPanel" / "Handoffs" / SOURCE / "request.json",
                     local_app_data=str(local),
                 )
-        self.assertEqual(api.closed, [700, 701] * 5)
+        api.assert_all_closed(expect_open=True)
 
     def test_private_root_resolver_rejects_unlisted_root_names(self):
         for root_kind in ("CUX/tasks", "handoffs", ("CUX", "tasks")):
@@ -785,8 +789,7 @@ class HandoffTests(unittest.TestCase):
                 self.assertEqual(artifacts._validate_allowlisted_artifact_path(
                     nominal / SOURCE / "HANDOFF.md", root_kind="cux_handoffs",
                     local_app_data=str(local)), private / SOURCE / "HANDOFF.md")
-            self.assertTrue(api.closed)
-            self.assertEqual(api.closed, [700, 701] * (len(api.closed) // 2))
+            api.assert_all_closed(expect_open=True)
 
     def test_verified_codex_existing_nominal_data_is_not_relocated(self):
         local = self.base / "local"
@@ -805,8 +808,7 @@ class HandoffTests(unittest.TestCase):
                        / "LocalCache" / "Local" / "CUX" / "Handoffs" / SOURCE)
             self.assertEqual(handoff._safe_root(private), private)
         self.assertEqual((nominal / "HANDOFF.md").read_text(encoding="utf-8"), "existing")
-        self.assertTrue(api.closed)
-        self.assertEqual(api.closed, [700, 701] * (len(api.closed) // 2))
+        api.assert_all_closed(expect_open=True)
 
     def test_redirected_parent_keeps_existing_nominal_handoff(self):
         local = self.base / "local"
@@ -857,7 +859,7 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(handoff._validate_request_file(
                 nominal / "task" / "request.json", local_app_data=str(local)),
                 private / "task" / "request.json")
-        self.assertEqual(api.closed, [700, 701] * 2)
+        api.assert_all_closed(expect_open=True)
 
     def test_private_root_rejects_other_redirects_and_tail_changes_before_io(self):
         local = self.base / "local"
@@ -890,8 +892,7 @@ class HandoffTests(unittest.TestCase):
                     handoff._windows_handoff_root(SOURCE)
                 mkdir.assert_not_called()
                 opened.assert_not_called()
-            self.assertTrue(api.closed)
-            self.assertEqual(api.closed, [700, 701] * (len(api.closed) // 2))
+            api.assert_all_closed(expect_open=True)
 
     def test_request_path_blocks_syncedfolder_and_file_read_before_open(self):
         local = self.base / "SyncedFolder" / "local"
@@ -919,9 +920,10 @@ class HandoffTests(unittest.TestCase):
                 patch.object(handoff, "os", windows_os_proxy()), \
                 patch.object(artifacts, "_is_windows", return_value=True), \
                 patch.object(artifacts, "_get_windows_api", return_value=api), \
-                patch.object(artifacts.os, "getpid", return_value=700):
+                patch.object(artifacts.os, "getpid", return_value=700), \
+                patch.object(Path, "mkdir", side_effect=AssertionError("legacy root read must not write")):
             self.assertEqual(handoff._windows_handoff_root(SOURCE), expected)
-        self.assertEqual(api.closed, [700, 701])
+        api.assert_all_closed(expect_open=True)
 
         ordinary_api = FakeWindowsApi(local)
         with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}), \
@@ -956,12 +958,11 @@ class HandoffTests(unittest.TestCase):
                     patch.object(artifacts, "_get_windows_api", return_value=api), \
                     patch.object(artifacts.os, "getpid", return_value=700), \
                     patch.object(Path, "mkdir", side_effect=AssertionError("handoff write before root guard")) as mkdir:
-                with self.assertRaises(handoff.HandoffError):
-                    handoff.handle(prepare_request(), root_override=None)
+                with self.assertRaisesRegex(handoff.HandoffError, "handoff path must resolve under the trusted local Handoffs root"):
+                    handoff._windows_handoff_root(SOURCE)
                 mkdir.assert_not_called()
                 self.assertFalse((private_root / SOURCE).exists())
-            self.assertTrue(api.closed)
-            self.assertEqual(api.closed, [700, 701] * (len(api.closed) // 2))
+            api.assert_all_closed(expect_open=True)
 
     def test_safe_root_rejects_non_uuid_or_nested_handoff_roots(self):
         local = self.base / "local"
@@ -2609,11 +2610,11 @@ class HandoffTests(unittest.TestCase):
         self.call(transition(
             "record_creation_error", source_thread_id=THIRD,
             operation_id=second["receipt"]["operation_id"], error_ref="create_thread:error-readback",
-            error_reason="The native create request returned a terminal error.",
+            error_reason="The native create request returned a terminal error.", completion_kind="rpc_error",
         ))
         self.assertIsNone(handoff._read_create_lock(lock_path))
 
-    def test_stale_create_thread_lock_recovery_is_recorded_and_negative_creation_releases_lock(self):
+    def test_stale_create_thread_lock_remains_busy(self):
         self.call(prepare_request())
         lock_path = self.base / "locks" / "create-thread.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2622,32 +2623,11 @@ class HandoffTests(unittest.TestCase):
             "acquired_at": time.time_ns() // 1_000_000 - 241_000, "ttl_seconds": 240,
         }
         lock_path.write_text(json.dumps(stale), encoding="utf-8")
+        lock_path.chmod(0o600)
         pending = self.call(drained_transition("mark_pending_creation"))
-        recovery = pending["receipt"]["stale_create_lock_recoveries"]
-        self.assertEqual(len(recovery), 1)
-        self.assertEqual(recovery[0]["source_thread_id"], THIRD)
-        self.assertEqual(recovery[0]["operation_id"], OTHER)
-        self.assertEqual(json.loads(lock_path.read_text(encoding="utf-8"))["operation_id"], pending["receipt"]["operation_id"])
-
-        operation = pending["receipt"]["operation_id"]
-        self.call(transition("mark_creation_unknown", operation_id=operation))
-        receipt = self.expire_unknown()
-        started = time.time_ns() // 1_000_000 - 61_000
-        receipt["creation_attempts"][-1]["started_at_epoch_ms"] = started
-        receipt["first_create_started_at_epoch_ms"] = started
-        (self.base / SOURCE / "CREATION-RECEIPT.json").write_text(json.dumps(receipt), encoding="utf-8")
-        self.call(transition("record_creation_error", operation_id=operation, completion_kind="rpc_timeout",
-                             error_ref="rpc:timeout", error_reason="timeout"))
-        with patch.object(handoff, "_scan_local_creation_evidence", return_value=local_evidence()):
-            proof = self.call(transition("reconcile_creation", native_list=native_list([], complete=False)))
-            self.assertEqual(proof["status"], "reconciliation_incomplete")
-            native = dict(native_list([]), active_complete=True, archived_complete=True)
-            absence = self.call(transition("reconcile_creation", native_list=native))
-            reset = self.call(transition("record_no_creation", no_successor_confirmed=True,
-                                         reconciliation_ref=absence["reconciliation_ref"]))
-            self.assertEqual(reset["receipt"]["creation_attempt"], 0)
-        self.assertTrue(lock_path.exists())
-        self.assertIsNone(handoff._read_create_lock(lock_path))
+        self.assertEqual((pending["status"], pending["owner_thread_id"], pending["remaining_ttl_seconds"]),
+                         ("create_lock_busy", THIRD, 0))
+        self.assertEqual(handoff._read_create_lock(lock_path), stale)
 
     def test_multiple_candidates_stop_without_canonicalizing(self):
         begun = self.begin_unknown()

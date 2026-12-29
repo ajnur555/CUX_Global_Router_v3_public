@@ -20,9 +20,10 @@ if sys.flags.isolated:
     if _tools_dir not in sys.path:
         sys.path.insert(0, _tools_dir)
 
-from cux_artifacts import ArtifactPathError, validate_artifact_path
 from cux_packet import PacketError, reserve_read, validate_packet, reviewer_default_cap
-from cux_runner import RequestError, attach_rotation, reuse_requested, run_request
+from cux_runner import (RequestError, attach_rotation, run_request,
+                        validate_runner_storage_paths)
+from cux_runner_request import load_request_file
 import cux_artifacts_telemetry as telemetry
 
 
@@ -48,10 +49,6 @@ def canonical_caller_role(role):
 def is_solo_role(role):
     """Use the same canonical role rule for routing and runtime guards."""
     return isinstance(role, str) and role.strip().casefold() in _SOLO_ROLE_ALIASES
-
-
-def _is_windows():
-    return os.name == 'nt'
 
 
 def _check_subagent_caller(request, task, error_type):
@@ -222,12 +219,10 @@ def _zone_binding_payload(request):
         if not isinstance(worktree, str) or not Path(worktree).is_absolute():
             raise ValueError('worktree must be absolute')
         resolved_worktree = Path(worktree).resolve(strict=True)
-        Path.cwd().resolve(strict=True).relative_to(resolved_worktree)
-        requested_cwd = request.get('cwd')
-        if requested_cwd is not None:
-            if not isinstance(requested_cwd, str):
-                raise ValueError('request cwd must be a path')
-            Path(requested_cwd).resolve(strict=True).relative_to(resolved_worktree)
+        requested_cwd = request.get('cwd', str(Path.cwd()))
+        if not isinstance(requested_cwd, str):
+            raise ValueError('request cwd must be a path')
+        Path(requested_cwd).resolve(strict=True).relative_to(resolved_worktree)
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         raise RequestError('assigned launch cwd is outside its worktree') from exc
     identity = _session_meta_for_runtime()
@@ -251,33 +246,13 @@ def _refresh_zone_binding(request):
         raise RequestError('trusted zone guard CLI is unavailable') from exc
     try:
         completed = subprocess.run(
-            [sys.executable, '-I', '-B', str(guard_path), '--binding', 'refresh'],
+            [sys.executable, '-I', '-B', str(guard_path), '--binding-check'],
             input=json.dumps(data, ensure_ascii=True, separators=(',', ':')),
             text=True, capture_output=True, timeout=5, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RequestError('zone binding refresh failed') from exc
     if completed.returncode != 0:
         raise RequestError('zone binding refresh failed')
-
-
-def _preflight_transient_paths(request):
-    """Read-only Windows path gate, run before consuming reviewer budget."""
-    if not _is_windows():
-        return
-    log_root = request.get('log_root')
-    if not isinstance(log_root, str) or not log_root:
-        raise RequestError('log_root must be an explicit directory')
-    try:
-        validate_artifact_path(log_root, require_child=False)
-        if request.get('ledger'):
-            validate_artifact_path(request['ledger'])
-        if reuse_requested(request):
-            cache_file = request.get('cache_file')
-            if not isinstance(cache_file, str) or not cache_file:
-                raise RequestError('reuse requires cache_file')
-            validate_artifact_path(cache_file)
-    except ArtifactPathError as exc:
-        raise RequestError(str(exc)) from exc
 
 
 def canonical_digest(value):
@@ -319,7 +294,8 @@ def launch(request):
                 raise PacketError('missing_context_request: ready publisher packet required before release work')
             raise PacketError('ready packet required for role')
         try:
-            packet = validate_packet(request['packet'])
+            packet = (validate_packet(request['packet'], role='capability') if role == 'capability'
+                      else validate_packet(request['packet']))
         except PacketError as exc:
             if role == 'publisher':
                 raise PacketError(f'missing_context_request: publisher package is incomplete or stale: {exc}') from exc
@@ -350,11 +326,11 @@ def launch(request):
         if role == 'reviewer':
             if not request.get('ledger'):
                 raise PacketError('persistent stage ledger required')
-            _preflight_transient_paths(request)
         elif role == 'publisher' and additional_read:
             if not request.get('ledger'):
                 raise PacketError('missing_context_request: persistent publication stage ledger required')
-            _preflight_transient_paths(request)
+        if role == 'reviewer' or (role == 'publisher' and additional_read):
+            validate_runner_storage_paths(request)
     _refresh_zone_binding(request)
     if role == 'reviewer' or (role == 'publisher' and additional_read):
         reserve_read(packet, request['ledger'])
@@ -363,7 +339,8 @@ def launch(request):
     if role is not None and result.get('status') == 'completed':
         # Never accept a check/publication receipt for a source changed during execution.
         try:
-            current = validate_packet(request['packet'])
+            current = (validate_packet(request['packet'], role='capability') if role == 'capability'
+                       else validate_packet(request['packet']))
             if current['_packet_sha256'] != packet['_packet_sha256']:
                 raise PacketError('packet identity changed during execution')
         except (PacketError, OSError, ValueError) as exc:
@@ -588,15 +565,9 @@ def main(argv=None):
             result = attach_rotation(result, {})
             print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
             return 0
-        if args.request_file and _is_windows():
-            try:
-                request_path = validate_artifact_path(args.request_file)
-            except ArtifactPathError as exc:
-                raise RequestError(str(exc)) from exc
-        else:
-            request_path = Path(args.request_file) if args.request_file else None
-        raw = request_path.read_text(encoding='utf-8-sig') if request_path else sys.stdin.read()
-        request = json.loads(raw)
+        request = (load_request_file(args.request_file, validate_runner_storage_paths, encoding='utf-8-sig',
+                                     final_release=args.final_release)
+                   if args.request_file else json.loads(sys.stdin.read()))
         if not isinstance(request, dict):
             raise RequestError('request must be object')
         if args.final_release:

@@ -49,6 +49,29 @@ _B = set(_KEYS) | {"native_project_id", "thread_id", "principal_user_id"}
 _R = set(_KEYS) | {"native_project_id", "grant_id", "source_thread_id", "successor_thread_id",
                    "operation_id", "creation_attempt"}
 
+# APP v4 named profiles. Server map: project_access.scopes(profile).
+_COORDINATOR_SCOPES = (
+    "records.read", "records.write", "records.archive", "records.restore", "responsibility.read",
+    "handoffs.read", "revisions.read", "comments.write", "attachments.read", "attachments.write",
+    "publication_evidence.write", "project_audit.read", "workflow.read", "workflow.write",
+    "coverage.close", "responsibility.assign", "handoffs.accept", "handoffs.stage", "handoffs.disposition",
+)
+_READER_SCOPES = ("records.read", "revisions.read", "attachments.read", "project_audit.read",
+                  "workflow.read", "responsibility.read", "handoffs.read")
+_CONTRIBUTOR_SCOPES = _READER_SCOPES + (
+    "own_records.write", "own_records.archive", "own_comments.write", "own_attachments.write",
+    "own_workflow.write", "assigned_records.write", "handoffs.ready", "handoffs.send",
+    "own_publication_request.register",
+)
+_NAMED_SCOPES = {"coordinator": _COORDINATOR_SCOPES, "author": _CONTRIBUTOR_SCOPES,
+                 "designer": _CONTRIBUTOR_SCOPES, "security": _CONTRIBUTOR_SCOPES,
+                 "reader": _READER_SCOPES}
+
+
+def _document_hash(document):
+    raw = json.dumps(document, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
 
 def _fields(value, fields):
     if type(value) is not dict or set(value) != set(fields):
@@ -117,6 +140,28 @@ def _identity(value, fields):
     for key in ("request_id", "operation_id"):
         if key in fields:
             _uuid(value[key])
+
+
+def _legacy_source_key_valid(key, evidence):
+    fields = {"source_kind", "appointment_id", "workspace_id", "assignment_sha256", "profile"}
+    profiles = {"designer-dcs1-v1": "designer", "mcp-v1.3-securestring": "author"}
+    if (type(evidence) is not dict or set(evidence) != fields
+            or evidence.get("source_kind") not in profiles
+            or evidence.get("profile") != profiles[evidence.get("source_kind")]
+            or type(evidence.get("appointment_id")) is not str or not evidence["appointment_id"]
+            or evidence["appointment_id"] != evidence["appointment_id"].strip()
+            or type(evidence.get("workspace_id")) is not str or not evidence["workspace_id"]
+            or evidence["workspace_id"] != evidence["workspace_id"].strip()
+            or not _HASH.fullmatch(evidence.get("assignment_sha256", ""))
+            or type(key) is not str):
+        return False
+    try:
+        raw = key.encode("ascii")
+    except UnicodeError:
+        return False
+    if evidence["source_kind"] == "designer-dcs1-v1":
+        return re.fullmatch(rb"dcs1\.[0-9a-f]{64}", raw) is not None
+    return bool(raw) and len(raw) <= 4096 and all(0x21 <= byte <= 0x7e for byte in raw)
 
 
 def _bindings(value, fields, order, binding):
@@ -310,6 +355,27 @@ def check_rotation(response, raw, source_bindings, principal, *, status, revoked
     return response
 
 
+def _historical_key(route, keys, identity, body, legacy_source, current):
+    if (route not in ("me", "rotation", "rotate-stage") or type(keys) not in (tuple, list)
+            or len(keys) != 1 or not _legacy_source_key_valid(keys[0], legacy_source)):
+        raise RoutineError("invalid historical source proof")
+    if (legacy_source["assignment_sha256"] != _document_hash(current)
+            or len(current["bindings"]) != 1
+            or current["bindings"][0]["profile"] != legacy_source["profile"]
+            or current["bindings"][0]["scope"] != sorted(_NAMED_SCOPES[legacy_source["profile"]])
+            or len(current["bindings"][0]["scope"]) != 16
+            or (identity is not None and not _same(identity, {k: current[k] for k in _KEYS}))):
+        raise RoutineError("historical source assignment mismatch")
+    if route == "rotate-stage":
+        staged = _saved(body, stage_bytes)
+        if (any(not _same(staged[k], current[k]) for k in _KEYS + ("native_project_id", "grant_id"))
+                or staged["source_thread_id"] != current["thread_id"]
+                or [b["source_token_id"] for b in staged["bindings"]]
+                != [b["token_id"] for b in current["bindings"]]):
+            raise RoutineError("historical rotation source mismatch")
+    return keys[0]
+
+
 class DeviceGrantTransport:
     """Fixed-origin wire transport; no automatic retries or interpretation of absence."""
 
@@ -317,70 +383,78 @@ class DeviceGrantTransport:
         self._opener = build_opener(ProxyHandler({}), _NoRedirect(),
                                     HTTPSHandler(context=ssl.create_default_context()))
 
-    def request(self, route, keys, *, identity=None, request_id=None, operation_id=None, body=None):
-        routes = {"register": ("POST", "/register"), "confirm": ("POST", "/confirm"),
-                  "rotate-stage": ("POST", "/rotate-stage"),
-                  "rotate-confirm": ("POST", "/rotate-confirm"), "me": ("GET", "/me")}
-        if route == "registration":
-            verb, path = "GET", "/registrations/" + _uuid(request_id)
-        elif route == "rotation":
-            verb, path = "GET", "/rotations/" + _uuid(operation_id)
-        elif route in routes:
-            verb, path = routes[route]
-        else:
-            raise RoutineError("unsupported device-grant route")
-        if (type(keys) not in (tuple, list) or not keys
-                or any(type(key) is not str or not _KEY_FORMAT.fullmatch(key) for key in keys)
-                or len(set(keys)) != len(keys)
-                or (route in ("me", "register") and len(keys) != 1)):
+    def request(self, route, keys, *, identity=None, request_id=None, operation_id=None, body=None,
+                legacy_source=None, source_slot=None, assignment=None):
+        if (legacy_source is not None or source_slot is not None or assignment is not None
+                or type(keys) not in (tuple, list) or not keys or len(set(keys)) != len(keys)
+                or (route in ("me", "register") and len(keys) != 1)
+                or any(type(key) is not str or not _KEY_FORMAT.fullmatch(key) for key in keys)):
             raise RoutineError("invalid device-grant proof set")
-        if verb == "GET":
-            _fields(identity, _KEYS)
-            _identity(identity, set(_KEYS))
-            if body is not None:
-                raise RoutineError("GET cannot carry a device-grant body")
-            path += "?" + urlencode([(key, identity[key]) for key in _KEYS])
-        elif type(body) is not bytes or not body or len(body) > 65536 or identity is not None:
-            raise RoutineError("saved device-grant body required")
-        headers = {"X-Panel-Grant-Keys": json.dumps(keys, separators=(",", ":"))}
+        request = _prepare_grant_request(route, identity, request_id, operation_id, body)
+        request.add_header("X-Panel-Grant-Keys", json.dumps(keys, separators=(",", ":")))
+        return _exchange(self._opener, request)
+
+
+def _prepare_grant_request(route, identity, request_id, operation_id, body):
+    routes = {"register": ("POST", "/register"), "confirm": ("POST", "/confirm"),
+              "rotate-stage": ("POST", "/rotate-stage"),
+              "rotate-confirm": ("POST", "/rotate-confirm"), "me": ("GET", "/me")}
+    if route == "registration":
+        verb, path = "GET", "/registrations/" + _uuid(request_id)
+    elif route == "rotation":
+        verb, path = "GET", "/rotations/" + _uuid(operation_id)
+    elif route in routes:
+        verb, path = routes[route]
+    else:
+        raise RoutineError("unsupported device-grant route")
+    if verb == "GET":
+        _fields(identity, _KEYS)
+        _identity(identity, set(_KEYS))
         if body is not None:
-            headers["Content-Type"] = "application/json"
-        request = Request(_ORIGIN + _PATH + path, data=body, headers=headers, method=verb)
-        try:
-            with self._opener.open(request, timeout=15) as response:
-                if response.geturl() != request.full_url or 300 <= response.status < 400:
-                    raise RoutineError("device-grant redirect refused")
-                if response.headers.get("Cache-Control") != "no-store":
-                    return None, None
-                raw = response.read(65537)
-                if len(raw) > 65536:
-                    raise ValueError
-                parsed = json.loads(raw, object_pairs_hook=_unique_fields)
-                if type(parsed) is not dict:
-                    raise ValueError
-                return response.status, parsed
-        except HTTPError as exc:
-            try:
-                if 300 <= exc.code < 400:
-                    raise RoutineError("device-grant redirect refused")
-                raw = exc.read(65537)
-                parsed = json.loads(raw, object_pairs_hook=_unique_fields)
-                if (len(raw) > 65536 or type(parsed) is not dict or not isinstance(parsed.get("code"), str)
-                        or set(parsed) - {"code", "correlation_id"}
-                        or ("correlation_id" in parsed and not isinstance(parsed["correlation_id"], str))):
-                    return None, None
-                return exc.code, parsed
-            except RoutineError:
-                raise
-            except (OSError, ValueError, UnicodeError, HTTPException):
+            raise RoutineError("GET cannot carry a device-grant body")
+        path += "?" + urlencode([(key, identity[key]) for key in _KEYS])
+    elif type(body) is not bytes or not body or len(body) > 65536 or identity is not None:
+        raise RoutineError("saved device-grant body required")
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    return Request(_ORIGIN + _PATH + path, data=body, headers=headers, method=verb)
+
+
+def _exchange(opener, request):
+    try:
+        with opener.open(request, timeout=15) as response:
+            if response.geturl() != request.full_url or 300 <= response.status < 400:
+                raise RoutineError("device-grant redirect refused")
+            if response.headers.get("Cache-Control") != "no-store":
                 return None, None
-            finally:
-                exc.close()
+            raw = response.read(65537)
+            if len(raw) > 65536:
+                raise ValueError
+            parsed = json.loads(raw, object_pairs_hook=_unique_fields)
+            if type(parsed) is not dict:
+                raise ValueError
+            return response.status, parsed
+    except HTTPError as exc:
+        try:
+            if 300 <= exc.code < 400:
+                raise RoutineError("device-grant redirect refused")
+            raw = exc.read(65537)
+            parsed = json.loads(raw, object_pairs_hook=_unique_fields)
+            if (len(raw) > 65536 or type(parsed) is not dict or not isinstance(parsed.get("code"), str)
+                    or set(parsed) - {"code", "correlation_id"}
+                    or ("correlation_id" in parsed and not isinstance(parsed["correlation_id"], str))):
+                return None, None
+            return exc.code, parsed
         except RoutineError:
             raise
-        except (URLError, ssl.SSLError) as exc:
-            if isinstance(exc, ssl.SSLError) or isinstance(exc.reason, ssl.SSLError):
-                raise RoutineError("device-grant TLS verification failed") from None
+        except (OSError, ValueError, UnicodeError, HTTPException):
             return None, None
-        except (TimeoutError, OSError, ValueError, UnicodeError, HTTPException):
-            return None, None
+        finally:
+            exc.close()
+    except RoutineError:
+        raise
+    except (URLError, ssl.SSLError) as exc:
+        if isinstance(exc, ssl.SSLError) or isinstance(exc.reason, ssl.SSLError):
+            raise RoutineError("device-grant TLS verification failed") from None
+        return None, None
+    except (TimeoutError, OSError, ValueError, UnicodeError, HTTPException):
+        return None, None

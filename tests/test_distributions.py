@@ -60,6 +60,9 @@ class DistributionTests(unittest.TestCase):
 
     def test_archives_match_manifest_and_are_reproducible(self):
         (self.source / "config.toml").write_text("local only", encoding="utf-8")
+        service = self.source / "cux-v3" / "tools" / ".cux" / "telemetry" / "local" / "events.jsonl"
+        service.parent.mkdir(parents=True)
+        service.write_bytes(b"service data")
         result = self.run_builder()
         self.assertEqual(result.returncode, 0, result.stderr)
         expected = dict(self.contents)
@@ -92,6 +95,7 @@ class DistributionTests(unittest.TestCase):
             original[1:],
             original + [original[0]],
             original + [{**original[0], "path": "../outside"}],
+            original + [{**original[0], "path": "cux-v3/tools/.cux/telemetry/events.jsonl"}],
             original + [{**original[0], "path": "config.toml"}],
             original + [{**original[0], "path": "other/config.toml"}],
             [{**original[0], "size": 0}] + original[1:],
@@ -104,6 +108,18 @@ class DistributionTests(unittest.TestCase):
                 result = self.run_builder()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(self.output.exists())
+
+    def test_rejects_source_symlink_without_modifying_target(self):
+        source_file = self.source / REQUIRED[0]
+        target = self.root / "target.json"
+        target.write_bytes(source_file.read_bytes())
+        source_file.unlink()
+        source_file.symlink_to(target)
+        result = self.run_builder()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+        self.assertTrue(source_file.is_symlink())
+        self.assertEqual(target.read_bytes(), (REQUIRED[0] + "\n").encode())
 
     def test_rejects_output_inside_source(self):
         result = self.run_builder(self.source / "archives")

@@ -6,6 +6,7 @@ stores or returns prompt text and never performs a handoff lifecycle action.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -84,32 +85,6 @@ def _inspect_once(request: dict, environ: dict) -> tuple[dict, Optional[str]]:
         result["rotation_required"] = None
         return result, "rotation_coverage_incomplete"
     return result, None
-
-
-def _local_handoff_root(source_id: str):
-    handoff = _trusted_module("cux_handoff")
-    if sys.platform in ("darwin", "linux"):
-        fs = __import__("cux_macos_fs" if sys.platform == "darwin" else "cux_linux_fs")
-        try:
-            base = fs.root("handoffs", create=False)
-        except FileNotFoundError:
-            return handoff, None, "no_receipt"
-        except Exception as exc:
-            if str(exc).startswith("private storage is missing:"):
-                return handoff, None, "no_receipt"
-            raise
-        candidate = base / source_id
-        if not os.path.lexists(candidate):
-            return handoff, None, "no_receipt"
-        root = handoff._safe_root(candidate, create=False)
-        return handoff, root, None
-    if os.name == "nt":
-        try:
-            root = handoff._windows_handoff_root(source_id)
-        except handoff.HandoffError:
-            return handoff, None, "storage_unavailable"
-        return handoff, root, None
-    return handoff, None, "platform_storage_unavailable"
 
 
 def _attempt_history_valid(receipt: dict, handoff) -> bool:
@@ -267,25 +242,32 @@ def _analyze_verified_receipt(source_id: str, receipt: dict, handoff) -> dict:
 
 def _read_stage(source_id: str) -> dict:
     try:
-        handoff, root, error = _local_handoff_root(source_id)
-        if error:
-            return {"stage": "not_recorded" if error == "no_receipt" else "unknown",
-                    "stage_reason": error, "stage_attempt": None}
-        receipt_path = root / "CREATION-RECEIPT.json"
-        handoff_path = root / "HANDOFF.md"
-        receipt_exists = os.path.lexists(receipt_path)
-        handoff_exists = os.path.lexists(handoff_path)
-        lock_exists = os.path.lexists(root / ".lock")
-        if not receipt_exists and not handoff_exists and not lock_exists:
+        import cux_artifacts_project as project
+        import cux_artifacts_migration as migration
+        import cux_handoff_store as store
+        handoff = _trusted_module("cux_handoff")
+        ctx = project.resolve_project_context(session_id=source_id)
+        pair = store.read_pair(source_id, allow_new=True, ctx=ctx)
+        if pair is None:
             return {"stage": "not_recorded", "stage_reason": "no_receipt", "stage_attempt": None}
-        if not receipt_exists or not handoff_exists:
-            return {"stage": "unknown", "stage_reason": "incomplete_receipt_pair", "stage_attempt": None}
-        if sys.platform in ("darwin", "linux"):
-            fs = __import__("cux_macos_fs" if sys.platform == "darwin" else "cux_linux_fs")
-            fs.child("handoffs", receipt_path, file=True)
-            fs.child("handoffs", handoff_path, file=True)
-        receipt = handoff._read_receipt(receipt_path)
-        handoff._validate_checkpoint(handoff_path, receipt, source_id)
+        if migration.read_handoff_receipt(ctx, store._unit(source_id)) != pair[store.RECEIPT]:
+            raise ValueError("handoff receipt revision changed")
+        receipt = json.loads(pair[store.RECEIPT].decode("utf-8"), object_pairs_hook=migration._pairs)
+        content = pair[store.HANDOFF]
+        if pair[store.INTENT] is not None:
+            intent = json.loads(pair[store.INTENT].decode("utf-8"), object_pairs_hook=migration._pairs)
+            if (not isinstance(intent, dict)
+                    or set(intent) != {"state", "intent", "handoff_sha256", "receipt_sha256"}
+                    or intent.get("state") != "complete"
+                    or intent.get("handoff_sha256") != hashlib.sha256(content).hexdigest()
+                    or intent.get("receipt_sha256") != hashlib.sha256(pair[store.RECEIPT]).hexdigest()):
+                raise ValueError("handoff direction reconciliation is unresolved")
+        if (not isinstance(receipt, dict) or receipt.get("project_id") != ctx.project_id
+                or len(content) > handoff.MAX_HANDOFF_BYTES
+                or not isinstance(receipt.get("handoff_sha256"), str)
+                or not handoff._HASH.fullmatch(receipt["handoff_sha256"])
+                or hashlib.sha256(content).hexdigest() != receipt["handoff_sha256"].lower()):
+            raise ValueError("handoff identity or checkpoint invalid")
         return _analyze_verified_receipt(source_id, receipt, handoff)
     except Exception:
         return {"stage": "unknown", "stage_reason": "receipt_unreadable", "stage_attempt": None}
@@ -385,8 +367,7 @@ def _status_record(result: dict, diagnostic: Optional[str], source_id: str) -> d
                              ("Продолжай текущую передачу по next_step после штатных проверок. "
                               "Не создавай новый чат при существующем преемнике.")
                              if stage.get("next_step") else
-                             ("При действующем постоянном согласии на тот же проект и scope main после "
-                              "штатных проверок выполняет ротацию без новой фразы человека."))
+                             ("Сначала сверь подтверждённую стадию передачи; не создавай второго преемника."))
                             if status == "required" or (status == "pending" and stage.get("next_step")) else None,
         **stage,
         "signal_only": True,
@@ -465,7 +446,7 @@ def _hook_output(record: dict) -> dict:
     if status == "clear":
         pieces.append("identity=verified; usage_scan=complete; recheck_before_large_stage")
     elif status == "required":
-        pieces.append("admission=closed; finish_current_item_checks_cleanup; inventory_started_work; move_external_waits_to_transferred_waits; after_clean_drain_follow_PROCESS_LIFECYCLE_create_reconcile_release_accept_then_archive")
+        pieces.append("admission=closed; finish_current_item_checks_cleanup; inventory_started_work; move_external_waits_to_transferred_waits; verify_stage_before_lifecycle_actions")
         pieces.append(record["main_instruction"])
         pieces.append("advisory_only; standing_consent_does_not_bypass_gates; no_native_action")
     else:

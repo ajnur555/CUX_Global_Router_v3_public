@@ -14,6 +14,8 @@ if sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cux_project_routes as routes
+import cux_project_routes_registration as registration
+import cux_project_routes_registration_state as registration_state
 import cux_routine_client as core
 import cux_routine_evidence as evidence
 import cux_routine_client_device_grants as grants
@@ -108,6 +110,17 @@ class _OwnTransport(core._Transport):
                     return status, None, False
                 return status, value, True
         except HTTPError as exc:
+            if path == registration.PATH or path.startswith(registration.PATH + "/"):
+                try:
+                    raw = exc.read(65537)
+                    if len(raw) > 65536:
+                        return exc.code, None, False
+                    value = json.loads(raw, object_pairs_hook=core._unique_fields)
+                    if _contains(value, self._secret):
+                        return exc.code, None, False
+                    return exc.code, value, True
+                except (OSError, ValueError, UnicodeError, http.client.HTTPException):
+                    return exc.code, None, False
             return exc.code, None, False
         except (URLError, TimeoutError, OSError, http.client.HTTPException, ValueError, UnicodeError):
             return None, None, False
@@ -395,9 +408,14 @@ class OwnProjectClient:
             core.compare_project_context(data, self._identity)
         self._check_actor()
 
-    def request(self, method, path, body=None, *, q=routes.NO_QUERY, workspace=None):
+    def request(self, method, path, body=None, *, q=routes.NO_QUERY, workspace=None, decision_id=None):
         if not routes.allowed(method, path, self._identity.profile, q=q):
             raise OwnProjectError("route is not permitted")
+        is_registration = path == registration.PATH or path.startswith(registration.PATH + "/")
+        if is_registration and (self._r2_assignment is None or workspace is not None):
+            raise OwnProjectError("registration requires the operator's own R2 assignment")
+        if not is_registration and decision_id is not None:
+            raise OwnProjectError("decision id is only accepted for registration")
         if self._r2_assignment is not None:
             if workspace is not None and (type(workspace) is not str
                     or not re.fullmatch(r"[0-9a-f]{32}", workspace, re.ASCII)):
@@ -416,12 +434,50 @@ class OwnProjectClient:
         if method != "GET" and self._write_uncertain:
             raise WriteUncertain("previous write outcome unknown; reconcile using a read")
         self._verify()
+        if is_registration:
+            if method == "POST":
+                if _contains(body, self._transport._secret):
+                    raise OwnProjectError("credential cannot be sent in a registration")
+                if decision_id is not None:
+                    raise OwnProjectError("registration POST uses the decision from its body")
+                body = registration_state.prepare(self._identity, body)
+                decision_id = body["decision_id"]
+                operation = body["operation_id"]
+            else:
+                if body is not None:
+                    raise OwnProjectError("registration GET has no body")
+                operation = path.rsplit("/", 1)[-1]
+            saved = registration_state.lookup(decision_id, self._identity, operation)
+            # Recheck the live assignment and the independently bound operator after
+            # any state I/O, immediately before sending either registration route.
+            self._verify()
+            try:
+                evidence.check_r2_route(
+                    self._identity, self._r2_binding, method, path,
+                    has_query=q is not routes.NO_QUERY, workspace=workspace, core=core)
+            except core.RoutineError as exc:
+                raise OwnProjectError(str(exc)) from None
         if q is routes.NO_QUERY:
             status, data, valid = self._transport.route(
                 method, path, self._identity.profile, body, project_id=workspace)
         else:
             status, data, valid = self._transport.route(
                 method, path, self._identity.profile, body, q=q, project_id=workspace)
+        if is_registration:
+            outcome = registration.outcome(method, status, data, valid, saved)
+            if outcome == "error":
+                return {"status": status, **data}
+            if outcome == "receipt":
+                try:
+                    registration_state.confirm(decision_id, self._identity, operation, data)
+                except (ValueError, OSError):
+                    outcome = "unknown"
+            if outcome == "unknown":
+                if method == "POST":
+                    self._write_uncertain = True
+                    raise WriteUncertain("registration outcome unknown; reconcile the same operation by GET")
+                raise OwnProjectError("registration outcome remains unknown")
+            return data
         if workspace is not None and valid and status is not None and 200 <= status < 300:
             valid = self._designer_result(method, path, body, workspace, status, data)
         if method != "GET" and (status is None or status >= 500 or status == 408

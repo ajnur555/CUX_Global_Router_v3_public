@@ -1,32 +1,11 @@
 """Owner-only materialization of an exact legacy source binding."""
 import hashlib
 import json
-import os
+import re
 import secrets
-from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict
-from pathlib import Path
 from types import SimpleNamespace
-
-
-@contextmanager
-def _handoff_lock(root, core):
-    lock = root / ".lock"
-    try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except OSError:
-        raise core.RoutineError("source handoff is locked or unavailable") from None
-    try:
-        os.write(fd, str(os.getpid()).encode("ascii"))
-        yield
-    finally:
-        own = os.fstat(fd)
-        os.close(fd)
-        current = os.stat(lock, follow_symlinks=False)
-        if (own.st_dev, own.st_ino) != (current.st_dev, current.st_ino):
-            raise core.RoutineError("source handoff lock changed")
-        lock.unlink()
 
 
 def _snapshot(identity, assignment, expected_operation, expected_sha256, expected_revision, core):
@@ -94,15 +73,90 @@ def _target_bytes(path, core):
     return core.windows_dpapi.read_file(path, limit=4096, error=core.RoutineError)
 
 
-def _source_secret(data, identity, core):
+def source_secret(data, identity, legacy_source, *, core):
     if core.sys.platform.startswith("linux"):
+        if legacy_source is not None:
+            raise core.RoutineError("historical Windows source format is unsupported")
         obj = json.loads(data, object_pairs_hook=core._unique_fields)
         if (type(obj) is not dict or set(obj) != {"account", "secret"}
                 or obj["account"] != core._storage_account(identity, "source")
                 or type(obj["secret"]) is not str):
             raise core.RoutineError("legacy source credential binding mismatch")
         return obj["secret"].encode("ascii")
-    return core._dpapi(data, protect=False)
+    if legacy_source is None:
+        return core._dpapi(data, protect=False)
+    source_kind = legacy_source["source_kind"]
+    if source_kind == "designer-dcs1-v1":
+        context = "CUX/DEV-Center/{}/{}/{}".format(
+            legacy_source["appointment_id"], identity.thread_id, legacy_source["workspace_id"])
+        clear = core.windows_dpapi.dpapi(data, protect=False, error=core.RoutineError,
+                                         entropy=hashlib.sha256(context.encode("ascii")).digest())
+        if type(clear) is not bytes or re.fullmatch(rb"dcs1\.[0-9a-f]{64}", clear) is None:
+            raise core.RoutineError("Designer legacy credential format mismatch")
+        return clear
+    if source_kind == "mcp-v1.3-securestring":
+        try:
+            encoded = data.decode("ascii")
+            if not encoded or len(encoded) % 2 or re.fullmatch(r"[0-9A-Fa-f]+", encoded) is None:
+                raise ValueError
+            clear = core._dpapi(bytes.fromhex(encoded), protect=False)
+            if type(clear) is not bytes or len(clear) % 2:
+                raise ValueError
+            decoded_ascii = clear.decode("utf-16-le", errors="strict").encode("ascii", errors="strict")
+        except (UnicodeError, ValueError, TypeError):
+            raise core.RoutineError("MCP v1.3 legacy credential format mismatch") from None
+        if not decoded_ascii or any(byte < 0x21 or byte > 0x7e for byte in decoded_ascii):
+            raise core.RoutineError("MCP v1.3 legacy credential format mismatch")
+        return decoded_ascii
+    raise core.RoutineError("unsupported historical source credential format")
+
+
+def _owner_legacy_source(owner_evidence, identity, source, core):
+    base = {"thread_id", "device_id", "profile", "path", "confirmed"}
+    historical = {"source_kind", "appointment_id", "workspace_id"}
+    if set(owner_evidence) == base:
+        return None
+    if set(owner_evidence) != base | historical:
+        raise core.RoutineError("confirmed local source owner evidence mismatch")
+    expected_profiles = {"designer-dcs1-v1": "designer", "mcp-v1.3-securestring": "author"}
+    source_kind = owner_evidence["source_kind"]
+    if (source_kind not in expected_profiles or identity.profile != expected_profiles[source_kind]
+            or type(owner_evidence["appointment_id"]) is not str
+            or not owner_evidence["appointment_id"]
+            or owner_evidence["appointment_id"] != owner_evidence["appointment_id"].strip()
+            or type(owner_evidence["workspace_id"]) is not str
+            or not owner_evidence["workspace_id"]
+            or owner_evidence["workspace_id"] != owner_evidence["workspace_id"].strip()):
+        raise core.RoutineError("confirmed historical source assignment mismatch")
+    return {"source_kind": source_kind, "appointment_id": owner_evidence["appointment_id"],
+            "workspace_id": owner_evidence["workspace_id"], "profile": identity.profile,
+            "assignment_sha256": core._document_hash(source)}
+
+
+class _InitialLegacySource:
+    """The already verified input during the single initial /me read."""
+    def __init__(self, core, identity, source, owner, path, protected):
+        self.core, self.identity = core, identity
+        self.source, self.owner = deepcopy(source), deepcopy(owner)
+        self.path, self.protected = path, protected
+
+    def check(self, source, legacy_source, key):
+        core = self.core
+        if (core.sys.platform != "win32" or core.handoff._current_thread_id() != self.identity.thread_id
+                or not core.grant_flow.wire._same(source, self.source)
+                or any(not core.grant_flow.wire._same(source[field], getattr(self.identity, field))
+                       for field in core.grant_flow.wire._B)
+                or source["bindings"][0]["token_id"] != self.identity.token_id
+                or source["bindings"][0]["profile"] != self.identity.profile
+                or _owner_legacy_source(self.owner, self.identity, source, core) != legacy_source
+                or self.owner["thread_id"] != self.identity.thread_id
+                or self.owner["device_id"] != self.identity.device_id
+                or self.owner["profile"] != self.identity.profile
+                or self.owner["confirmed"] is not True
+                or core.source_evidence.legacy_path(self.owner["path"], core=core) != self.path
+                or _target_bytes(self.path, core) != self.protected
+                or source_secret(self.protected, self.identity, legacy_source, core=core) != key.encode("ascii")):
+            raise core.RoutineError("historical source evidence changed")
 
 
 def _materialize(identity, assignment, independent_identity, owner_evidence, path, *,
@@ -142,37 +196,49 @@ def _materialize(identity, assignment, independent_identity, owner_evidence, pat
             or previous.predecessor_token_id == identity.token_id
             or matching[0]["restrictions"]["approval_ref"] != previous.id):
         raise core.RoutineError("previous assignment evidence is inconsistent")
+    owner_fields = {"thread_id", "device_id", "profile", "path", "confirmed"}
+    historical_fields = owner_fields | {"source_kind", "appointment_id", "workspace_id"}
     if (type(path) is not str or type(owner_evidence) is not dict
-            or set(owner_evidence) != {"thread_id", "device_id", "profile", "path", "confirmed"}
-            or owner_evidence != {"thread_id": identity.thread_id, "device_id": identity.device_id,
-                                  "profile": identity.profile, "path": path, "confirmed": True}
+            or set(owner_evidence) not in (owner_fields, historical_fields)
+            or any(owner_evidence.get(key) != expected for key, expected in (
+                ("thread_id", identity.thread_id), ("device_id", identity.device_id),
+                ("profile", identity.profile), ("path", path), ("confirmed", True)))
             or owner_evidence["confirmed"] is not True
             or core.handoff._current_thread_id() != identity.thread_id):
         raise core.RoutineError("confirmed local source owner and exact historical path required")
+    legacy_source = _owner_legacy_source(owner_evidence, identity, source, core)
+    if legacy_source is not None:
+        if (core.sys.platform != "win32" or len(source["bindings"]) != 1
+                or tuple(matching[0]["scope"]) != tuple(sorted(core._NAMED_SCOPES[identity.profile]))
+                or len(matching[0]["scope"]) != 16):
+            raise core.RoutineError("complete historical Windows assignment is required")
+        core.source_evidence._legacy_source_context(legacy_source, identity, core=core)
     target = core.source_evidence.legacy_path(path, core=core)
     core._uuid(expected_operation)
     if not core._hex_id(expected_sha256, 64) or (prior_sha256 is not None and not core._hex_id(prior_sha256, 64)):
         raise core.RoutineError("invalid expected digest")
     evidence_snapshot = deepcopy((assignment, independent_identity, owner_evidence))
-    root = core.handoff._safe_root(core.handoff._test_root(None, identity.thread_id, create=False), create=False)
     slot = core.ProtectedStorage(identity, "source", require_legacy_binding=True)
     if core.sys.platform.startswith("linux"):
         binding_path = slot._path
     else:
-        binding_path = Path(core.windows_dpapi.local_appdata(error=core.RoutineError)) / "CUX" / "RoutineCredentials" / identity.thread_id / ("legacy-" + identity.profile + "-binding.dpapi")
+        binding_path = core.project_storage.credential_path(identity.thread_id, "legacy-" + identity.profile + "-binding.dpapi", identity=identity, error=core.RoutineError)
     if target == binding_path:
         raise core.RoutineError("legacy source cannot point to its own binding")
     existing = None
-    with _handoff_lock(root, core):
+    with core.routine_store.locked(identity.thread_id):
         before = _snapshot(identity, assignment, expected_operation, expected_sha256, expected_revision, core)
-        if os.path.lexists(binding_path):
-            if core.sys.platform.startswith("linux"):
-                saved = core.linux_credentials.read(binding_path)
-            else:
-                saved = core._dpapi(core.windows_dpapi.read_file(binding_path, limit=16384,
-                                                                  error=core.RoutineError), protect=False)
-            saved_path, saved_digest = core.source_evidence.parse_legacy_binding(saved, identity, path, core=core)
-            if saved_path != target or (prior_sha256 is not None and prior_sha256 != saved_digest):
+        linux = core.sys.platform.startswith("linux")
+        if linux:
+            saved = core.linux_credentials.read(binding_path) if core.linux_credentials.exists(binding_path) else None
+        else:
+            encoded = core.project_storage.binding_bytes(identity, binding_path)
+            saved = core._dpapi(encoded, protect=False) if encoded is not None else None
+        if saved is not None:
+            saved_path, saved_digest, saved_source = core.source_evidence.parse_legacy_binding_context(
+                saved, identity, path, core=core)
+            if (saved_path != target or saved_source != legacy_source
+                    or (prior_sha256 is not None and prior_sha256 != saved_digest)):
                 raise core.RoutineError("existing legacy binding conflicts")
             if not slot.read():
                 raise core.RoutineError("existing legacy binding readback failed")
@@ -184,21 +250,33 @@ def _materialize(identity, assignment, independent_identity, owner_evidence, pat
     if prior_sha256 is not None and digest != prior_sha256:
         raise core.RoutineError("previously confirmed legacy source digest mismatch")
     try:
-        secret = _source_secret(protected, identity, core).decode("ascii")
+        secret_bytes = source_secret(protected, identity, legacy_source, core=core)
+        secret = secret_bytes.decode("ascii")
     except (UnicodeError, ValueError, TypeError, KeyError):
         raise core.RoutineError("legacy source credential is unreadable") from None
-    if not wire._KEY_FORMAT.fullmatch(secret):
+    if (legacy_source is None and not wire._KEY_FORMAT.fullmatch(secret)):
         raise core.RoutineError("legacy source credential is invalid")
-    code, response = wire.DeviceGrantTransport().request(
-        "me", [secret], identity={key: source[key] for key in wire._KEYS})
+    if legacy_source is not None and not wire._legacy_source_key_valid(secret, legacy_source):
+        raise core.RoutineError("legacy source credential is invalid")
+    if legacy_source is None:
+        transport = wire.DeviceGrantTransport()
+        code, response = transport.request("me", [secret], identity={key: source[key] for key in wire._KEYS})
+    else:
+        transport = core._HistoricalGrantTransport()
+        initial = _InitialLegacySource(core, identity, source, owner_evidence, target, protected)
+        code, response = transport.request(
+            "me", [secret], identity={key: source[key] for key in wire._KEYS},
+            legacy_source=legacy_source, source_slot=initial, assignment=source)
     if code != 200:
         raise core.RoutineError("individual device-grant readback failed")
     wire.check_me(response, {key: source[key] for key in wire._B | {"grant_id"}}, matching[0])
     record = {"version": 1, "identity": asdict(identity), "path": path, "sha256": digest}
+    if legacy_source is not None:
+        record["legacy_source"] = legacy_source
     clear = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")
     if len(clear) > 4096:
         raise core.RoutineError("legacy binding is oversized")
-    with _handoff_lock(root, core):
+    with core.routine_store.locked(identity.thread_id):
         if (core.handoff._current_thread_id() != identity.thread_id
                 or any(not wire._same(old, new) for old, new in zip(
                     evidence_snapshot, (assignment, independent_identity, owner_evidence)))
@@ -209,10 +287,9 @@ def _materialize(identity, assignment, independent_identity, owner_evidence, pat
             if core.sys.platform.startswith("linux"):
                 saved = core.linux_credentials.read(binding_path)
             else:
-                saved = core._dpapi(core.windows_dpapi.read_file(binding_path, limit=16384,
-                                                                  error=core.RoutineError), protect=False)
+                saved = core._dpapi(core.project_storage.binding_bytes(identity, binding_path), protect=False)
             if (not wire._same(json.loads(saved, object_pairs_hook=core._unique_fields), record)
-                    or slot.read() != secret.encode("ascii")):
+                    or slot.read() != secret_bytes):
                 raise core.RoutineError("existing legacy binding changed during readback")
             return {"status": "ready"}
         core._ensure_recipient_directory(binding_path)
@@ -225,12 +302,11 @@ def _materialize(identity, assignment, independent_identity, owner_evidence, pat
             encoded = core._dpapi(clear, protect=True)
             if len(encoded) > 16384:
                 raise core.RoutineError("legacy binding is oversized")
-            core.grant_storage._publish_windows_device_key(publisher, encoded)
-            saved = core._dpapi(core.windows_dpapi.read_file(binding_path, limit=16384,
-                                                              error=core.RoutineError), protect=False)
+            core.project_storage.publish_binding(identity, publisher, encoded)
+            saved = core._dpapi(core.project_storage.binding_bytes(identity, binding_path), protect=False)
         if not wire._same(json.loads(saved, object_pairs_hook=core._unique_fields), record):
             raise core.RoutineError("existing legacy binding conflicts or is damaged")
-        if slot.read() != secret.encode("ascii"):
+        if slot.read() != secret_bytes:
             raise core.RoutineError("legacy binding readback failed")
     return {"status": "ready"}
 

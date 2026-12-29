@@ -1,5 +1,6 @@
 """Regression cases for the 0028 wire and operation identity primitives."""
 import copy
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import importlib
@@ -26,6 +27,106 @@ import cux_routine_client_device_grants_origin as origin
 import cux_routine_client_device_grants_storage as grant_storage
 import cux_routine_client_creation as creation
 import cux_routine_evidence as routine_evidence
+import cux_artifacts as artifacts
+import cux_artifacts_binding as binding
+import cux_artifacts_migration as migration
+import cux_handoff_machine as machine
+import cux_handoff_store as store
+import cux_handoff_runtime as runtime
+
+
+def machine_root(stack, base):
+    root = base / "machine"
+    root.mkdir(mode=0o700, exist_ok=True)
+    stack.enter_context(patch.object(machine, "_setting", return_value=str(root)))
+    stack.enter_context(patch.object(machine, "_legacy_paths", return_value=(base / "old" / "create-thread.lock",)))
+
+
+def bind_actor(base, project_id, actor, source, device="device"):
+    """Bind the existing isolated session input, including a returning successor."""
+    project = base / "project"
+    project.mkdir(exist_ok=True)
+    sessions = Path(os.environ["CODEX_HOME"]) / "sessions"
+    if not list(sessions.glob(f"*/*/*/rollout-*-{actor}.jsonl")):
+        now = datetime.now(timezone.utc)
+        directory = sessions / now.strftime("%Y/%m/%d")
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"rollout-{now.strftime('%Y-%m-%dT%H-%M-%S')}-{actor}.jsonl"
+        payload = dict(id=actor, session_id=actor, timestamp=now.isoformat().replace("+00:00", "Z"),
+                       cwd=str(project), runtime_workspace_roots=[str(project)])
+        path.write_text(json.dumps(dict(type="session_meta", payload=payload)) + "\n", encoding="utf-8")
+    with patch.dict(os.environ, CODEX_THREAD_ID=actor):
+        thread = dict(id=actor, hostId="local", cwd=str(project))
+        ctx = binding.bind(dict(
+            thread=thread, project=dict(projectId=project_id, hostId="local", path=str(project),
+                                        rootPaths=[str(project)], catalog_complete=True),
+            membership=dict(thread, projectId=project_id, history_complete=True),
+            native_ref="isolated-test", connection="connected" if device else "not_connected", device_id=device,
+            device_ref="isolated-device" if device else None, owners=[], registration_operator=None))
+        for unit in ("handoffs/" + source, "tasks/routine-" + source):
+            binding.assign_owner(dict(object=unit, host_id=ctx.host_id, exclusive=True,
+                                      basis="isolated test", evidence_ref="isolated test"))
+        return ctx
+
+
+def begin_pair(base, project_id, source, successor, device="device"):
+    bind_actor(base, project_id, successor, source, device)
+    ctx = bind_actor(base, project_id, source, source, device)
+    with patch.dict(os.environ, CODEX_THREAD_ID=source):
+        migration.attest_unit(ctx, store._unit(source), dict(
+            kind="new", evidence_ref="isolated-test", revision="new", members=dict.fromkeys(store.MEMBERS)))
+    return ctx
+
+
+def attest_journal(source, operation, *, legacy=None):
+    with patch.dict(os.environ, CODEX_THREAD_ID=source):
+        ctx = binding.resolve_project_context()
+        unit = core.routine_store.journal_unit(source, operation)
+        members = core.routine_store.members(operation)
+        for name, path in (legacy or {}).items():
+            members[name] = dict(paths=[str(path)], sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        migration.attest_unit(ctx, unit, dict(kind="legacy" if legacy else "new", members=members,
+                                              evidence_ref="isolated-test", revision="initial"))
+        return ctx.project_root / ".cux" / unit
+
+
+def save_receipt(source, receipt, *, content=None):
+    pair = store.read_pair(source, allow_new=True)
+    target = dict(pair) if pair else dict.fromkeys(store.MEMBERS)
+    if content is not None:
+        target[store.HANDOFF] = content
+    target[store.RECEIPT] = runtime._encoded(receipt)
+    store.write_pair(source, target, expected=pair)
+
+
+def checkpoint_bytes(receipt):
+    return ("\n\n".join(("# CUX handoff checkpoint", "Source thread: " + receipt["source_thread_id"],
+                          "Project: " + receipt["project_id"], "Successor title: " + receipt["successor_title"],
+                          "Project connection: connected", "Canonical project direction: " +
+                          receipt["canonical_direction"])) + "\n\n").encode()
+
+
+def bind_context(case, base, actor, receipt, device="device"):
+    source, successor = receipt["source_thread_id"], receipt["successor_thread_id"]
+    env = patch.dict(os.environ, CODEX_THREAD_ID=actor, CODEX_HOME=str(base / "codex"),
+                     XDG_STATE_HOME=str(base / "state"))
+    env.start()
+    case.addCleanup(env.stop)
+    begin_pair(base, receipt["project_id"], source, successor, device)
+    raw = checkpoint_bytes(receipt)
+    receipt["handoff_sha256"] = hashlib.sha256(raw).hexdigest()
+    operation = str(uuid.uuid5(uuid.UUID(source), receipt["handoff_sha256"]))
+    receipt["operation_id"] = receipt["creation_attempts"][0]["operation_id"] = operation
+    with patch.dict(os.environ, CODEX_THREAD_ID=source):
+        save_receipt(source, receipt, content=raw)
+    return attest_journal(source, operation)
+
+
+def update_event(path, data):
+    ctx = binding.resolve_project_context()
+    unit = path.parent.relative_to(ctx.project_root / ".cux").as_posix()
+    revision = migration.read_unit(ctx, unit)
+    migration.write_unit(ctx, unit, {**revision, path.name: json.dumps(data).encode()}, expected=revision)
 
 
 class G8ReceiptProjectionTests(unittest.TestCase):
@@ -473,27 +574,41 @@ class DeviceGrantTests(unittest.TestCase):
 
 
 class DeviceGrantFlowTests(unittest.TestCase):
+    @property
+    def actor(self):
+        return os.environ["CODEX_THREAD_ID"]
+
+    @actor.setter
+    def actor(self, value):
+        os.environ["CODEX_THREAD_ID"] = value
+
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        stack.enter_context(patch.dict(os.environ, {"XDG_DATA_HOME": str(self.root / "xdg")}))
+        stack.enter_context(patch.dict(os.environ, XDG_DATA_HOME=str(self.root / "xdg"),
+                                       XDG_STATE_HOME=str(self.root / "state"), CODEX_HOME=str(self.root / "codex")))
         self.actor = str(uuid.uuid4())
         self.successor = str(uuid.uuid4())
         self.native = str(uuid.uuid4())
-        self.operation = str(uuid.uuid5(uuid.UUID(self.actor), "a" * 64))
+        ctx = begin_pair(self.root, self.native, self.actor, self.successor)
+        self.content = checkpoint_bytes(dict(source_thread_id=self.actor, project_id=self.native,
+                                              successor_title="Task v1.2", canonical_direction="direction"))
+        self.digest = hashlib.sha256(self.content).hexdigest()
+        self.refreshed = hashlib.sha256(self.content + b"refresh").hexdigest()
+        self.operation = str(uuid.uuid5(uuid.UUID(self.actor), self.digest))
         self.receipt = dict(state="created", schema_version=2, project_id=self.native,
                             canonical_direction="direction", project_connection="connected",
                             source_thread_id=self.actor, successor_thread_id=self.successor,
                             successor_title="Task v1.2", creation_attempt=1, operation_id=self.operation,
-                            handoff_sha256="a" * 64, checkpoint_revisions=[],
+                            handoff_sha256=self.digest, checkpoint_revisions=[],
                             ownership_release=None, successor_acceptance=None,
                             creation_attempts=[dict(creation_attempt=1, operation_id=self.operation,
                                                     successor_thread_id=self.successor, result="created")])
         creation.remember_creation(self.receipt)
-        self.receipt_path = self.root / "CREATION-RECEIPT.json"
-        core.handoff._atomic_json(self.receipt_path, self.receipt)
-        stack.enter_context(patch.object(core.handoff, "_current_thread_id", side_effect=lambda: self.actor))
+        self.receipt_path = ctx.project_root / ".cux" / store._unit(self.actor) / store.RECEIPT
+        save_receipt(self.actor, self.receipt, content=self.content)
+        self.journal_root = attest_journal(self.actor, self.operation)
         stack.enter_context(patch.object(core, "created_context", side_effect=self.context))
         self.transport = stack.enter_context(patch.object(grants.DeviceGrantTransport, "request"))
         self.owner = dict(project_id="workspace", native_project_id=self.native, device_id="device",
@@ -507,11 +622,11 @@ class DeviceGrantFlowTests(unittest.TestCase):
         self.slots = [self.key(self.owner, str(uuid.uuid4()), b["token_id"]) for b in self.source["bindings"]]
 
     def context(self, source, project, direction, role):
-        receipt = core.handoff._read_receipt(self.receipt_path)
+        receipt = json.loads(store.read_pair(self.owner["thread_id"])[store.RECEIPT])
         self.assertEqual((source, project, direction), (receipt["source_thread_id"], self.native, "direction"))
         self.assertEqual(self.actor, receipt[role + "_thread_id"])
         creation.validate_created(receipt, source, self.successor)
-        return core.LocalContext(self.root, role, self.actor, receipt, 123)
+        return core.LocalContext(self.journal_root, role, self.actor, receipt, 123)
 
     def key(self, owner, operation, label):
         slot = core.ProtectedStorage.device_key(owner, operation, label)
@@ -522,11 +637,11 @@ class DeviceGrantFlowTests(unittest.TestCase):
         return 200, dict(owner, grant_id="grant", bindings=[binding], current=True, confirmed=True)
 
     def refresh(self):
-        receipt = core.handoff._read_receipt(self.receipt_path)
+        receipt = json.loads(store.read_pair(self.owner["thread_id"])[store.RECEIPT])
         creation.remember_receipt(receipt, self.receipt_path)
         receipt["checkpoint_revisions"].append(receipt["handoff_sha256"])
-        receipt["handoff_sha256"] = "b" * 64
-        core.handoff._atomic_json(self.receipt_path, receipt)
+        receipt["handoff_sha256"] = self.refreshed
+        save_receipt(self.actor, receipt, content=self.content + b"refresh")
 
     def test_loss_refresh_readback_and_handoff_gate(self):
         self.actor = self.successor
@@ -535,7 +650,7 @@ class DeviceGrantFlowTests(unittest.TestCase):
         self.actor = self.owner["thread_id"]
         sender = core.SourceClient.device_grants(self.source, targets, self.slots)
         pending = {key: sender.document[key] for key in grants._R}
-        pending.update(stage_handoff_sha256="a" * 64, stage_digest=grants.request_digest(sender.raw),
+        pending.update(stage_handoff_sha256=self.digest, stage_digest=grants.request_digest(sender.raw),
                        principal_user_id="subject", status="pending", old_credential_revoked=False,
                        event_id="stage", bindings=[dict(b, source_token_id=b["token_id"], token_id=None)
                                                     for b in self.source["bindings"]])
@@ -544,6 +659,9 @@ class DeviceGrantFlowTests(unittest.TestCase):
                                       (None, None), (200, pending)]
         self.assertEqual(sender.stage_once(), pending)
         self.assertEqual(sender.origin.load("T"), sender.raw)
+        self.assertEqual(sender.origin.load("source"), grants._encode(self.source))
+        stage_proof = core._read_record(core.routine_store.grant_record_path(sender.context, "stage"))
+        self.assertEqual(stage_proof, sender._grant_stage_proof(sender.document, sender.raw))
         self.assertEqual([call.args[0] for call in self.transport.call_args_list],
                          ["rotation", "me", "me", "rotate-stage", "rotation"])
         self.assertEqual(self.transport.call_args_list[3].kwargs["body"], sender.raw)
@@ -552,8 +670,8 @@ class DeviceGrantFlowTests(unittest.TestCase):
         self.transport.side_effect = [(200, pending)]
         sender = core.SourceClient.device_grants(self.source, targets, self.slots)
         self.assertEqual(sender.stage_once(), pending)
-        self.assertEqual(sender.document["handoff_sha256"], "a" * 64)
-        self.assertEqual(sender.context.receipt["handoff_sha256"], "b" * 64)
+        self.assertEqual(sender.document["handoff_sha256"], self.digest)
+        self.assertEqual(sender.context.receipt["handoff_sha256"], self.refreshed)
         self.transport.assert_called_once()
         with self.assertRaises(core.RoutineError):
             sender.readback_ref()
@@ -570,7 +688,7 @@ class DeviceGrantFlowTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in self.transport.call_args_list],
                          ["rotation", "rotate-confirm", "rotation", "me", "me"])
         body = json.loads(self.transport.call_args_list[1].kwargs["body"])
-        self.assertEqual(body["stage_handoff_sha256"], "a" * 64)
+        self.assertEqual(body["stage_handoff_sha256"], self.digest)
         self.assertEqual(body["stage_digest"], pending["stage_digest"])
         self.actor = self.owner["thread_id"]
         revoked = {k: v for k, v in confirmed.items() if k != "principal_user_id"}
@@ -578,7 +696,7 @@ class DeviceGrantFlowTests(unittest.TestCase):
         self.transport.side_effect = [(200, revoked)]
         self.assertEqual(sender.readback(), revoked)
         ref = sender.readback_ref()
-        self.assertTrue(ref.endswith("b" * 64))
+        self.assertTrue(ref.endswith(self.refreshed))
         receipt = dict(sender.context.receipt, succession_readback_confirmed=True, succession_readback_ref=ref)
         creation.require_device_grant_handoff(receipt, {}, "release_ownership", core.RoutineError)
         creation.require_device_grant_handoff(receipt, {"operation_id": self.operation},
@@ -589,19 +707,51 @@ class DeviceGrantFlowTests(unittest.TestCase):
         with self.assertRaises(core.RoutineError):
             recipient.journal.save("confirmed", grants._encode(confirmed))
 
+        self.actor = self.successor
+        recipient.context = core.created_context(
+            self.owner["thread_id"], self.native, "direction", "successor")
+        recipient._load()
+        self.transport.reset_mock()
+        self.transport.side_effect = [
+            (200, confirmed),
+            *(self.me(dict(self.owner, thread_id=self.actor), binding) for binding in assignment["bindings"]),
+        ]
+        self.assertEqual(recipient.readback(), confirmed)
+        self.assertEqual([call.args[0] for call in self.transport.call_args_list], ["rotation", "me", "me"])
+
+        stage_path = core.routine_store.grant_record_path(recipient.context, "stage")
+        stage_bytes = stage_path.read_bytes()
+        stage_proof = json.loads(stage_bytes)
+        self.transport.reset_mock()
+        stage_path.unlink()
+        try:
+            with self.assertRaises(core.RoutineError):
+                recipient.readback()
+            self.transport.assert_not_called()
+        finally:
+            stage_path.write_bytes(stage_bytes)
+        update_event(stage_path, dict(stage_proof, stage_digest="0" * 64))
+        try:
+            with self.assertRaises(core.RoutineError):
+                recipient.readback()
+            self.transport.assert_not_called()
+        finally:
+            update_event(stage_path, stage_proof)
+
     def test_first_stage_preserves_g9_receipt_and_revalidates_precreated_context(self):
         appdata = self.root / "appdata"
-        self.root = appdata / "<PROJECT>ProjectPanel" / "Handoffs" / self.owner["thread_id"]
-        self.root.mkdir(parents=True)
-        self.receipt_path = self.root / "CREATION-RECEIPT.json"
-        core.handoff._atomic_json(self.receipt_path, self.receipt)
+        handoff_kind, = [key for key, parts in artifacts._PRIVATE_ARTIFACT_ROOTS.items()
+                         if parts and parts[-1].casefold() == "handoffs"]
+        handoff_root = appdata.joinpath(*artifacts._PRIVATE_ARTIFACT_ROOTS[handoff_kind])
+        prepared_root = handoff_root / self.owner["thread_id"]
+        prepared_root.mkdir(parents=True)
         self.actor = self.successor
         targets = core.RecipientClient.prepare_device_grants(self.source)
         precreated = core.created_context(self.owner["thread_id"], self.native, "direction", "successor")
         issuer = dict(self.source, bindings=[dict(self.source["bindings"][0], profile="issuer")])
         initial_fingerprint = hashlib.sha256(self.receipt_path.read_bytes()).hexdigest()
         plan = dict(source_thread_id=self.owner["thread_id"], successor_thread_id=self.successor,
-                    project_id=self.native, operation_id=self.operation, handoff_sha256="a" * 64,
+                    project_id=self.native, operation_id=self.operation, handoff_sha256=self.digest,
                     creation_receipt_sha256=initial_fingerprint, install_manifest_sha256="b" * 64,
                     canonical_direction="direction", scope="issuer.rotate", host_id="local",
                     computer_name=g9.socket.gethostname(), cwd=r"C:\CUX", created_epoch=123,
@@ -610,16 +760,16 @@ class DeviceGrantFlowTests(unittest.TestCase):
                     credential_version=1, successor_title="Task v1.2")
         plan_bytes = json.dumps(plan).encode()
         plan_sha = hashlib.sha256(plan_bytes).hexdigest()
-        parent = appdata / "<PROJECT>ProjectPanel" / "IssuerRecipient"
+        parent = handoff_root.parent / "IssuerRecipient"
         reservation = hashlib.sha256((json.dumps([self.owner["thread_id"], plan["receipt_name"]],
                                                separators=(",", ":")) + "\n").encode()).hexdigest()
-        verifier_path = self.root / (plan["receipt_name"][:-5] + ".dpapi")
+        verifier_path = prepared_root / (plan["receipt_name"][:-5] + ".dpapi")
         token, verifier_blob, recipient_blob = b"A" * 32, b"verifier", b"recipient"
         ready = dict(state="verifier_ready", source_thread_id=self.owner["thread_id"],
                      successor_thread_id=self.successor, project_id=self.native, device_id="device",
                      host_id="local", computer_name=plan["computer_name"], cwd=plan["cwd"],
                      operation_id=self.operation, canonical_direction="direction", scope="issuer.rotate",
-                     created_epoch=123, handoff_sha256="a" * 64,
+                     created_epoch=123, handoff_sha256=self.digest,
                      native_creation_receipt_sha256=initial_fingerprint,
                      install_manifest_sha256=plan["install_manifest_sha256"],
                      verifier_dpapi_path=str(verifier_path), verifier_protection="windows_dpapi_current_user",
@@ -628,7 +778,7 @@ class DeviceGrantFlowTests(unittest.TestCase):
         ready_sha = hashlib.sha256(ready_raw).hexdigest()
         files = {parent / (reservation + ".reservation.json"): json.dumps(
                      {"operation_id": self.operation, "plan_sha256": plan_sha}).encode(),
-                 self.root / plan["receipt_name"]: ready_raw, verifier_path: verifier_blob,
+                 prepared_root / plan["receipt_name"]: ready_raw, verifier_path: verifier_blob,
                  parent / self.operation / "recipient.dpapi": recipient_blob}
 
         def unprotect(data, *, protect, error, entropy=b""):
@@ -639,10 +789,20 @@ class DeviceGrantFlowTests(unittest.TestCase):
             self.assertEqual((data, entropy), (verifier_blob, b""))
             return hashlib.sha256(token).hexdigest().encode("ascii")
 
-        with patch.object(g9, "os", type("WindowsOS", (), {"name": "nt"})), \
+        with patch.object(g9, "os", type("WindowsOS", (), {"name": "nt", "path": os.path})), \
              patch.object(core.windows_dpapi, "local_appdata", return_value=str(appdata)), \
              patch.object(core.windows_dpapi, "dpapi", side_effect=unprotect), \
              patch.object(g9, "_read", side_effect=lambda core, path: files[path]):
+            self.actor = self.owner["thread_id"]
+            sender = core.SourceClient.device_grants(self.source, targets, self.slots)
+            (prepared_root / plan["receipt_name"]).write_bytes(ready_raw)
+            with self.assertRaisesRegex(core.RoutineError, "G9 requires the original preparation"):
+                core.SourceClient.device_grants(self.source, targets, self.slots)
+            self.actor = self.successor
+            verifier, checked_plan = g9._read_prepared_verifier(
+                core, precreated, plan, plan_sha, ready_sha, expected_device_id="device", role="successor")
+            self.assertEqual(verifier, hashlib.sha256(token).hexdigest().encode("ascii"))
+            self.assertEqual(checked_plan, plan)
             with patch.object(core, "_revalidate", wraps=core._revalidate) as revalidate:
                 self.assertEqual(g9.read_existing(core, precreated, issuer, plan_bytes, plan_sha, ready_sha), token.decode())
             self.assertEqual(revalidate.call_count, 2)
@@ -657,17 +817,16 @@ class DeviceGrantFlowTests(unittest.TestCase):
                 with self.assertRaises(core.RoutineError):
                     g9.read_existing(core, precreated, issuer, plan_bytes, plan_sha, ready_sha)
             self.actor = self.owner["thread_id"]
-            sender = core.SourceClient.device_grants(self.source, targets, self.slots)
             sender._bind_handoff()
             self.actor = self.successor
             self.assertEqual(g9.read_existing(core, precreated, issuer, plan_bytes, plan_sha, ready_sha), token.decode())
             with self.assertRaises(core.RoutineError):
                 g9.read_existing(core, precreated, issuer, plan_bytes, plan_sha, "0" * 64)
 
-        receipt = core.handoff._read_receipt(self.receipt_path)
+        receipt = json.loads(store.read_pair(self.owner["thread_id"])[store.RECEIPT])
         self.assertNotIn("routine_receipt_revisions", receipt)
-        self.assertTrue(creation.receipt_revision(receipt, self.receipt_path,
-                                                  initial_fingerprint, "a" * 64))
+        self.assertTrue(creation.receipt_revision(receipt, self.receipt_path.read_bytes(),
+                                                  initial_fingerprint, self.digest))
         self.actor = self.successor
         core._revalidate(precreated)
         self.assertEqual(precreated.receipt["device_grant_rotation"], receipt["device_grant_rotation"])
@@ -716,9 +875,22 @@ class DeviceGrantFlowTests(unittest.TestCase):
     def test_original_issuer_preparation_prevents_a_second_key(self):
         self.actor = self.successor
         source = dict(self.source, bindings=[dict(self.source["bindings"][0], profile="issuer")])
-        (self.root / "ISSUER-V1-TARGET-VERIFIER-READY-20260101.json").touch()
-        with patch.object(core.ProtectedStorage, "prepare_device_key") as prepare:
-            with self.assertRaises(core.RoutineError):
+        handoff_kind, = [key for key, parts in artifacts._PRIVATE_ARTIFACT_ROOTS.items()
+                         if parts and parts[-1].casefold() == "handoffs"]
+        prepared = self.root.joinpath(*artifacts._PRIVATE_ARTIFACT_ROOTS[handoff_kind], self.owner["thread_id"])
+        prepared.mkdir(parents=True)
+        ready_path = prepared / "ISSUER-V1-TARGET-VERIFIER-READY-20260101.json"
+        ready_path.write_text(json.dumps(dict(source_thread_id=self.owner["thread_id"],
+                                              operation_id=str(uuid.uuid4()))), encoding="utf-8")
+        with patch.object(g9, "os", SimpleNamespace(name="nt")), \
+                patch.object(core.windows_dpapi, "local_appdata", return_value=str(self.root)), \
+                patch.object(g9, "_read", side_effect=lambda core, path: path.read_bytes()), \
+                patch.object(core.ProtectedStorage, "prepare_device_key") as prepare:
+            context = core.created_context(self.owner["thread_id"], self.native, "direction", "successor")
+            self.assertFalse(g9.is_prepared(core, context))
+            ready_path.write_text(json.dumps(dict(source_thread_id=self.owner["thread_id"],
+                                                  operation_id=self.operation)), encoding="utf-8")
+            with self.assertRaisesRegex(core.RoutineError, "G9 requires its existing preparation"):
                 core.RecipientClient.prepare_device_grants(source)
             prepare.assert_not_called()
         self.transport.assert_not_called()
@@ -762,33 +934,21 @@ class RoutineClientTwoGenerationIssuerTests(unittest.TestCase):
         self.transport = stack.enter_context(patch.object(grants.DeviceGrantTransport, "request"))
         self.project_id = str(uuid.uuid4())
         self.direction_id = "issuer.rotate"
+        self.device = "device-issuer"
+        machine_root(stack, self.root)
 
     def _handle(self, actor, request):
         with patch.dict(os.environ, {"CODEX_THREAD_ID": actor}):
             return core.handoff.handle(request)
 
     def _receipt(self, source_id):
-        root = core.handoff._test_root(None, source_id, create=False)
-        return core.handoff._read_receipt(root / "CREATION-RECEIPT.json")
-
-    def _write_native_session_input(self, thread_id):
-        """Use isolated native session metadata input for the standard context reader."""
-        now = datetime.now(timezone.utc)
-        day = now.strftime("%Y/%m/%d")
-        stamp = now.strftime("%Y-%m-%dT%H-%M-%S")
-        directory = self.codex_home / "sessions" / day
-        directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f"rollout-{stamp}-{thread_id}.jsonl"
-        record = {
-            "type": "session_meta",
-            "payload": {
-                "id": thread_id,
-                "timestamp": now.isoformat().replace("+00:00", "Z"),
-            },
-        }
-        path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+        with patch.dict(os.environ, CODEX_THREAD_ID=source_id):
+            return json.loads(store.read_pair(source_id)[store.RECEIPT])
 
     def _create_pair(self, source_id, successor_id, source_title):
+        begin_pair(self.root, self.project_id, source_id, successor_id, self.device)
+        with patch.dict(os.environ, CODEX_THREAD_ID=source_id):
+            machine.confirm_transition()
         request = {
             "action": "prepare",
             "source_thread_id": source_id,
@@ -843,7 +1003,7 @@ class RoutineClientTwoGenerationIssuerTests(unittest.TestCase):
             "native_identity": {
                 "host_id": "local",
                 "project_id": self.project_id,
-                "cwd": "F:\\GPT",
+                "cwd": str(self.root / "project"),
             },
             "successor_access_preflight": {
                 "project_id": self.project_id,
@@ -854,7 +1014,6 @@ class RoutineClientTwoGenerationIssuerTests(unittest.TestCase):
             },
         })
         self.assertEqual(pending["status"], "pending_creation")
-        self._write_native_session_input(successor_id)
 
         created = self._handle(source_id, {
             "action": "record_created",
@@ -866,6 +1025,7 @@ class RoutineClientTwoGenerationIssuerTests(unittest.TestCase):
         })
         self.assertEqual(created["status"], "created")
         self.assertEqual(created["receipt"]["successor_thread_id"], successor_id)
+        attest_journal(source_id, created["receipt"]["operation_id"])
         return created["receipt"]
 
     def _assignment(self, thread_id, token_id):
@@ -905,7 +1065,8 @@ class RoutineClientTwoGenerationIssuerTests(unittest.TestCase):
         )
         return pending
 
-    def _rotate(self, source, targets, credentials, source_id, successor_id, new_token_id):
+    def _rotate(self, source, targets, credentials, source_id, successor_id, new_token_id,
+                *, already_confirmed=False):
         with patch.dict(os.environ, {"CODEX_THREAD_ID": source_id}):
             sender = core.SourceClient.device_grants(
                 source, targets, credentials, g8=None, g9=None)
@@ -932,14 +1093,15 @@ class RoutineClientTwoGenerationIssuerTests(unittest.TestCase):
         with patch.dict(os.environ, {"CODEX_THREAD_ID": successor_id}):
             recipient = core.RecipientClient.device_grants(source, targets)
             self.transport.reset_mock()
-            self.transport.side_effect = [
+            confirmation_responses = [
                 (200, pending),
                 (200, confirmed),
                 (200, confirmed),
+            ]
+            self.transport.side_effect = ([(200, confirmed)] if already_confirmed else confirmation_responses) + [
                 self._me(dict(source, thread_id=successor_id),
                          {key: value for key, value in confirmed["bindings"][0].items()
-                          if key != "source_token_id"}),
-            ]
+                          if key != "source_token_id"})]
             self.assertEqual(recipient.confirm_once(), confirmed)
         self.assertIsNone(recipient.g8)
         self.assertIsNone(recipient._g9_evidence)
@@ -1010,13 +1172,33 @@ class RoutineClientTwoGenerationIssuerTests(unittest.TestCase):
             source_slot.prepare_device_key()
         with patch.dict(os.environ, {"CODEX_THREAD_ID": successor_id}):
             first_targets = core.RecipientClient.prepare_device_grants(first_source)
-        first_sender, _, first_confirmed, first_ref = self._rotate(
+        first_sender, first_recipient, first_confirmed, first_ref = self._rotate(
             first_source, first_targets, [source_slot], source_id, successor_id, "issuer-v19")
         self.assertEqual(first_sender.document["operation_id"], first_operation)
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": source_id}):
+            first_stage_proof = core._read_record(
+                core.routine_store.grant_record_path(first_sender.context, "stage"))
+            first_confirmed_proof = core._read_record(
+                core.routine_store.grant_record_path(first_sender.context, "confirmed"))
+            self.assertEqual(first_stage_proof,
+                             first_sender._grant_stage_proof(first_sender.document, first_sender.raw))
+            self.assertEqual(first_confirmed_proof, dict(
+                first_stage_proof, confirmed_sha256=first_sender._confirmed_digest(first_confirmed)))
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": successor_id}):
+            first_recipient.context = core.replace(first_recipient.context, receipt=first_sender.context.receipt)
+            first_recipient._before_confirmed(first_confirmed)
+            original_load = first_recipient.journal.load
+            with patch.object(first_recipient.journal, "load", side_effect=lambda name:
+                              None if name in ("confirmed", "T", "source") else original_load(name)), \
+                 patch.object(first_recipient.journal, "save") as save:
+                with self.assertRaises(core.RoutineError):
+                    first_recipient._before_confirmed(first_confirmed)
+                save.assert_not_called()
         first_accepted, _ = self._release_accept(source_id, successor_id, first_ref)
         self.assertTrue(first_accepted["ownership_accepted"])
 
-        first_stage = grants._saved(first_sender.origin.load("T"), grants.stage_bytes)
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": successor_id}):
+            first_stage = grants._saved(first_recipient.journal.load("T"), grants.stage_bytes)
         first_source_binding_id = first_stage["bindings"][0]["source_token_id"]
         self.assertEqual(first_source_binding_id, first_confirmed["bindings"][0]["source_token_id"])
         second_source = dict(
@@ -1055,6 +1237,26 @@ class RoutineClientTwoGenerationIssuerTests(unittest.TestCase):
             routine_evidence.check_r2_device_journal(
                 identity, second_source, first_binding, inherited_slot,
                 inherited_key.decode("ascii"), first_operation, core=core, wire=grants)
+            original_load = core.grant_flow.DeviceJournal.load
+            for name in ("T", "source"):
+                for replacement in (None, b"changed"):
+                    with self.subTest(record=name, replacement=replacement), patch.object(
+                            core.grant_flow.DeviceJournal, "load", autospec=True,
+                            side_effect=lambda journal, key: replacement if key == name else original_load(journal, key)):
+                        with self.assertRaises(core.RoutineError):
+                            routine_evidence.check_r2_device_journal(
+                                identity, second_source, first_binding, inherited_slot,
+                                inherited_key.decode("ascii"), first_operation, core=core, wire=grants)
+            original_read = core._read_record
+            for event in ("stage", "confirmed"):
+                for replacement in (None, {"changed": True}):
+                    with self.subTest(proof=event, replacement=replacement), patch.object(
+                            core, "_read_record", side_effect=lambda path: replacement
+                            if path.name.endswith(f"-grant-{event}.json") else original_read(path)):
+                        with self.assertRaises(core.RoutineError):
+                            routine_evidence.check_r2_device_journal(
+                                identity, second_source, first_binding, inherited_slot,
+                                inherited_key.decode("ascii"), first_operation, core=core, wire=grants)
             self.transport.reset_mock()
             self.transport.side_effect = [self._me(second_source, first_binding)]
             routine_evidence.check_r2_current(
@@ -1066,10 +1268,20 @@ class RoutineClientTwoGenerationIssuerTests(unittest.TestCase):
             second_targets = core.RecipientClient.prepare_device_grants(second_source)
         self.assertEqual(second_targets[0]["source_token_id"], second_source["bindings"][0]["token_id"])
         second_sender, _, second_confirmed, second_ref = self._rotate(
-            second_source, second_targets, [inherited_slot], successor_id, final_id, "issuer-v110")
+            second_source, second_targets, [inherited_slot], successor_id, final_id, "issuer-v110",
+            already_confirmed=True)
         self.assertEqual(second_sender.keys, [inherited_key.decode("ascii")])
         self.assertEqual(second_sender.document["bindings"][0]["source_token_id"], "issuer-v19")
         self.assertEqual(second_confirmed["bindings"][0]["source_token_id"], "issuer-v19")
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": successor_id}):
+            second_stage_proof = core._read_record(
+                core.routine_store.grant_record_path(second_sender.context, "stage"))
+            second_confirmed_proof = core._read_record(
+                core.routine_store.grant_record_path(second_sender.context, "confirmed"))
+            self.assertEqual(second_stage_proof,
+                             second_sender._grant_stage_proof(second_sender.document, second_sender.raw))
+            self.assertEqual(second_confirmed_proof, dict(
+                second_stage_proof, confirmed_sha256=second_sender._confirmed_digest(second_confirmed)))
         second_accepted, _ = self._release_accept(successor_id, final_id, second_ref)
         self.assertTrue(second_accepted["ownership_accepted"])
 

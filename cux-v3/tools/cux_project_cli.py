@@ -22,7 +22,7 @@ def _identity(data):
 
 def execute(document):
     if (type(document) is not dict or not {"action", "path", "binding"} <= set(document)
-            or set(document) - {"action", "path", "binding", "body", "q"}):
+            or set(document) - {"action", "path", "binding", "body", "q", "decision_id"}):
         raise ValueError
     action = document["action"]
     if action not in ("get", "post", "put", "patch", "delete"):
@@ -30,10 +30,19 @@ def execute(document):
     binding = document["binding"]
     if type(binding) is not dict or not {"identity", "direction", "kind"} <= set(binding):
         raise ValueError
-    if set(binding) - {"identity", "direction", "kind", "predecessor", "operation", "roles"}:
+    if set(binding) - {"identity", "direction", "kind", "predecessor", "operation", "roles",
+                       "assignment", "slot_kind", "prior_kind", "assignment_operation", "migration",
+                       "device_key_label"}:
         raise ValueError
     options = dict(binding)
     identity = _identity(options.pop("identity"))
+    label = options.pop("device_key_label", None)
+    if label is not None:
+        if options.get("kind") != "r2" or options.get("slot_kind") != "device-grant":
+            raise ValueError
+        owner = {key: getattr(identity, key) for key in (
+            "project_id", "direction_id", "device_id", "native_project_id", "thread_id", "principal_user_id")}
+        options["credential_slot"] = core.ProtectedStorage.device_key(owner, options.get("assignment_operation"), label)
     q = document.get("q", routes.NO_QUERY)
     if (q is not routes.NO_QUERY or document["path"] == "/api/project/intake") and not routes.allowed(
             action.upper(), document["path"], identity.profile, q=q):
@@ -45,9 +54,10 @@ def execute(document):
         options["roles"] = core.OrdinaryRoles(
             _identity(pair["reader"]), _identity(pair["author"]), pair.get("registered_reader_token_id"))
     client = own.OwnProjectClient(identity, **options)
+    options = {} if "decision_id" not in document else {"decision_id": document["decision_id"]}
     if q is routes.NO_QUERY:
-        return client.request(action.upper(), document["path"], document.get("body"))
-    return client.request(action.upper(), document["path"], document.get("body"), q=q)
+        return client.request(action.upper(), document["path"], document.get("body"), **options)
+    return client.request(action.upper(), document["path"], document.get("body"), q=q, **options)
 
 
 def main():

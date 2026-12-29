@@ -250,7 +250,24 @@ assert "notin @('gpt-6-sol'" not in verify_script, 'Verifier must not reject the
 for rel in ('scripts/Cux.Common.ps1', 'cux-v3/tools/Cux.Common.ps1'):
     common = (root / rel).read_text(encoding='utf-8-sig')
     assert 'Get-Item -LiteralPath $target -Force' in common, f'Manifest verifier must read hidden file sizes: {rel}'
-    assert 'Get-ChildItem -LiteralPath $ProjectRoot -Recurse -File -Force' in common, f'Manifest inventory must include hidden files: {rel}'
+    inventory_marker = 'function Get-CuxPortableSourceFiles([string]$ProjectRoot) {'
+    assert inventory_marker in common, f'Manifest inventory helper is missing: {rel}'
+    inventory = common.split(inventory_marker, 1)[1].split('\nfunction ', 1)[0]
+    inventory_requirements = (
+        '[Collections.Generic.Stack[string]]::new()',
+        '$pending.Push([IO.Path]::GetFullPath($ProjectRoot))',
+        'while ($pending.Count -gt 0)',
+        '$pending.Pop()',
+        'Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop',
+        'Assert-CuxNoReparse $directory',
+        'Assert-CuxNoReparse $item.FullName',
+        "if ($item.Name -eq '.cux')",
+        'continue',
+        'if ($item.PSIsContainer)',
+        '$pending.Push($item.FullName)',
+        'Get-CuxRelativePath $ProjectRoot $item.FullName',
+    )
+    assert all(token in inventory for token in inventory_requirements), f'Manifest inventory must include hidden descendants within root and reject reparse points: {rel}'
 for profile in (root / 'agents').glob('*astra*capability*.toml'):
     text = profile.read_text(encoding='utf-8')
     if profile.name in ('cux_v3_astra_high_capability_worker.toml', 'cux_v3_astra_xhigh_capability_worker.toml'):
@@ -471,9 +488,15 @@ assert all(value in post_accept for value in (
 ))
 
 for requirement in (
-    '%LOCALAPPDATA%/CUX/locks', '~/Library/Application Support/CUX/locks',
+    'одну машинную блокировку `create_thread`',
+    '<machine_root>/<host_id>/locks/create-thread.lock',
+    'сохраняет владельца между процессами до подтверждения результата',
+    'При переходе между версиями останови старых писателей и исключи их повторный запуск',
+    'Перед первым захватом проверь прежнего владельца и получи подтверждение завершения перехода',
+    'В прежних каталогах запрещены создание, обновление и удаление блокировки',
+    'Ранее использовавшийся путь открыт только на чтение',
     'TTL 240 секунд', 'owner_thread_id', 'remaining_ttl_seconds',
-    'конечное ожидание и повтор только попытки acquire', 'record_created',
+    'record_created',
     'record_no_creation', 'record_creation_error', 'creation_unknown',
     'in_flight_guardian_allowed', 'Через 15 секунд', 'двух источников',
     'source_thread_id', 'project_id', 'operation_id', 'reconciliation_ref',
@@ -482,6 +505,9 @@ for requirement in (
     'в приватные `HANDOFF.md` и `CHECKPOINT.md` преемника',
 ):
     assert requirement in process, requirement
+
+lock_wait = next(line for line in process.splitlines() if 'ограниченное ожидание и повтор только попытки захвата' in line)
+assert 'Не вызывай `create_thread` до успешного захвата' in lock_wait
 
 no_creation = next(line for line in process.splitlines() if 'вызови `record_no_creation`' in line)
 assert all(value in no_creation for value in (

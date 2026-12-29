@@ -10,6 +10,11 @@ from pathlib import Path
 import re
 import sys
 
+if sys.flags.isolated:
+    _tools_dir = str(Path(__file__).resolve().parent)
+    if _tools_dir not in sys.path:
+        sys.path.insert(0, _tools_dir)
+
 _active = ContextVar("cux_telemetry", default=None)
 _tools = {"cux_zones", "cux_stream_guard", "cux_handoff", "cux_prompt_hook", "cux_packet",
           "cux_launch", "build-public-export"}
@@ -33,31 +38,25 @@ _failure_codes = {"cux_handoff": "HANDOFF_BLOCKED", "cux_packet": "PACKET_BLOCKE
 
 
 def event_path():
-    if os.name == "nt":
-        root = Path(os.environ["LOCALAPPDATA"]) / "CUX"
-    elif sys.platform == "darwin":
-        root = Path.home() / "Library" / "Application Support" / "CUX"
-    else:
-        candidate = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
-        root = (candidate if candidate.is_absolute() else Path.home() / ".local" / "share") / "cux"
-    return root / "telemetry" / "events.jsonl"
+    import cux_artifacts_project as project
+    ctx = project.resolve_project_context()
+    return project.project_artifact_path(ctx, f"telemetry/{ctx.host_id}/events.jsonl")
 
 
 def emit(event):
     try:
-        path = event_path()
-        if not path.is_absolute() or any(p.is_symlink() for p in (path, *path.parents)):
-            return
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if os.name != "nt":
-            path.parent.chmod(0o700)
-        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
-        try:
-            if os.name != "nt":
-                os.fchmod(fd, 0o600)
-            os.write(fd, (json.dumps(event, separators=(",", ":")) + "\n").encode("utf-8"))
-        finally:
-            os.close(fd)
+        import cux_artifacts_project as project
+        ctx = project.resolve_project_context()
+        relative = f"telemetry/{ctx.host_id}/events.jsonl"
+        line = (json.dumps(event, separators=(",", ":")) + "\n").encode("utf-8")
+        with project.project_lock(ctx, relative):
+            if project.resolve_project_context() != ctx:
+                return
+            try:
+                previous = project.read_project_artifact(ctx, relative)
+            except FileNotFoundError:
+                previous = b""
+            project.atomic_write_project_artifact(ctx, relative, previous + line)
     except Exception:
         pass
 
@@ -299,24 +298,26 @@ def xray(hours=24):
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
     tools, stages, statuses, codes, rotations = Counter(), Counter(), Counter(), Counter(), Counter()
     try:
-        with event_path().open(encoding="utf-8") as source:
-            for line in source:
-                try:
-                    event = json.loads(line)
-                    when = datetime.fromisoformat(event["utc"].replace("Z", "+00:00"))
-                    if when.tzinfo is None or when < cutoff or event.get("tool") not in _tools:
-                        continue
-                    tools[event["tool"]] += 1
-                    if event.get("stage") in _stages:
-                        stages[event["stage"]] += 1
-                    if event.get("status") in ("ok", "blocked"):
-                        statuses[event["status"]] += 1
-                    if event.get("rotation_status") in ("clear", "pending", "required"):
-                        rotations[event["rotation_status"]] += 1
-                    codes.update(code for code in event.get("warnings", []) + event.get("errors", []) if code in _codes)
-                except (ValueError, KeyError, TypeError, AttributeError):
+        import cux_artifacts_project as project
+        ctx = project.resolve_project_context()
+        source = project.read_project_artifact(ctx, f"telemetry/{ctx.host_id}/events.jsonl").decode("utf-8")
+        for line in source.splitlines():
+            try:
+                event = json.loads(line)
+                when = datetime.fromisoformat(event["utc"].replace("Z", "+00:00"))
+                if when.tzinfo is None or when < cutoff or event.get("tool") not in _tools:
                     continue
-    except OSError:
+                tools[event["tool"]] += 1
+                if event.get("stage") in _stages:
+                    stages[event["stage"]] += 1
+                if event.get("status") in ("ok", "blocked"):
+                    statuses[event["status"]] += 1
+                if event.get("rotation_status") in ("clear", "pending", "required"):
+                    rotations[event["rotation_status"]] += 1
+                codes.update(code for code in event.get("warnings", []) + event.get("errors", []) if code in _codes)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+    except (OSError, ValueError, UnicodeError):
         pass
     return {"hours": hours, "tools": dict(tools), "stages": dict(stages), "statuses": dict(statuses),
             "gates": dict(codes), "rotations": dict(rotations),

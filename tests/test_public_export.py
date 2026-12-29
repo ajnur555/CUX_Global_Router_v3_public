@@ -14,9 +14,37 @@ from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "build-public-export.py"
+TOOLS = SCRIPT.parents[1] / "cux-v3" / "tools"
+sys.path.insert(0, str(TOOLS))
+import cux_artifacts_binding as binding
+
 SPEC = importlib.util.spec_from_file_location("public_export", SCRIPT)
 EXPORT = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(EXPORT)
+
+
+def project_environment(root):
+    project = root / "project"
+    project.mkdir()
+    home = root / "codex"
+    sessions = home / "sessions"
+    sessions.mkdir(parents=True)
+    sid = "12345678-1234-1234-1234-123456789abc"
+    pid = "12345678-1234-1234-1234-123456789abd"
+    (sessions / ("rollout-" + sid + ".jsonl")).write_text(json.dumps({
+        "type": "session_meta", "payload": {"id": sid, "session_id": sid, "cwd": str(project),
+                                               "runtime_workspace_roots": [str(project)]}}) + "\n", encoding="utf-8")
+    env = dict(os.environ, LOCALAPPDATA=str(root), XDG_DATA_HOME=str(root), HOME=str(root),
+               CODEX_HOME=str(home), CODEX_THREAD_ID=sid)
+    with patch.dict(os.environ, env, clear=True):
+        ctx = binding.bind({"thread": {"id": sid, "hostId": "local", "cwd": str(project)},
+                            "project": {"projectId": pid, "hostId": "local", "path": str(project),
+                                        "rootPaths": [str(project)], "catalog_complete": True},
+                            "membership": {"id": sid, "projectId": pid, "hostId": "local",
+                                           "cwd": str(project), "history_complete": True},
+                            "native_ref": "test:project", "connection": "not_connected", "device_id": None,
+                            "device_ref": None, "owners": [], "registration_operator": None})
+    return env, project / ".cux" / "telemetry" / ctx.host_id / "events.jsonl"
 
 
 class PublicExportScanTests(unittest.TestCase):
@@ -218,6 +246,17 @@ class PublicExportScanTests(unittest.TestCase):
                 self.assertFalse(EXPORT._is_allowed_source_path(path))
                 self.assertFalse(EXPORT._is_allowed_override_path(path))
 
+    def test_service_paths_are_excluded_even_inside_allowlisted_subtrees(self):
+        for path in (
+            ".cux/telemetry/local/events.jsonl",
+            "cux-v3/tools/.cux/telemetry/local/events.jsonl",
+            "agents/.cux/profile.toml",
+            "public-overrides/cux-v3/tools/.cux/events.jsonl",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(EXPORT._is_allowed_source_path(path))
+                self.assertFalse(EXPORT._is_allowed_override_path(path))
+
     def test_architecture_overrides_are_preserved_and_applied(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output"
@@ -231,6 +270,32 @@ class PublicExportScanTests(unittest.TestCase):
                 self.assertEqual((stage / relative).read_bytes(), relative.encode())
                 self.assertEqual((stage / "public-overrides" / relative).read_bytes(), relative.encode())
 
+    def test_copy_overrides_excludes_nested_service_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output, stage = root / "output", root / "stage"
+            service = output / "public-overrides" / "cux-v3" / "tools" / ".cux" / "telemetry" / "events.jsonl"
+            service.parent.mkdir(parents=True)
+            service.write_bytes(b"service data")
+            EXPORT._copy_overrides(output, stage)
+            self.assertFalse((stage / "cux-v3" / "tools" / ".cux").exists())
+            self.assertFalse((stage / "public-overrides" / "cux-v3" / "tools" / ".cux").exists())
+            self.assertEqual(service.read_bytes(), b"service data")
+
+    def test_source_symlink_is_rejected_without_changing_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "target.py"
+            target.write_bytes(b"original source")
+            source = root / "source.py"
+            source.symlink_to(target)
+            destination = root / "stage.py"
+            with self.assertRaises(EXPORT.BuildError):
+                EXPORT._write_source_file(source, destination, "100644")
+            self.assertTrue(source.is_symlink())
+            self.assertFalse(destination.exists())
+            self.assertEqual(target.read_bytes(), b"original source")
+
     def test_manifest_has_one_row_per_file(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -242,6 +307,9 @@ class PublicExportScanTests(unittest.TestCase):
             (root / "docs" / "OTHER.md").write_text("excluded", encoding="utf-8")
             (root / "cux-zones.json").write_text("{}", encoding="utf-8")
             (root / "unsupported.txt").write_text("excluded", encoding="utf-8")
+            service = root / "cux-v3" / "tools" / ".cux" / "telemetry" / "local" / "events.jsonl"
+            service.parent.mkdir(parents=True)
+            service.write_bytes(b"service data")
             EXPORT._write_manifest(root, "2026-12-22T00:00:00Z")
             text = (root / "manifest.json").read_text(encoding="utf-8")
             manifest = json.loads(text)
@@ -252,14 +320,67 @@ class PublicExportScanTests(unittest.TestCase):
             self.assertEqual(paths, ["agents/a.toml", "agents/б.toml", "cux-zones.json", "docs/ARCHITECTURE_MAP.md"])
             self.assertNotIn("docs/OTHER.md", paths)
             self.assertNotIn("unsupported.txt", paths)
+            self.assertFalse(any(".cux" in path.split("/") for path in paths))
             self.assertTrue(all(set(entry) == {"path", "sha256", "size"}
                                 for entry in manifest["files"]))
 
-    def test_builder_leak_gate_emits_code_and_keeps_cli_diagnostics(self):
+    def test_existing_output_service_tree_is_preserved_by_refusal(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "source"
-            source.mkdir()
+            source = root / ".cux" / "tasks" / "test-task" / "private"
+            source.mkdir(parents=True)
+            (source / "source.txt").write_bytes(b"source remains")
+            output = root / "public"
+            service = output / ".cux" / "telemetry" / "local" / "events.jsonl"
+            service.parent.mkdir(parents=True)
+            service.write_bytes(b"keep existing service data")
+            args = EXPORT.parse_args(["--source", str(source), "--output", str(output)])
+            with self.assertRaisesRegex(EXPORT.BuildError, r"reserved \.cux"):
+                EXPORT.build(args)
+            self.assertEqual(service.read_bytes(), b"keep existing service data")
+            self.assertEqual((source / "source.txt").read_bytes(), b"source remains")
+
+    def test_sync_refuses_service_tree_created_after_initial_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output, stage = root / "output", root / "stage"
+            output.mkdir()
+            stage.mkdir()
+            (output / "old.txt").write_bytes(b"old")
+            (stage / "new.txt").write_bytes(b"new")
+            self.assertFalse(EXPORT._contains_service_path(output))
+            service = output / "nested" / ".cux" / "state"
+            service.parent.mkdir(parents=True)
+            service.write_bytes(b"keep")
+            with self.assertRaisesRegex(EXPORT.BuildError, r"reserved \.cux"):
+                EXPORT._sync_stage(stage, output)
+            self.assertEqual(service.read_bytes(), b"keep")
+            self.assertEqual((output / "old.txt").read_bytes(), b"old")
+            self.assertEqual((stage / "new.txt").read_bytes(), b"new")
+
+    def test_sync_restores_output_when_service_scan_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output, stage = root / "output", root / "stage"
+            output.mkdir()
+            stage.mkdir()
+            (output / "old.txt").write_bytes(b"old")
+
+            def inaccessible_walk(root, *, followlinks, onerror):
+                onerror(PermissionError("inaccessible"))
+                yield
+
+            with patch.object(EXPORT.os, "walk", side_effect=inaccessible_walk):
+                with self.assertRaises(PermissionError):
+                    EXPORT._sync_stage(stage, output)
+            self.assertEqual((output / "old.txt").read_bytes(), b"old")
+            self.assertTrue(stage.is_dir())
+
+    def test_builder_leak_gate_emits_code_and_keeps_cli_diagnostics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / ".cux" / "tasks" / "test-task" / "private"
+            source.mkdir(parents=True)
             output = root / "public"
             stderr = io.StringIO()
             key = "password"
@@ -279,15 +400,7 @@ class PublicExportScanTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8")
                 tracked.append((relative, "100644"))
-            env = dict(os.environ)
-            env.update({"LOCALAPPDATA": str(root), "XDG_DATA_HOME": str(root),
-                        "HOME": str(root), "CODEX_HOME": str(root), "CODEX_THREAD_ID": ""})
-            if os.name == "nt":
-                events_path = root / "CUX" / "telemetry" / "events.jsonl"
-            elif sys.platform == "darwin":
-                events_path = root / "Library" / "Application Support" / "CUX" / "telemetry" / "events.jsonl"
-            else:
-                events_path = root / "cux" / "telemetry" / "events.jsonl"
+            env, events_path = project_environment(root)
             with patch.object(EXPORT, "_verify_source", return_value="a" * 40), \
                     patch.object(EXPORT, "_run_git", return_value="2026-12-27T00:00:00Z"), \
                     patch.object(EXPORT, "_tracked_source_files", return_value=tracked), \

@@ -10,6 +10,7 @@ from pathlib import Path
 import posixpath
 import re
 import time
+import cux_handoff_runtime as handoff_runtime
 
 
 INTENT_NAME = "DIRECTION-RECONCILIATION.json"
@@ -167,6 +168,8 @@ def _previous_bindings(value, owner, error):
 
 
 def has_intent(root):
+    if handoff_runtime.active():
+        return handoff_runtime.intent_pending(Path(root))
     path = Path(root) / INTENT_NAME
     return path.exists() or path.is_symlink()
 
@@ -183,7 +186,9 @@ def validate_checkpoint(path, receipt, source_id, env):
     assert_no_intent(path.parent, error)
     try:
         mac = env["_private_fs"](path)
-        if mac is not None:
+        if handoff_runtime.active():
+            content = handoff_runtime.read(path)
+        elif mac is not None:
             content = mac.read_file("handoffs", path, env["MAX_HANDOFF_BYTES"])
         else:
             with path.open("rb") as stream:
@@ -219,7 +224,9 @@ def _fingerprint(value):
 
 def _read_bytes(path, mac, max_bytes, error):
     try:
-        if mac is not None:
+        if handoff_runtime.active():
+            raw = handoff_runtime.read(path)
+        elif mac is not None:
             raw = mac.read_file("handoffs", path, max_bytes)
         else:
             with path.open("rb") as stream:
@@ -475,6 +482,8 @@ def _completed_duplicate(receipt, data, new_direction, error):
 
 
 def _remove_intent(path, mac, error):
+    if handoff_runtime.active():
+        return handoff_runtime.finish_intent(path)
     try:
         if mac is not None:
             mac.child("handoffs", path, file=True)
@@ -541,7 +550,7 @@ def reconcile(data, receipt, root, handoff_path, receipt_path, env, root_overrid
     assert_under_root(path, Path(root), "direction reconciliation intent")
     if mac is not None:
         mac.child("handoffs", path, file=True)
-    if path.exists() or path.is_symlink():
+    if has_intent(root):
         intent = _read_intent(path, mac, read_receipt, assert_under_root, Path(root), error)
         _check_intent_request(intent, data, source_id, new_direction, error)
         handoff = _read_hand_off(handoff_path, mac, max_bytes, error)

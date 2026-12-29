@@ -1,9 +1,12 @@
 import copy
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -13,6 +16,11 @@ import unittest
 from unittest.mock import patch
 
 import test_cux_handoff as handoff_tests
+import cux_artifacts_binding as binding
+import cux_artifacts_migration as migration
+import cux_artifacts_project as artifacts
+import cux_handoff_machine as machine
+import cux_handoff_store as store
 from test_cux_handoff import (SOURCE, SUCCESSOR, PROJECT, handoff,
                               prepare_request, transition, drained_transition,
                               successor_access_preflight)
@@ -23,6 +31,38 @@ def known_local_folder(local):
         return nullcontext()
     return patch.object(handoff_tests.artifacts._CtypesWindowsApi, "known_local_app_data",
                         return_value=str(local))
+
+
+def machine_root(stack, base):
+    root = base / "machine"
+    root.mkdir(mode=0o700, exist_ok=True)
+    stack.enter_context(patch.object(machine, "_setting", return_value=str(root)))
+    stack.enter_context(patch.object(machine, "_legacy_paths", return_value=(base / "old" / "create-thread.lock",)))
+
+
+def bind_source(base, project_id):
+    project = base / "project"
+    project.mkdir()
+    now = datetime.now(timezone.utc)
+    directory = base / "codex" / "sessions" / now.strftime("%Y/%m/%d")
+    directory.mkdir(parents=True)
+    path = directory / f"rollout-{now.strftime('%Y-%m-%dT%H-%M-%S')}-{SOURCE}.jsonl"
+    payload = {"id": SOURCE, "session_id": SOURCE, "timestamp": now.isoformat().replace("+00:00", "Z"),
+               "cwd": str(project), "runtime_workspace_roots": [str(project)]}
+    path.write_text(json.dumps({"type": "session_meta", "payload": payload}) + "\n", encoding="utf-8")
+    thread = {"id": SOURCE, "hostId": "local", "cwd": str(project)}
+    ctx = binding.bind({"thread": thread,
+        "project": {"projectId": project_id, "hostId": "local", "path": str(project),
+                    "rootPaths": [str(project)], "catalog_complete": True},
+        "membership": dict(thread, projectId=project_id, history_complete=True),
+        "native_ref": "isolated-test", "connection": "connected", "device_id": "device",
+        "device_ref": "isolated-device", "owners": [], "registration_operator": None})
+    unit = store._unit(SOURCE)
+    binding.assign_owner({"object": unit, "host_id": ctx.host_id, "exclusive": True,
+                          "basis": "isolated test", "evidence_ref": "isolated test"})
+    migration.attest_unit(ctx, unit, {"kind": "new", "evidence_ref": "isolated-test",
+                                     "revision": "new", "members": dict.fromkeys(store.MEMBERS)})
+    return ctx
 
 
 class DirectionTests(unittest.TestCase):
@@ -36,7 +76,9 @@ class DirectionTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         self.enterContext(known_local_folder(local))
-        self.base = local / "<PROJECT>ProjectPanel" / "Handoffs"
+        parts = next(value for key, value in handoff_tests.artifacts._PRIVATE_ARTIFACT_ROOTS.items()
+                     if key.endswith("_handoffs"))
+        self.base = local.joinpath(*parts)
         self.base.mkdir(parents=True)
         profile = patch.object(handoff, "_successor_profile", return_value={
             "successor_model": "gpt-6.3-astra", "successor_thinking": "xhigh"})
@@ -62,20 +104,67 @@ class DirectionTests(unittest.TestCase):
                 "api_project_id": "api", "native_project_id": PROJECT,
                 "observed_at_epoch_ms": time.time_ns() // 1_000_000})
 
+    def _cleanup_routine_project(self, root):
+        base = Path(self.temp.name)
+        self.assertEqual(root, base / "routine-project")
+        for path in (base, root, root / "project"):
+            info = artifacts._existing_info(path)
+            if info is None:
+                return
+            if (artifacts._is_reparse_point(path, info)
+                    or not stat.S_ISDIR(info.st_mode)
+                    or artifacts._resolve_path(path, strict=True) != path):
+                raise AssertionError("temporary project directory is redirected or changed")
+            artifacts._require_current_owner(path, info)
+        shutil.rmtree(artifacts._io_path(root))
+
     def test_reconcile_duplicate_and_first_creation_from_new_process(self):
-        result = self.call(self.request)
-        self.assertTrue(self.call(self.request)["idempotent"])
-        child = subprocess.run([sys.executable, "-B", __file__, "read-pair", str(self.base)],
-                               capture_output=True, text=True, timeout=30, check=True)
-        seen = json.loads(child.stdout)
-        self.assertEqual(seen["prepared"]["operation_id"], self.receipt["operation_id"])
-        self.assertEqual(seen["prepared"]["handoff_sha256"], result["handoff_sha256"])
-        self.assertEqual(seen["receipt"]["routine_creation_checkpoint"],
-                         {"handoff_sha256": result["handoff_sha256"], "revision_count": 1})
-        self.assertEqual((seen["receipt"]["state"], seen["receipt"]["creation_attempt"]), ("created", 1))
-        self.assertEqual(self.call(transition("status"))["receipt"], seen["receipt"])
-        with self.assertRaises(handoff.HandoffError):
-            self.call(self.request)
+        project_root = Path(self.temp.name) / "routine-project"
+        project_root.mkdir()
+        if os.name == "nt":
+            self.addCleanup(self._cleanup_routine_project, project_root)
+        project_id = "33333333-3333-4333-8333-333333333333"
+        env = {"CODEX_HOME": str(project_root / "codex"),
+               "HOME": str(project_root), "USERPROFILE": str(project_root),
+               "LOCALAPPDATA": str(project_root / "local"),
+               "XDG_STATE_HOME": str(project_root / "state"), "CODEX_THREAD_ID": SOURCE}
+        with patch.dict(os.environ, env), known_local_folder(project_root / "local"):
+            ctx = bind_source(project_root, project_id)
+            with ExitStack() as stack:
+                machine_root(stack, project_root)
+                machine.confirm_transition()
+                with patch.dict(os.environ, {"CODEX_THREAD_ID": SOURCE}):
+                    receipt = handoff.handle(prepare_request(
+                        project_id=project_id,
+                        project_connection="connected", canonical_direction="old",
+                        project_readback_confirmed=True, project_readback_ref="test-readback"))["receipt"]
+                    request = copy.deepcopy(self.request)
+                    request.update(operation_id=receipt["operation_id"],
+                                   handoff_sha256=receipt["handoff_sha256"])
+                    request["assignment"]["assignment"]["native_project_id"] = project_id
+                    request["assignment"]["assignment"]["bindings"][0]["restrictions"]["native_project_id"] = project_id
+                    request["previous_owner"]["native_project_id"] = project_id
+                    request["previous_owner"]["bindings"][0]["restrictions"]["native_project_id"] = project_id
+                    request["native_context"]["native_project_id"] = project_id
+                    request["previous_owner"].update(host_id="local", cwd=str(ctx.project_root))
+                    request["native_context"].update(host_id="local", cwd=str(ctx.project_root),
+                                                     observed_at_epoch_ms=time.time_ns() // 1_000_000)
+                    result = handoff.handle(request)
+                    self.assertTrue(handoff.handle(request)["idempotent"])
+                    child = subprocess.run([sys.executable, "-B", __file__, "read-pair", str(project_root)],
+                                           capture_output=True, text=True, timeout=30)
+                    self.assertEqual(child.returncode, 0, child.stderr)
+                seen = json.loads(child.stdout)
+                self.assertEqual(seen["prepared"]["operation_id"], receipt["operation_id"])
+                self.assertEqual(seen["prepared"]["handoff_sha256"], result["handoff_sha256"])
+                self.assertEqual(seen["receipt"]["routine_creation_checkpoint"],
+                                 {"handoff_sha256": result["handoff_sha256"], "revision_count": 1})
+                self.assertEqual((seen["receipt"]["state"], seen["receipt"]["creation_attempt"]),
+                                 ("created", 1))
+                with patch.dict(os.environ, {"CODEX_THREAD_ID": SOURCE}):
+                    self.assertEqual(handoff.handle(transition("status"))["receipt"], seen["receipt"])
+                    with self.assertRaises(handoff.HandoffError):
+                        handoff.handle(request)
 
     def test_rejects_stale_incomplete_and_unknown_inputs(self):
         for mutation in (lambda r: r.update(expected_revision_count=2),
@@ -184,28 +273,34 @@ class DirectionTests(unittest.TestCase):
 def read_pair(base):
     import cux_routine_client as core
     from cux_routine_client_creation import load_checkpoint
-    root = Path(base)
-    original_root = handoff._test_root
-    with patch.dict(os.environ, {"CODEX_THREAD_ID": SOURCE}), patch.object(
-            handoff, "_successor_profile", return_value={"successor_model": "gpt-6.3-astra",
-                                                          "successor_thinking": "xhigh"}), patch.object(
-            handoff, "_test_root", side_effect=lambda override, source, create=True:
-            original_root(root, source, create=create)):
-        status = handoff.handle(transition("status"), root_override=root)
+    base = Path(base)
+    project_id = "33333333-3333-4333-8333-333333333333"
+    env = {"CODEX_HOME": str(base / "codex"), "XDG_STATE_HOME": str(base / "state"),
+           "HOME": str(base), "USERPROFILE": str(base), "LOCALAPPDATA": str(base / "local"),
+           "CODEX_THREAD_ID": SOURCE}
+    with patch.dict(os.environ, env), known_local_folder(base / "local"), ExitStack() as stack:
+        machine_root(stack, base)
+        stack.enter_context(patch.object(handoff, "_successor_profile", return_value={
+            "successor_model": "gpt-6.3-astra", "successor_thinking": "xhigh"}))
+        machine.confirm_transition()
+        status = handoff.handle(transition("status"))
         _, receipt = load_checkpoint(core, SOURCE)
-        prepared = core.prepared_source(SOURCE, PROJECT, "new")
+        prepared = core.prepared_source(SOURCE, project_id, "new")
         try:
-            core.prepared_source(SOURCE, PROJECT, "old")
+            core.prepared_source(SOURCE, project_id, "old")
         except core.RoutineError:
             pass
         else:
             raise AssertionError("old direction accepted")
         assert status["receipt"] == receipt
+        ctx = binding.resolve_project_context()
         handoff.handle(drained_transition("mark_pending_creation",
-            successor_access_preflight=successor_access_preflight(direction="new")), root_override=root)
+            native_identity={"host_id": "local", "project_id": project_id,
+                             "cwd": str(ctx.project_root)},
+            successor_access_preflight=successor_access_preflight(direction="new", project_id=project_id)))
         handoff.handle(transition("record_created", successor_thread_id=SUCCESSOR,
-            successor_id_kind="thread_id", project_id=PROJECT, tool_ref="test-created"), root_override=root)
-        created = handoff.handle(transition("status"), root_override=root)["receipt"]
+            successor_id_kind="thread_id", project_id=project_id, tool_ref="test-created"))
+        created = handoff.handle(transition("status"))["receipt"]
         print(json.dumps({"prepared": prepared, "receipt": created}))
 
 

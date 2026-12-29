@@ -1,10 +1,11 @@
+import copy
 import concurrent.futures
 import importlib.util
 import json
 from pathlib import Path
 import sys
-import tempfile
 import unittest
+from test_cux_packet_stage import ProjectStage
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'cux-v3' / 'tools'))
 spec = importlib.util.spec_from_file_location(
@@ -13,16 +14,13 @@ p = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(p)
 
 
-class ReviewerDeltaTests(unittest.TestCase):
+class ReviewerDeltaTests(ProjectStage):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        super().setUp()
         self.source = self.root / 'source.txt'
         self.source.write_text('candidate revision one', encoding='utf-8')
         self.primary = self.root / 'primary.txt'
         self.primary.write_text('primary review evidence', encoding='utf-8')
-        self.packet_path = self.root / 'packet.json'
         self.data = {
             'schema_version': 1,
             'role': 'reviewer',
@@ -48,11 +46,14 @@ class ReviewerDeltaTests(unittest.TestCase):
             }],
         }
         self.old_candidate_sha256 = p.reviewer_candidate_sha256(self.data)
-        self.ledger = self.root / 'review-ledger.json'
+        self.ledger = self.new_stage(
+            'review-ledger.json', {'stage_id': self.data['stage_id'], 'reads': 0, 'read_budget': 20},
+            future=('audit-report.json', 'delta-slice-1.txt', 'delta-slice-2.txt'),
+            packet_name='audit-revision.json')
 
     def save(self):
-        self.packet_path.write_text(json.dumps(self.data), encoding='utf-8')
-        return p.validate_packet(self.packet_path)
+        self.save_revision()
+        return p.validate_packet(self.path)
 
     def reserve_primary(self, count):
         self.assertGreaterEqual(count, 1)
@@ -74,7 +75,7 @@ class ReviewerDeltaTests(unittest.TestCase):
             'reviewer_profile': self.data['reviewer_profile'],
             'revision': 'revision-1',
             'candidate_sha256': self.old_candidate_sha256,
-            'verdict': 'ARCH_APPROVED',
+            'verdict': 'FAIL' if basis == 'audit_finding' else 'ARCH_REJECTED',
             'findings': [{'id': 'FINDING-01', 'quote': 'Review the addressed revision-two change.'}],
         }
         report_path = self.root / 'audit-report.json'
@@ -126,6 +127,25 @@ class ReviewerDeltaTests(unittest.TestCase):
         )
         return targets, report_path
 
+    def write_delta_report(self, report_path, report):
+        report_path.write_text(json.dumps(report), encoding='utf-8')
+        report_sha256 = p.digest(report_path)
+        self.data['reviewer_delta']['basis_evidence']['sha256'] = report_sha256
+        self.data['evidence'][0]['sha256'] = report_sha256
+
+    def assert_delta_report_rejected(self, report_path, valid_report, ledger_bytes, error, **changes):
+        report = copy.deepcopy(valid_report)
+        for field, value in changes.items():
+            if value is None:
+                report.pop(field, None)
+            else:
+                report[field] = value
+        self.write_delta_report(report_path, report)
+        with self.assertRaisesRegex(p.PacketError, error):
+            self.save()
+        self.assertEqual(self.ledger.read_bytes(), ledger_bytes)
+        self.assertEqual(json.loads(self.ledger.read_bytes())['reads'], 2)
+
     def prepare_delta_with_one_addressed_read(self):
         targets, _ = self.configure_delta(previous_reads=7, read_count=2)
         self.assertEqual(p.reserve_read(self.save(), self.ledger), 8)
@@ -140,20 +160,20 @@ class ReviewerDeltaTests(unittest.TestCase):
                 state = json.loads(original)
                 record = state['reviewer_reads'][7 if delta_record else 0]
                 damage(record)
-                self.ledger.write_text(json.dumps(state), encoding='utf-8')
+                self.set_ledger_input(self.ledger, state)
                 damaged = self.ledger.read_bytes()
                 with self.assertRaises(p.PacketError):
                     p.reserve_read(self.save(), self.ledger)
                 self.assertEqual(self.ledger.read_bytes(), damaged)
 
-                self.ledger.write_bytes(original)
+                self.set_ledger_input(self.ledger, json.loads(original))
                 self.assertEqual(p.reserve_read(self.save(), self.ledger), 9)
                 final_state = json.loads(self.ledger.read_text(encoding='utf-8'))
                 self.assertEqual(final_state['reviewer_delta']['used_reads'], [
                     {'path': targets[0]['path'], 'sha256': targets[0]['sha256']},
                     {'path': targets[1]['path'], 'sha256': targets[1]['sha256']},
                 ])
-                self.ledger.write_bytes(original)
+                self.ledger = self.new_stage(self.ledger.name, json.loads(original))
 
     def test_xhigh_matching_profile_cannot_use_automatic_delta(self):
         self.data['reviewer_profile'] = 'cux_v3_astra_xhigh_release_review'
@@ -208,9 +228,9 @@ class ReviewerDeltaTests(unittest.TestCase):
         ])
 
     def test_legacy_ledger_continues_and_checks_available_history(self):
-        self.ledger.write_text(json.dumps({
+        self.set_ledger_input(self.ledger, {
             'stage_id': self.data['stage_id'], 'reads': 7,
-        }), encoding='utf-8')
+        })
         self.assertEqual(p.reserve_read(self.save(), self.ledger), 8)
         self.assertEqual(p.reserve_read(self.save(), self.ledger), 9)
         state = json.loads(self.ledger.read_text(encoding='utf-8'))
@@ -248,16 +268,16 @@ class ReviewerDeltaTests(unittest.TestCase):
                 rows[0]['available_lines'] = 0
             else:
                 broken['reviewer_reads'] = None
-            self.ledger.write_text(json.dumps(broken), encoding='utf-8')
+            self.set_ledger_input(self.ledger, broken)
             with self.subTest(damage=damage):
                 self.assert_reservation_rejected('reviewer revision or candidate changed')
-        self.ledger.write_text(json.dumps(state), encoding='utf-8')
+        self.set_ledger_input(self.ledger, state)
         self.assertEqual(p.reserve_read(self.save(), self.ledger), 10)
 
     def test_legacy_partial_history_cannot_authorize_delta(self):
-        self.ledger.write_text(json.dumps({
+        self.set_ledger_input(self.ledger, {
             'stage_id': self.data['stage_id'], 'reads': 7,
-        }), encoding='utf-8')
+        })
         self.assertEqual(p.reserve_read(self.save(), self.ledger), 8)
         self.configure_delta(previous_reads=8, prepare_primary=False)
         self.assert_reservation_rejected('existing primary ledger without extensions')
@@ -334,7 +354,7 @@ class ReviewerDeltaTests(unittest.TestCase):
         self.reserve_primary(1)
         state = json.loads(self.ledger.read_text(encoding='utf-8'))
         state['reviewer_delta_history'] = []
-        self.ledger.write_text(json.dumps(state), encoding='utf-8')
+        self.set_ledger_input(self.ledger, state)
         self.assert_reservation_rejected('reviewer revision or candidate changed')
 
     def test_full_primary_budget_delta_stops_at_twenty_two(self):
@@ -347,6 +367,7 @@ class ReviewerDeltaTests(unittest.TestCase):
 
     def test_new_full_budget_delta_allows_only_two_addressed_reads(self):
         self.data['read_budget'] = 30
+        self.set_ledger_input(self.ledger, {'stage_id': self.data['stage_id'], 'reads': 0, 'read_budget': 30})
         for expected in range(1, 31):
             self.assertEqual(p.reserve_read(self.save(), self.ledger), expected)
         targets, _ = self.configure_delta(previous_reads=30, prepare_primary=False)
@@ -530,11 +551,45 @@ class ReviewerDeltaTests(unittest.TestCase):
             p.reserve_read(packet, self.ledger)
         self.assertEqual(self.ledger.read_bytes(), before)
 
-    def test_rejection_basis_needs_actual_arch_rejected_verdict(self):
-        self.configure_delta(previous_reads=2, basis='ARCH_REJECTED')
-        with self.assertRaisesRegex(p.PacketError, 'actual ARCH_REJECTED report'):
-            self.save()
-        self.assertEqual(json.loads(self.ledger.read_text(encoding='utf-8'))['reads'], 2)
+    def test_audit_finding_basis_requires_fail_verdict_and_preserves_ledger(self):
+        _, report_path = self.configure_delta(previous_reads=2, basis='audit_finding')
+        valid_report = json.loads(report_path.read_text(encoding='utf-8'))
+        ledger_bytes = self.ledger.read_bytes()
+        self.save()
+        for verdict, error in (
+                ('ARCH_REJECTED', 'prior SHA, stage and Astra High verdict'),
+                ('ARCH_APPROVED', 'prior SHA, stage and Astra High verdict'),
+                ('PASS', 'prior SHA, stage and Astra High verdict'),
+                ('UNKNOWN', 'prior SHA, stage and Astra High verdict'),
+                (None, 'prior SHA, stage and Astra High verdict')):
+            with self.subTest(verdict=verdict):
+                self.assert_delta_report_rejected(report_path, valid_report, ledger_bytes, error, verdict=verdict)
+        self.assert_delta_report_rejected(
+            report_path, valid_report, ledger_bytes, 'basis_ref must name a report finding',
+            findings=[{'id': 'FINDING-02', 'quote': 'Review the addressed revision-two change.'}])
+        self.assert_delta_report_rejected(
+            report_path, valid_report, ledger_bytes, 'basis_ref must name a report finding',
+            findings=[{'id': 'FINDING-01', 'quote': ''}])
+
+    def test_arch_rejected_basis_requires_arch_rejected_verdict_and_preserves_ledger(self):
+        _, report_path = self.configure_delta(previous_reads=2, basis='ARCH_REJECTED')
+        valid_report = json.loads(report_path.read_text(encoding='utf-8'))
+        ledger_bytes = self.ledger.read_bytes()
+        self.save()
+        for verdict, error in (
+                ('FAIL', 'prior SHA, stage and Astra High verdict'),
+                ('ARCH_APPROVED', 'actual ARCH_REJECTED report'),
+                ('PASS', 'prior SHA, stage and Astra High verdict'),
+                ('UNKNOWN', 'prior SHA, stage and Astra High verdict'),
+                (None, 'prior SHA, stage and Astra High verdict')):
+            with self.subTest(verdict=verdict):
+                self.assert_delta_report_rejected(report_path, valid_report, ledger_bytes, error, verdict=verdict)
+        self.assert_delta_report_rejected(
+            report_path, valid_report, ledger_bytes, 'basis_ref must name a report finding',
+            findings=[{'id': 'FINDING-02', 'quote': 'Review the addressed revision-two change.'}])
+        self.assert_delta_report_rejected(
+            report_path, valid_report, ledger_bytes, 'basis_ref must name a report finding',
+            findings=[{'id': 'FINDING-01', 'quote': ''}])
 
     def test_delta_requires_changed_candidate_revision_and_addressed_slice(self):
         targets, _ = self.configure_delta(previous_reads=3)

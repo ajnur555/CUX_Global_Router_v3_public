@@ -226,10 +226,7 @@ class SourceSlot:
     def _context(self):
         core = self._core
         predecessor = self._previous_source_id
-        root = core.handoff._safe_root(core.handoff._test_root(None, predecessor, create=False), create=False)
-        receipt_path = root / "CREATION-RECEIPT.json"
-        core._guard_path(receipt_path)
-        receipt = core.handoff._read_receipt(receipt_path)
+        root, receipt = core.creation.load_checkpoint(core, predecessor, r2_device_journal=True)
         status = core.handoff.handle({
             "action": "bootstrap_status", "source_thread_id": predecessor,
             "successor_thread_id": self._identity.thread_id,

@@ -5,7 +5,6 @@ import os
 import stat
 import sys
 import tempfile
-import types
 import unittest
 import uuid
 from contextlib import ExitStack
@@ -18,6 +17,7 @@ import cux_routine_client as routine
 import cux_routine_evidence as evidence
 import cux_own_project as own
 import cux_project_cli as cli
+import test_cux_routine_client_storage as storage_tests
 
 
 def identity(profile="author"):
@@ -26,26 +26,43 @@ def identity(profile="author"):
         123, True, False, True, None, uuid.uuid4().hex)
 
 
+@unittest.skipUnless(sys.platform == "win32", "native Windows legacy credential roots")
 class WindowsLegacyBindingTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.item = identity()
-        self.root = Path(tempfile.gettempdir()) / "cux-binding-test"
+        self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.target = self.root / "source.dpapi"
-        self.binding = self.root / "CUX" / "RoutineCredentials" / self.item.thread_id / "legacy-author-binding.dpapi"
+        storage_tests.bind_actor(self, self.root, self.item)
+        self.binding = routine.project_storage.credential_path(
+            self.item.thread_id, "legacy-author-binding.dpapi", identity=self.item)
+        storage_tests.attest_credential_name(routine, self.item, self.binding.name)
+        self.publish_binding(self.item, b"protected-binding")
         self.record = dict(version=1, identity=asdict(self.item), path=str(self.target),
                            sha256=hashlib.sha256(b"protected-source").hexdigest())
         self.actor = self.stack.enter_context(patch.object(routine.handoff, "_current_thread_id",
                                                            return_value=self.item.thread_id))
-        self.stack.enter_context(patch.object(routine.windows_dpapi, "local_appdata", return_value=str(self.root)))
         self.guard = self.stack.enter_context(patch.object(routine, "_guard_path"))
         self.reader = self.stack.enter_context(patch.object(routine.windows_dpapi, "read_file",
                                                             side_effect=self._read))
         self.decrypt = self.stack.enter_context(patch.object(routine, "_dpapi", side_effect=self._decrypt))
 
     def _read(self, path, *, limit, error):
-        return b"protected-binding" if path == self.binding else b"protected-source"
+        return b"protected-source"
+
+    def publish_binding(self, item, encoded):
+        path = routine.project_storage.credential_path(
+            item.thread_id, "legacy-" + item.profile + "-binding.dpapi", identity=item)
+        publisher = routine.ProtectedStorage(item, "source", path=path)
+        def write(slot, data):
+            fd = os.open(slot._path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        with patch.object(routine.grant_storage, "_publish_windows_device_key", side_effect=write):
+            routine.project_storage.publish_binding(item, publisher, encoded)
 
     def _decrypt(self, data, *, protect):
         return json.dumps(self.record).encode() if data == b"protected-binding" else b"source-secret"
@@ -89,11 +106,6 @@ class WindowsLegacyBindingTests(unittest.TestCase):
                 self.assertNotIn(self.target, [call.args[0] for call in self.reader.call_args_list])
 
     def test_all_legacy_clients_refuse_before_target_or_network(self):
-        # Exercise the shared Windows source guard without changing the host platform.
-        fake_sys = types.SimpleNamespace(platform="win32", modules=sys.modules)
-        fake_os = types.SimpleNamespace(name="nt", environ=os.environ, path=os.path)
-        self.stack.enter_context(patch.object(routine, "sys", fake_sys))
-        self.stack.enter_context(patch.object(routine, "os", fake_os))
         self.stack.enter_context(patch.object(routine, "prepared_source", return_value={}))
         transport = self.stack.enter_context(patch.object(routine, "_Transport"))
         own_transport = self.stack.enter_context(patch.object(own, "_OwnTransport"))
@@ -104,6 +116,10 @@ class WindowsLegacyBindingTests(unittest.TestCase):
         reader = replace(self.item, profile="reader", created_epoch=1700000000)
         author = replace(reader, profile="author", token_id=uuid.uuid4().hex,
                          issuer_grant_id=uuid.uuid4().hex)
+        for item in (reader, author):
+            storage_tests.attest_credential_name(
+                routine, item, "legacy-" + item.profile + "-binding.dpapi")
+            self.publish_binding(item, b"legacy-" + item.profile.encode())
         pair = routine.OrdinaryRoles(reader, author, reader.token_id)
         for item in (reader, author):
             with self.subTest(role=item.profile), self.assertRaises(own.OwnProjectError):
@@ -123,10 +139,6 @@ class WindowsLegacyBindingTests(unittest.TestCase):
         client.assert_not_called()
 
     def test_valid_binding_reaches_each_client(self):
-        fake_sys = types.SimpleNamespace(platform="win32", modules=sys.modules)
-        fake_os = types.SimpleNamespace(name="nt", environ=os.environ, path=os.path)
-        self.stack.enter_context(patch.object(routine, "sys", fake_sys))
-        self.stack.enter_context(patch.object(routine, "os", fake_os))
         self.stack.enter_context(patch.object(routine, "prepared_source", return_value={}))
         self.stack.enter_context(patch.object(routine, "_Transport"))
         self.stack.enter_context(patch.object(routine, "_project_check"))
@@ -139,6 +151,9 @@ class WindowsLegacyBindingTests(unittest.TestCase):
         reader = replace(self.item, profile="reader", created_epoch=1700000000)
         author = replace(reader, profile="author", token_id=uuid.uuid4().hex,
                          issuer_grant_id=uuid.uuid4().hex)
+        for item in (reader, author):
+            storage_tests.attest_credential_name(
+                routine, item, "legacy-" + item.profile + "-binding.dpapi")
         pair = routine.OrdinaryRoles(reader, author, reader.token_id)
         records = {item.profile: dict(version=1, identity=asdict(item),
                    path=str(self.root / (item.profile + ".dpapi")),
@@ -155,10 +170,6 @@ class WindowsLegacyBindingTests(unittest.TestCase):
             own.OwnProjectClient(item, item.direction_id, kind="v7", roles=pair)
 
     def test_v7_each_substituted_role_is_refused_before_its_slot_and_network(self):
-        self.stack.enter_context(patch.object(routine, "sys", types.SimpleNamespace(
-            platform="win32", modules=sys.modules)))
-        self.stack.enter_context(patch.object(routine, "os", types.SimpleNamespace(
-            name="nt", environ=os.environ, path=os.path)))
         self.stack.enter_context(patch.object(routine, "prepared_source", return_value={}))
         self.stack.enter_context(patch.object(routine, "_Transport"))
         network = self.stack.enter_context(patch.object(routine, "_project_check"))
@@ -189,9 +200,11 @@ class WindowsLegacyBindingTests(unittest.TestCase):
 @unittest.skipUnless(sys.platform.startswith("linux"), "native Linux filesystem semantics required")
 class LinuxCredentialTests(unittest.TestCase):
     def test_primary_pregrant_needs_no_issued_assignment(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, XDG_DATA_HOME=directory):
-            binding = routine.PrimaryPreGrantBinding("project", str(uuid.uuid4()), str(uuid.uuid4()),
+        with tempfile.TemporaryDirectory() as directory:
+            binding = routine.PrimaryPreGrantBinding(uuid.uuid4().hex, str(uuid.uuid4()), str(uuid.uuid4()),
                                                      "device", "designer")
+            storage_tests.bind_project_actor(self, directory, binding.native_project_id,
+                                             binding.thread_id, binding.device_id)
             path = evidence.primary_pregrant_path(binding, routine)
             slot = routine.ProtectedStorage(binding, "primary-pregrant", path=path)
             slot.create(b"z" * 43)
@@ -200,9 +213,11 @@ class LinuxCredentialTests(unittest.TestCase):
             self.assertFalse(slot.exists())
 
     def test_primary_slots_all_profiles_and_confirmed_proof(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, XDG_DATA_HOME=directory):
+        with tempfile.TemporaryDirectory() as directory:
             for profile in ("author", "reader", "coordinator", "security", "designer"):
                 item = identity(profile)
+                (Path(directory) / profile).mkdir()
+                storage_tests.bind_actor(self, Path(directory) / profile, item)
                 slot_path, proof_path = evidence.primary_paths(item, routine)
                 slot = routine.ProtectedStorage(item, "primary", path=slot_path)
                 secret = (profile[0] * 43).encode("ascii")
@@ -213,7 +228,7 @@ class LinuxCredentialTests(unittest.TestCase):
                 proof = dict(version=1, kind="primary", identity=asdict(item),
                     project_token_hash=hashlib.sha256(secret).hexdigest(),
                     issuer_receipt_sha256="a" * 64, confirmed=True)
-                routine.linux_credentials.create(proof_path, json.dumps(proof).encode())
+                routine.project_storage.create_record(proof_path, json.dumps(proof).encode())
                 with patch.object(routine.handoff, "_current_thread_id", return_value=item.thread_id):
                     found, verifier = evidence.accepted_primary(item, routine)
                     self.assertEqual(found.read(), secret)
@@ -226,8 +241,9 @@ class LinuxCredentialTests(unittest.TestCase):
                 os.chmod(slot_path, 0o600)
 
     def test_symlink_and_wrong_owner_or_mode_fail_closed(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, XDG_DATA_HOME=directory):
+        with tempfile.TemporaryDirectory() as directory:
             item = identity()
+            storage_tests.bind_actor(self, directory, item)
             path, _ = evidence.primary_paths(item, routine)
             slot = routine.ProtectedStorage(item, "primary", path=path)
             slot.create(b"x" * 43)
@@ -243,25 +259,16 @@ class LinuxCredentialTests(unittest.TestCase):
 
     def test_two_successive_confirmed_routine_sources(self):
         from test_cux_routine_client import local_context, identity_for, proof
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, XDG_DATA_HOME=directory):
-            root, current, previous, prior = Path(directory), [None], None, None
-            receipts = {}
-            (root / "CREATION-RECEIPT.json").write_text("{}")
+        with tempfile.TemporaryDirectory() as directory:
+            current, prior = [None], None
             with patch.object(routine.handoff, "_current_thread_id", side_effect=lambda: current[0]), \
-                 patch.object(routine.handoff, "_test_root", return_value=root), \
-                 patch.object(routine.handoff, "_safe_root", return_value=root), \
-                 patch.object(routine.handoff, "_read_receipt", side_effect=lambda _: receipts[current[0]]), \
                  patch.object(routine.handoff, "handle", return_value={"ownership_released": True,
                                                                       "successor_accepted": True}), \
                  patch.object(routine, "prepared_source", return_value={"operation_id": "next"}), \
                  patch.object(routine, "_Transport"), patch.object(routine, "_project_check"):
                 for turn in range(2):
-                    ctx, binding = local_context(directory, "successor")
-                    if previous is not None:
-                        operation = str(uuid.uuid5(uuid.UUID(previous), ctx.receipt["handoff_sha256"]))
-                        ctx.receipt.update(source_thread_id=previous, operation_id=operation,
-                                           project_id=prior["native_project_id"])
-                        binding.update(predecessor_thread_id=previous, operation_id=operation)
+                    ctx, binding = local_context(directory, "successor", case=self, previous=prior)
+                    if prior:
                         for field in ("project_id", "native_project_id", "direction_id", "subject_id",
                                       "device_id", "profile", "api_only", "courier_continuity"):
                             binding[field] = prior[field]
@@ -271,26 +278,34 @@ class LinuxCredentialTests(unittest.TestCase):
                     secret = (b"x" if turn == 0 else b"y") * 43
                     binding["project_token_hash"] = hashlib.sha256(secret).hexdigest()
                     path = routine._recipient_path(item.thread_id, operation)
+                    storage_tests.attest_slot(routine, item, "recipient", operation=operation, path=path)
                     routine.ProtectedStorage(item, "recipient", operation=operation, path=path).create(secret)
-                    record = root / ("routine-" + operation + "-successor.json")
-                    record.write_text(json.dumps({"role": "successor", "actor": item.thread_id,
-                                                  "binding": binding}))
-                    record.with_name(record.stem + "-result.json").write_text(json.dumps(
-                        {"status": "verified", "receipt": proof(binding, "confirmed")}))
-                    receipts[item.thread_id] = ctx.receipt
+                    record = ctx.root / ("routine-" + operation + "-successor.json")
+                    routine._write_record(record, dict(role="successor", actor=item.thread_id, binding=binding))
+                    routine._write_record(record.with_name(record.stem + "-result.json"),
+                                          dict(status="verified", receipt=proof(binding, "confirmed")))
                     source_identity = replace(item, token_id="confirmed-token", previous_known=True,
                         previous=routine.PreviousAssignment("id", ctx.receipt["source_thread_id"],
                                                             "host", "old-token"))
                     routine.SourceClient(item.thread_id, item.native_project_id, "direction", source_identity,
                         previous_source_id=ctx.receipt["source_thread_id"], previous_operation_id=operation)
-                    previous, prior = item.thread_id, binding
+                    prior = binding
 
 
 class NamedEvidenceTests(unittest.TestCase):
     def test_release_updates_receipt_without_invalidating_confirmed_named_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            item, source, op = identity(), str(uuid.uuid4()), str(uuid.uuid4())
+            import test_cux_routine_client_resume as resume
+            case = resume.ResumeTests()
+            case.setUp()
+            self.addCleanup(case.doCleanups)
+            case.prepare()
+            receipt = case.create(1)
+            ctx = case.context("successor")
+            source, op = resume.SOURCE, receipt["operation_id"]
+            item = replace(identity(), native_project_id=resume.PROJECT, thread_id=ctx.actor,
+                           direction_id=resume.DIRECTION)
             scope = list(routine._NAMED_SCOPES[item.profile])
             intent = dict(operation_id=op, thread_id=item.thread_id, grant_id=item.issuer_grant_id,
                 request_id=uuid.uuid4().hex, issuer_receipt_sha256="1" * 64,
@@ -298,23 +313,15 @@ class NamedEvidenceTests(unittest.TestCase):
                 previous_sha256="4" * 64, scope_sha256=routine._document_hash(scope))
             proof = dict(intent, confirmed=True, current=True, profile=item.profile,
                          api_only=True, courier_continuity=False, scopes=scope)
-            (root / f"APP4-{op}-verified.json").write_text(json.dumps(proof))
-            (root / f"APP4-{op}-bound.json").write_text(json.dumps(dict(intent,
-                assignment_sha256=routine._document_hash(asdict(item)))))
-            receipt = dict(source_thread_id=source, operation_id=op, canonical_direction="direction",
-                project_id=item.native_project_id, successor_thread_id=item.thread_id,
-                project_connection="connected", handoff_sha256="a" * 64,
-                ownership_release={"id": "released"}, successor_acceptance={"id": "accepted"})
-            (root / "CREATION-RECEIPT.json").write_text(json.dumps(receipt))
-            with patch.object(routine.handoff, "_current_thread_id", return_value=item.thread_id), \
-                 patch.object(routine.handoff, "_test_root", return_value=root), \
-                 patch.object(routine.handoff, "_safe_root", return_value=root), \
-                 patch.object(routine.handoff, "_read_receipt", return_value=receipt), \
-                 patch.object(routine.handoff, "handle", return_value={"ownership_released": True,
-                                                                      "successor_accepted": True}), \
-                 patch.object(routine, "_recipient_path", return_value=root / "slot"):
-                _, result = evidence.accepted_named(item, "direction", source, op, routine)
+            routine._write_record(ctx.root / f"APP4-{op}-verified.json", proof)
+            routine._write_record(ctx.root / f"APP4-{op}-bound.json",
+                                  dict(intent, assignment_sha256=routine._document_hash(asdict(item))))
+            case.complete(1, op)
+            with patch.dict(os.environ, CODEX_THREAD_ID=ctx.actor):
+                storage_tests.attest_slot(routine, item, "named-bound", operation=op,
+                                          path=routine._recipient_path(ctx.actor, op))
+                _, result = evidence.accepted_named(item, resume.DIRECTION, source, op, routine)
                 self.assertEqual(result, proof)
                 with self.assertRaises(routine.RoutineError):
                     evidence.accepted_named(replace(item, token_id=uuid.uuid4().hex),
-                                            "direction", source, op, routine)
+                                            resume.DIRECTION, source, op, routine)

@@ -18,6 +18,8 @@ class DeviceSlot:
     thread_id: str
     binding: str
     label: str
+    device_id: str
+    native_project_id: str
 
     def account(self, operation):
         wire._uuid(self.thread_id)
@@ -55,7 +57,8 @@ class DeviceStorage:
     @classmethod
     def _device_slot(cls, owner, operation_id, label):
         core = cls._core
-        slot = DeviceSlot(owner["thread_id"], core._document_hash(owner), label)
+        core.project_storage.context(owner, actor=owner["thread_id"], error=core.RoutineError)
+        slot = DeviceSlot(owner["thread_id"], core._document_hash(owner), label, owner["device_id"], owner["native_project_id"])
         account = slot.account(operation_id)
         path = None
         if sys.platform != "darwin":
@@ -117,7 +120,7 @@ def save_device_key_once(slot, value, operation):
     if sys.platform.startswith("linux"):
         _publish_linux_device_key(slot, temporary_path.name, record)
     else:
-        _publish_windows_device_key(slot, core._dpapi(record, protect=True))
+        core.project_storage.publish_slot(slot, core._dpapi(record, protect=True))
     if not slot.exists() or not secrets.compare_digest(slot.read(), value):
         raise core.RoutineError("protected device-key slot conflicts with the confirmed key")
 
@@ -242,8 +245,6 @@ class DeviceJournal:
         core = self.core
 
         slot = self._slot(name)
-        if slot._path is not None and not slot._path.parent.exists():
-            return None
         if not slot.exists():
             return None
         try:

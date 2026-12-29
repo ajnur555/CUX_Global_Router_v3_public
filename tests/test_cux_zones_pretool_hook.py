@@ -1,4 +1,6 @@
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import io
 import json
 import os
@@ -8,10 +10,13 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cux-v3" / "tools"))
 import cux_zones_pretool_hook as hook
 import cux_zones
+import cux_artifacts_binding as binding
+import cux_artifacts_migration as migration
 
 
 class PreToolHookTests(unittest.TestCase):
@@ -21,14 +26,20 @@ class PreToolHookTests(unittest.TestCase):
         base = Path(self.tmp.name).resolve()
         self.root = base / "project"
         self.root.mkdir()
-        (self.root / ".git").mkdir()
-        self.card_path = base / "card.json"
-        self.checkpoint = base / "CHECKPOINT.md"
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True, timeout=20)
+        self.home = base / "profile"
+        self.sessions = self.home / "sessions"
+        self.sessions.mkdir(parents=True)
+        self.project_id = str(uuid.uuid4())
+        runtime = mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home)})
+        runtime.start()
+        self.addCleanup(runtime.stop)
+        self.new_main()
+        task = self.root / ".cux" / "tasks" / "task-1"
+        task.mkdir(parents=True)
+        self.card_path = task / "card.json"
+        self.checkpoint = task / "CHECKPOINT.md"
         self.checkpoint.write_text("state", encoding="utf-8")
-        self.state = base / "profile" / "cux-zone-bindings"
-        self.state_patch = mock.patch.object(hook, "_STATE", self.state)
-        self.state_patch.start()
-        self.addCleanup(self.state_patch.stop)
         self.telemetry_patch = mock.patch.object(hook.telemetry, "emit")
         self.telemetry_patch.start()
         self.addCleanup(self.telemetry_patch.stop)
@@ -43,14 +54,52 @@ class PreToolHookTests(unittest.TestCase):
                        "requires_extra_approval": True},
         }}
         (self.root / "cux-zones.json").write_text(json.dumps(self.policy), encoding="utf-8")
-        self.issue = {"session_id": "session-1", "agent_id": "agent-1", "project_id": "project-1",
+        self.issue = {"session_id": self.sid, "agent_id": None, "project_id": self.project_id,
                       "owner_id": "owner-1", "root": str(self.root), "worktree": str(self.root),
                       "card_path": str(self.card_path), "role": "executor",
                       "checkpoint": str(self.checkpoint), "approval_confirmed": False, "legacy_confirmed": False}
-        self.event = {"hook_event_name": "PreToolUse", "session_id": "session-1", "turn_id": "turn-1",
-                      "agent_id": "agent-1", "agent_type": "worker", "transcript_path": None,
+        self.event = {"hook_event_name": "PreToolUse", "session_id": self.sid, "turn_id": "turn-1",
+                      "transcript_path": None,
                       "model": "gpt-6.1-terra", "permission_mode": "default", "tool_use_id": "call-1",
                       "cwd": str(self.root), "tool_name": "apply_patch", "tool_input": {}}
+
+    def new_main(self):
+        self.sid = str(uuid.uuid4())
+        os.environ["CODEX_THREAD_ID"] = self.sid
+        root = str(self.root)
+        self.write_session(self.sid)
+        self.ctx = binding.bind({
+            "thread": {"id": self.sid, "hostId": "local", "cwd": root},
+            "project": {"projectId": self.project_id, "hostId": "local", "path": root,
+                        "rootPaths": [root], "catalog_complete": True},
+            "membership": {"id": self.sid, "projectId": self.project_id, "hostId": "local",
+                           "cwd": root, "history_complete": True},
+            "native_ref": "test", "connection": "not_connected", "device_id": None,
+            "device_ref": None, "owners": [], "registration_operator": None})
+        binding.assign_owner({"object": "tasks/task-1", "host_id": self.ctx.host_id,
+                              "exclusive": True, "basis": "test", "evidence_ref": "test"})
+        self.path = self.attest(None)
+
+    def write_session(self, thread_id, profile=None):
+        payload = {"id": thread_id, "session_id": self.sid, "cwd": str(self.root),
+                   "runtime_workspace_roots": [str(self.root)]}
+        if profile:
+            payload.update(thread_source="subagent", agent_role=profile, source={"subagent": {
+                "thread_spawn": {"parent_thread_id": self.sid, "depth": 1, "agent_role": profile}}})
+        path = self.sessions / ("rollout-test-" + thread_id + ".jsonl")
+        path.write_text(json.dumps({"type": "session_meta", "payload": payload}) + "\n", encoding="utf-8")
+        return path
+
+    def attest(self, agent_id, legacy=None):
+        unit = hook._unit(self.ctx, self.sid, agent_id)
+        source = None if legacy is None else {
+            "paths": [str(legacy)], "sha256": hashlib.sha256(legacy.read_bytes()).hexdigest()}
+        migration.attest_unit(self.ctx, unit, {"kind": "new" if source is None else "legacy",
+                              "evidence_ref": "test", "revision": "test", "members": {".": source}})
+        return self.root / ".cux" / unit
+
+    def revoke(self, agent_id=None, owner="owner-1"):
+        return {"session_id": self.sid, "agent_id": agent_id, "owner_id": owner}
 
     def bind(self):
         hook.binding_action("issue", self.issue)
@@ -58,17 +107,8 @@ class PreToolHookTests(unittest.TestCase):
     def patch(self, body):
         return dict(self.event, tool_input={"command": "*** Begin Patch\n" + body + "\n*** End Patch"})
 
-    def main_patch(self, body):
-        event = self.patch(body)
-        event.pop("agent_id")
-        event.pop("agent_type")
-        return event
-
-    def pretool_event(self, tool_name, tool_input, *, main=False, intercepted=False):
+    def pretool_event(self, tool_name, tool_input, *, intercepted=False):
         event = dict(self.event, tool_name=tool_name, tool_input=tool_input)
-        if main:
-            event.pop("agent_id")
-            event.pop("agent_type")
         if intercepted:
             event.update(parent_tool_use_id="outer-1", workspace_cwd=str(self.root),
                          tool_target_is_remote=False)
@@ -88,6 +128,39 @@ class PreToolHookTests(unittest.TestCase):
         (self.root / "alpha" / "existing.py").write_text("x", encoding="utf-8")
         with self.assertRaises(ValueError):
             hook.evaluate(self.patch("*** Update File: alpha/a.py\n*** Move to: alpha/existing.py\n@@\n-old\n+new"))
+
+    def test_service_ownership_and_mixed_product_moves(self):
+        own = ".cux/tasks/task-1/notes.md"
+        other = ".cux/tasks/task-2/notes.md"
+        for bound in (False, True):
+            if bound:
+                self.bind()
+            with self.subTest(bound=bound):
+                self.assertIsNone(self.run_auto(self.patch(f"*** Add File: {own}\n+x")))
+                for path in (other, ".cux/zone-bindings/foreign.json"):
+                    self.assertEqual(self.run_auto(self.patch(f"*** Add File: {path}\n+x")), hook._DENY)
+        for product, expected in (("alpha/a.py", None), ("other/a.py", hook._DENY),
+                                  ("old/a.py", hook._DENY), ("shared/a.py", hook._DENY)):
+            for source, target in ((own, product), (product, own)):
+                with self.subTest(source=source, target=target):
+                    event = self.patch(f"*** Update File: {source}\n*** Move to: {target}\n@@\n-a\n+b")
+                    self.assertEqual(self.run_auto(event), expected)
+        for path in (other, "foo/.cux/tasks/task-1/notes.md", ".cux-other/notes.md", "other/a.py"):
+            body = f"*** Add File: {own}\n+x\n*** Add File: {path}\n+y"
+            with self.subTest(path=path):
+                self.assertEqual(self.run_auto(self.patch(body)), hook._DENY)
+
+    def test_service_assignment_does_not_grant_product_role(self):
+        for role in ("architect", "reviewer", "publisher"):
+            with self.subTest(role=role):
+                hook.binding_action("issue", dict(self.issue, role=role))
+                own = ".cux/tasks/task-1/notes.md"
+                hook.evaluate(self.patch(f"*** Add File: {own}\n+x"))
+                for source, target in ((own, "alpha/a.py"), ("alpha/a.py", own)):
+                    event = self.patch(f"*** Update File: {source}\n*** Move to: {target}\n@@\n-a\n+b")
+                    with self.assertRaisesRegex(ValueError, "role cannot write product"):
+                        hook.evaluate(event)
+                hook.binding_action("revoke", self.revoke())
 
     def test_legacy_ratchet_and_unconfirmed_shared_approval(self):
         self.issue["legacy_confirmed"] = True
@@ -122,7 +195,7 @@ class PreToolHookTests(unittest.TestCase):
         for body in ("*** Delete File: old/a.py", "*** Add File: other/a.py\n+x"):
             with self.subTest(body=body), self.assertRaises(ValueError):
                 hook.evaluate(self.patch(body))
-        hook.binding_action("revoke", {"session_id": "session-1", "agent_id": "agent-1", "owner_id": "owner-1"})
+        hook.binding_action("revoke", self.revoke())
         self.card["approval_ref"] = "approval-1"
         self.card_path.write_text(json.dumps(self.card), encoding="utf-8")
         self.issue["legacy_confirmed"] = False
@@ -131,7 +204,7 @@ class PreToolHookTests(unittest.TestCase):
         for body in ("*** Delete File: old/a.py", "*** Add File: other/a.py\n+x"):
             with self.subTest(body=body), self.assertRaises(ValueError):
                 hook.evaluate(self.patch(body))
-        hook.binding_action("revoke", {"session_id": "session-1", "agent_id": "agent-1", "owner_id": "owner-1"})
+        hook.binding_action("revoke", self.revoke())
         self.issue["legacy_confirmed"] = True
         self.issue["approval_confirmed"] = True
         self.bind()
@@ -157,19 +230,16 @@ class PreToolHookTests(unittest.TestCase):
 
     def test_changed_zone_map_and_other_agent_are_denied(self):
         self.bind()
+        other = self.patch("*** Add File: alpha/a.py\n+x")
+        other["agent_id"] = str(uuid.uuid4())
+        with self.assertRaises(ValueError):
+            hook.evaluate(other)
         (self.root / "cux-zones.json").write_text("{}", encoding="utf-8")
         with self.assertRaises(ValueError):
             hook.evaluate(self.patch("*** Add File: alpha/a.py\n+x"))
-        other = self.patch("*** Add File: alpha/a.py\n+x")
-        other["agent_id"] = "agent-2"
-        with self.assertRaises(ValueError):
-            hook.evaluate(other)
 
     def test_solo_spawn_and_product_blocked_from_trusted_role(self):
         self.issue["role"] = "architect"
-        self.issue["agent_id"] = None
-        self.event.pop("agent_id")
-        self.event.pop("agent_type")
         self.bind()
         spawn = dict(self.event, tool_name="spawn_agent", tool_input={"caller_role": "executor"})
         with self.assertRaises(ValueError):
@@ -178,20 +248,29 @@ class PreToolHookTests(unittest.TestCase):
             hook.evaluate(self.patch("*** Add File: alpha/a.py\n+x"))
 
     def test_worker_cannot_spawn_nested_agent(self):
-        self.bind()
-        with self.assertRaises(ValueError):
+        worker = str(uuid.uuid4())
+        transcript = self.write_session(worker, "cux_v3_luna_max_code_worker")
+        self.attest(worker)
+        hook.binding_action("issue", dict(self.issue, agent_id=worker, role="worker"))
+        os.environ["CODEX_THREAD_ID"] = worker
+        self.event.update(agent_id=worker, agent_type="worker", transcript_path=str(transcript))
+        hook.evaluate(self.patch("*** Add File: alpha/a.py\n+x"))
+        with self.assertRaisesRegex(ValueError, "nested or solo spawn"):
             hook.evaluate(dict(self.event, tool_name="spawn_agent", tool_input={}))
 
     def test_revoke_reissue_and_wrong_owner(self):
         self.bind()
-        request = {"session_id": "session-1", "agent_id": "agent-1", "owner_id": "wrong"}
+        request = self.revoke(owner="wrong")
         with self.assertRaises(ValueError):
             hook.binding_action("revoke", request)
         with self.assertRaises(ValueError):
             self.bind()
         request["owner_id"] = "owner-1"
         hook.binding_action("revoke", request)
-        hook.evaluate(self.patch("*** Add File: alpha/a.py\n+x"))
+        with self.assertRaises(ValueError):
+            hook.evaluate(self.patch("*** Add File: alpha/a.py\n+x"))
+        with self.assertRaises(ValueError):
+            hook.binding_action("issue", dict(self.issue, owner_id="wrong"))
         self.bind()
         hook.evaluate(self.patch("*** Add File: alpha/a.py\n+x"))
 
@@ -247,7 +326,7 @@ class PreToolHookTests(unittest.TestCase):
         )
         for body in bodies:
             with self.subTest(body=body):
-                self.assertEqual(self.run_auto(self.main_patch(body)), hook._DENY)
+                self.assertEqual(self.run_auto(self.patch(body)), hook._DENY)
 
     def test_public_zone_checker_uses_map_and_extra_path(self):
         zones = cux_zones.policy(json.dumps(self.policy).encode())["zones"]
@@ -266,7 +345,7 @@ class PreToolHookTests(unittest.TestCase):
         fields = {"session_id", "turn_id", "transcript_path", "cwd", "hook_event_name", "model",
                   "permission_mode", "tool_name", "tool_input", "tool_use_id"}
         main = self.pretool_event("apply_patch", {"command": "*** Begin Patch\n"
-                                         "*** Add File: shared/a.py\n+x\n*** End Patch"}, main=True)
+                                         "*** Add File: shared/a.py\n+x\n*** End Patch"})
         self.assertEqual(set(main), fields)
         self.assertNotIn("agent_id", main)
         self.assertNotIn("agent_type", main)
@@ -280,11 +359,11 @@ class PreToolHookTests(unittest.TestCase):
         self.assertNotIn("workspace_cwd", main)
         self.assertNotIn("tool_target_is_remote", main)
         self.assertEqual(self.run_auto(main), hook._DENY)
-        worker = dict(self.event)
+        worker = dict(self.event, agent_id=str(uuid.uuid4()), agent_type="worker")
         self.assertEqual(set(worker), fields | {"agent_id", "agent_type"})
         intercepted = self.pretool_event("apply_patch", {"command": "*** Begin Patch\n"
                                          "*** Add File: shared/a.py\n+x\n*** End Patch"},
-                                         main=True, intercepted=True)
+                                         intercepted=True)
         self.assertEqual(set(intercepted), fields | {"parent_tool_use_id", "workspace_cwd",
                                                      "tool_target_is_remote"})
         self.assertEqual(intercepted["workspace_cwd"], str(self.root))
@@ -311,27 +390,25 @@ class PreToolHookTests(unittest.TestCase):
             for name in ("Bash", "PowerShell"):
                 for command in commands:
                     with self.subTest(bound=bound, name=name, command=command):
-                        event = self.pretool_event(name, {"command": command}, main=not bound)
+                        event = self.pretool_event(name, {"command": command})
                         self.assertIsNone(self.run_auto(event))
             event = self.pretool_event("Bash", {"command": "apply_patch < patch.diff"},
-                                       main=not bound, intercepted=True)
+                                       intercepted=True)
             self.assertIsNone(self.run_auto(event))
             for name, tool_input in mcp_calls:
                 with self.subTest(bound=bound, name=name):
-                    event = self.pretool_event(name, tool_input, main=not bound)
+                    event = self.pretool_event(name, tool_input)
                     self.assertIsNone(self.run_auto(event))
 
     def test_auto_mode_blocks_solo_patch_and_spawn_without_agent_fields(self):
         self.issue.update(agent_id=None, role="architect")
         self.bind()
         patch = self.patch("*** Add File: alpha/a.py\n+x")
-        patch.pop("agent_id")
-        patch.pop("agent_type")
         self.assertEqual(self.run_auto(patch), hook._DENY)
         for name in ("spawn_agent", "collaboration.spawn_agent", "collaboration__spawn_agent",
                      "mcp__collaboration__spawn_agent", "mcp__other__spawn_agent",
                      "mcp.collaboration.spawn_agent"):
-            event = self.pretool_event(name, {}, main=True)
+            event = self.pretool_event(name, {})
             with self.subTest(name=name):
                 self.assertEqual(self.run_auto(event), hook._DENY)
 
@@ -348,16 +425,16 @@ class PreToolHookTests(unittest.TestCase):
             (self.root / "cux-zones.json").write_text(json.dumps(self.policy), encoding="utf-8")
             for body in safe:
                 with self.subTest(mode=mode, body=body):
-                    self.assertIsNone(self.run_auto(self.main_patch(body)))
+                    self.assertIsNone(self.run_auto(self.patch(body)))
             for body in protected:
                 with self.subTest(mode=mode, body=body):
-                    self.assertEqual(self.run_auto(self.main_patch(body)), denied)
+                    self.assertEqual(self.run_auto(self.patch(body)), denied)
 
     def test_auto_grace_and_git_boundary(self):
         nested = self.root / "nested"
         nested.mkdir()
-        (nested / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
-        event = dict(self.main_patch("*** Add File: cux-zones.json\n+x"), cwd=str(nested))
+        subprocess.run(["git", "init", "-q", str(nested)], check=True, capture_output=True, timeout=20)
+        event = dict(self.patch("*** Add File: cux-zones.json\n+x"), cwd=str(nested))
         self.assertIsNone(self.run_auto(event))
         self.assertIsNone(self.run_auto(dict(event, tool_name="spawn_agent", tool_input={})))
         outside = self.root.parent / "plain"
@@ -365,19 +442,21 @@ class PreToolHookTests(unittest.TestCase):
         self.assertIsNone(self.run_auto(dict(event, cwd=str(outside))))
 
     def test_map_in_workspace_without_git_and_root_map_wins(self):
-        (self.root / ".git").rmdir()
-        self.assertEqual(self.run_auto(self.main_patch("*** Add File: cux-zones.json\n+x")), hook._DENY)
-        (self.root / ".git").mkdir()
+        outside = self.root.parent / "plain"
+        outside.mkdir()
+        (outside / "cux-zones.json").write_text(json.dumps(self.policy), encoding="utf-8")
+        event = dict(self.patch("*** Add File: cux-zones.json\n+x"), cwd=str(outside))
+        self.assertEqual(self.run_auto(event), hook._DENY)
         child = self.root / "nested"
         child.mkdir()
         nested_policy = dict(self.policy, mode="warn")
         (child / "cux-zones.json").write_text(json.dumps(nested_policy), encoding="utf-8")
-        event = dict(self.main_patch("*** Add File: ../old/a.py\n+x"), cwd=str(child))
+        event = dict(self.patch("*** Add File: ../old/a.py\n+x"), cwd=str(child))
         self.assertEqual(self.run_auto(event), hook._DENY)
 
-    def test_unbound_service_checkpoint_allowed_in_protected_zone(self):
-        event = self.main_patch("*** Add File: old/CHECKPOINT.md\n+state")
-        self.assertIsNone(self.run_auto(event))
+    def test_unbound_product_checkpoint_does_not_bypass_protected_zone(self):
+        event = self.patch("*** Add File: old/CHECKPOINT.md\n+state")
+        self.assertEqual(self.run_auto(event), hook._DENY)
 
     def test_path_case_follows_filesystem_in_unbound_and_bound_hooks(self):
         try:
@@ -389,14 +468,21 @@ class PreToolHookTests(unittest.TestCase):
                      "*** Add File: OLD/a.py\n+x", "*** Add File: SHARED/a.py\n+x"):
             with self.subTest(body=body):
                 expected = hook._DENY if case_insensitive else None
-                self.assertEqual(self.run_auto(self.main_patch(body)), expected)
+                self.assertEqual(self.run_auto(self.patch(body)), expected)
         self.bind()
         expected = None if case_insensitive else hook._DENY
         self.assertEqual(self.run_auto(self.patch("*** Add File: ALPHA/a.py\n+x")), expected)
 
     def test_auto_binding_exception_when_map_missing(self):
+        path = self.root / "cux-zones.json"
+        path.unlink()
+        self.assertIsNone(self.run_auto(self.patch("*** Add File: alpha/a.py\n+x")))
+        path.write_text(json.dumps(self.policy), encoding="utf-8")
         self.bind()
-        (self.root / "cux-zones.json").unlink()
+        path.unlink()
+        self.assertEqual(self.run_auto(self.patch("*** Add File: alpha/a.py\n+x")), hook._DENY)
+        self.assertEqual(self.run_auto(self.patch("*** Add File: .cux/tasks/foreign/a.md\n+x")), hook._DENY)
+        hook.binding_action("revoke", self.revoke())
         self.assertEqual(self.run_auto(self.patch("*** Add File: alpha/a.py\n+x")), hook._DENY)
         self.assertIsNone(self.run_auto(dict(self.event, tool_name="Bash", tool_input={"command": "git status"})))
 
@@ -411,7 +497,7 @@ class PreToolHookTests(unittest.TestCase):
                     self.assertEqual(self.run_auto(event), denied)
                     event["tool_input"]["command"] = "*** Begin Patch\n*** Add File: alpha/a.py\n+x\n*** End Patch"
                     self.assertIsNone(self.run_auto(event))
-            hook.binding_action("revoke", {"session_id": "session-1", "agent_id": "agent-1", "owner_id": "owner-1"})
+            hook.binding_action("revoke", self.revoke())
 
     def test_bound_map_edit_requires_explicit_permission(self):
         self.issue["approval_confirmed"] = True
@@ -452,8 +538,6 @@ class PreToolHookTests(unittest.TestCase):
                  "mcp__collaboration__spawn_agent", "mcp__other__spawn_agent", "mcp.collaboration.spawn_agent")
         for name in names:
             event = dict(self.event, tool_name=name, tool_input={})
-            event.pop("agent_id")
-            event.pop("agent_type")
             with self.subTest(name=name):
                 self.assertIsNone(self.run_auto(event))
                 self.assertEqual(self.run_auto(dict(event, agent_id="other-agent")), hook._DENY)
@@ -461,8 +545,6 @@ class PreToolHookTests(unittest.TestCase):
         self.bind()
         for name in names:
             event = dict(self.event, tool_name=name, tool_input={})
-            event.pop("agent_id")
-            event.pop("agent_type")
             self.assertEqual(self.run_auto(event), hook._DENY)
         event["tool_name"] = "mcp__other__not_spawn_agent"
         self.assertIsNone(self.run_auto(event))
@@ -477,7 +559,7 @@ class PreToolHookTests(unittest.TestCase):
         (self.root / "cux-zones.json").write_text(json.dumps(self.policy), encoding="utf-8")
         hook.binding_action("refresh", self.issue)
         hook.evaluate(self.patch("*** Add File: alpha/a.py\n+x"))
-        path = hook._state_path("session-1", "agent-1")
+        path = self.path
         original = path.read_bytes()
         record = json.loads(original)
         self.assertEqual(record["card"], self.card)
@@ -495,90 +577,159 @@ class PreToolHookTests(unittest.TestCase):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 hook.binding_action("refresh", dict(self.issue, **{key: value}))
             self.assertEqual(path.read_bytes(), original)
-        hook.binding_action("refresh", dict(self.issue, agent_id="other"))
-        self.assertTrue(hook._state_path("session-1", "other").exists())
+        other = str(uuid.uuid4())
+        self.write_session(other, "cux_v3_luna_max_code_worker")
+        other_path = self.attest(other)
+        hook.binding_action("refresh", dict(self.issue, agent_id=other, role="worker"))
+        self.assertEqual(json.loads(other_path.read_bytes())["agent_id"], other)
         with self.assertRaises(ValueError):
             hook.binding_action("refresh", dict(self.issue, role="invalid"))
         self.assertEqual(path.read_bytes(), original)
-        hook.binding_action("revoke", {"session_id": "session-1", "agent_id": "agent-1", "owner_id": "owner-1"})
-        hook.binding_action("refresh", dict(self.issue, role="reviewer"))
+        hook.binding_action("revoke", self.revoke())
+        with self.assertRaises(ValueError):
+            hook.binding_action("refresh", dict(self.issue, role="reviewer"))
+        hook.binding_action("issue", dict(self.issue, role="reviewer"))
         self.assertEqual(json.loads(path.read_bytes())["role"], "reviewer")
 
+    def cli(self, option, value, *, runtime=None):
+        env = dict(os.environ, LOCALAPPDATA=str(self.home), XDG_DATA_HOME=str(self.home),
+                   HOME=str(self.home), USERPROFILE=str(self.home),
+                   CODEX_THREAD_ID=runtime or self.sid)
+        return subprocess.run([sys.executable, "-I", "-B", str(Path(hook.__file__).resolve()), *option],
+                              input=json.dumps(value), text=True, capture_output=True, cwd=self.root,
+                              env=env, timeout=20, check=False)
+
+    def legacy_worker(self):
+        worker = str(uuid.uuid4())
+        transcript = self.write_session(worker, "cux_v3_luna_max_code_worker")
+        request = dict(self.issue, agent_id=worker, role="worker")
+        source = self.home / "cux-zone-bindings" / hook._state_path(self.sid, worker).name
+        source.parent.mkdir(exist_ok=True)
+        record = dict(request, card=self.card, policy=(self.root / "cux-zones.json").read_text(encoding="utf-8"))
+        source.write_text(json.dumps(record), encoding="utf-8")
+        target = self.attest(worker, source)
+        event = dict(self.patch("*** Add File: alpha/a.py\n+x"), agent_id=worker,
+                     agent_type="worker", transcript_path=str(transcript))
+        return request, event, source, target
+
+    def test_legacy_revoke_race_and_no_revival(self):
+        request, event, source, target = self.legacy_worker()
+        worker = request["agent_id"]
+        original = source.read_bytes()
+        unit = hook._unit(self.ctx, self.sid, worker)
+        before = migration.read_unit(self.ctx, unit)
+        self.assertEqual(before, {".": original})
+        result = self.cli(["--auto-mode"], event, runtime=worker)
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+        self.assertFalse(target.exists())
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [pool.submit(self.cli, ["--binding", "revoke"], self.revoke(worker))
+                        for _ in range(2)]
+            self.assertEqual(sorted(job.result().returncode for job in attempts), [0, 2])
+        self.assertEqual(json.loads(target.read_bytes()), dict(self.revoke(worker), revoked=True))
+        with self.assertRaises(migration.MigrationError):
+            migration.write_unit(self.ctx, unit, before, expected=before)
+        with self.assertRaises(ValueError):
+            hook.binding_action("refresh", request)
+        for state in ("revoked", "corrupt", "missing"):
+            with self.subTest(state=state):
+                if state == "corrupt":
+                    target.write_bytes(original)
+                elif state == "missing":
+                    target.unlink()
+                result = self.cli(["--auto-mode"], event, runtime=worker)
+                self.assertEqual((result.returncode, json.loads(result.stdout)), (0, hook._DENY))
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(list(source.parent.iterdir()), [source])
+
+        if os.name == "posix" and os.geteuid() != 0:
+            # A real write failure after the migration intent, before the
+            # binding file. The durable target must already be the revocation.
+            request, event, source, target = self.legacy_worker()
+            worker = request["agent_id"]
+            original = source.read_bytes()
+            previous_mode = target.parent.stat().st_mode
+            try:
+                target.parent.chmod(0o500)
+                result = self.cli(["--binding", "revoke"], self.revoke(worker))
+                self.assertEqual(result.returncode, 2)
+            finally:
+                target.parent.chmod(previous_mode)
+            self.assertFalse(target.exists())
+            marker, _ = migration._read_marker(self.ctx, hook._unit(self.ctx, self.sid, worker))
+            revoked = json.dumps(dict(self.revoke(worker), revoked=True), sort_keys=True).encode("utf-8")
+            self.assertEqual(marker["state"], "started")
+            self.assertEqual(marker["target"], {".": hashlib.sha256(revoked).hexdigest()})
+            result = self.cli(["--auto-mode"], event, runtime=worker)
+            self.assertEqual((result.returncode, json.loads(result.stdout)), (0, hook._DENY))
+            self.assertEqual(source.read_bytes(), original)
+
+    def test_legacy_refresh_replaces_only_the_confirmed_task(self):
+        request, event, source, target = self.legacy_worker()
+        original = source.read_bytes()
+        other = self.root / ".cux" / "tasks" / "other"
+        other.mkdir()
+        binding.assign_owner({"object": "tasks/other", "host_id": self.ctx.host_id,
+                              "exclusive": True, "basis": "test", "evidence_ref": "test"})
+        (other / "card.json").write_text(json.dumps(dict(self.card, id="other")), encoding="utf-8")
+        (other / "CHECKPOINT.md").write_text("other", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "legacy task"):
+            hook.binding_action("refresh", dict(request, card_path=str(other / "card.json"),
+                                                checkpoint=str(other / "CHECKPOINT.md")))
+        self.assertFalse(target.exists())
+        hook.binding_action("refresh", dict(request, approval_confirmed=True))
+        self.assertTrue(json.loads(target.read_bytes())["approval_confirmed"])
+        result = self.cli(["--auto-mode"], event, runtime=request["agent_id"])
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+        self.assertEqual(source.read_bytes(), original)
+
     def test_cli_refresh_creates_updates_and_rejects_other_owner(self):
-        env = os.environ.copy()
-        env["CODEX_HOME"] = str(self.state.parent)
         def cli(action, value):
-            return subprocess.run([sys.executable, "-I", "-B", str(Path(hook.__file__).resolve()),
-                                   "--binding", action], input=json.dumps(value), text=True,
-                                  capture_output=True, env=env, timeout=20, check=False)
+            return self.cli(["--binding", action], value)
         self.assertEqual(cli("refresh", self.issue).returncode, 0)
         self.assertEqual(cli("refresh", self.issue).returncode, 0)
         self.assertEqual(cli("issue", self.issue).returncode, 2)
         self.assertEqual(cli("refresh", dict(self.issue, owner_id="other")).returncode, 2)
-        self.assertEqual(cli("revoke", {"session_id": "session-1", "agent_id": "agent-1",
-                                        "owner_id": "owner-1"}).returncode, 0)
+        self.assertEqual(cli("revoke", self.revoke()).returncode, 0)
 
     def test_cli_binding_process_lifecycle_and_telemetry(self):
         # Each call starts a fresh CLI process; this does not simulate a Codex event.
-        env = os.environ.copy()
-        profile = self.state.parent
-        env.update(CODEX_HOME=str(profile), LOCALAPPDATA=str(profile),
-                   XDG_DATA_HOME=str(profile), HOME=str(profile), USERPROFILE=str(profile))
-        script = Path(hook.__file__).resolve()
-
-        def cli(option, value):
-            return subprocess.run([sys.executable, "-I", "-B", str(script), *option],
-                                  input=json.dumps(value), text=True, capture_output=True,
-                                  env=env, timeout=20, check=False)
-
-        def issue(session):
-            return dict(self.issue, session_id=session)
-
-        def event(session, body, **extra):
-            return dict(self.patch(body), session_id=session, **extra)
-
-        def revoke(session, owner="owner-1"):
-            return {"session_id": session, "agent_id": "agent-1", "owner_id": owner}
-
+        cli = self.cli
         body = "*** Add File: alpha/a.py\n+x"
-        for current, following in (("session-a", "session-b"), ("session-b", "session-c")):
-            result = cli(["--binding", "issue"], issue(current)) if current == "session-a" else None
-            if result is not None:
-                self.assertEqual((result.returncode, result.stdout), (0, ""))
-            result = cli(["--mode", "enforce"], event(current, body))
+        for generation in range(3):
+            if generation:
+                self.new_main()
+            self.event["session_id"] = self.sid
+            result = cli(["--binding", "issue"], dict(self.issue, session_id=self.sid))
             self.assertEqual((result.returncode, result.stdout), (0, ""))
-            self.assertEqual(cli(["--binding", "revoke"], revoke(current)).returncode, 0)
-            result = cli(["--binding", "issue"], issue(following))
+            result = cli(["--mode", "enforce"], self.patch(body))
             self.assertEqual((result.returncode, result.stdout), (0, ""))
-        result = cli(["--mode", "enforce"], event("session-c", body))
-        self.assertEqual((result.returncode, result.stdout), (0, ""))
+            if generation < 2:
+                self.assertEqual(cli(["--binding", "revoke"], self.revoke()).returncode, 0)
+                self.assertEqual(json.loads(cli(["--auto-mode"], self.patch(body)).stdout), hook._DENY)
 
-        target = self.state / ("session-c".encode().hex() + "-" + "agent-1".encode().hex() + ".json")
-        record = json.loads(target.read_text(encoding="utf-8"))
+        target = self.path
+        original = target.read_bytes()
+        record = json.loads(original)
         incomplete = dict(record)
         del incomplete["owner_id"]
         target.write_text(json.dumps(incomplete), encoding="utf-8")
-        self.assertEqual(json.loads(cli(["--mode", "enforce"], event("session-c", body)).stdout), hook._DENY)
-        self.assertEqual(cli(["--binding", "revoke"], revoke("session-c")).returncode, 2)
-        target.write_text(json.dumps(record), encoding="utf-8")
-        self.assertEqual(cli(["--binding", "revoke"], revoke("session-c", "wrong")).returncode, 2)
-        denied = [event("session-c", body, tool_target_is_remote=True),
-                  event("session-c", "*** Update File: other/a.py\n*** Move to: alpha/a.py\n@@\n-old\n+new"),
-                  event("session-c", "*** Update File: alpha/a.py\n*** Move to: other/a.py\n@@\n-old\n+new")]
+        self.assertEqual(json.loads(cli(["--mode", "enforce"], self.patch(body)).stdout), hook._DENY)
+        self.assertEqual(cli(["--binding", "revoke"], self.revoke()).returncode, 2)
+        target.write_bytes(original)
+        self.assertEqual(cli(["--binding", "revoke"], self.revoke(owner="wrong")).returncode, 2)
+        denied = [dict(self.patch(body), tool_target_is_remote=True),
+                  self.patch("*** Update File: other/a.py\n*** Move to: alpha/a.py\n@@\n-old\n+new"),
+                  self.patch("*** Update File: alpha/a.py\n*** Move to: other/a.py\n@@\n-old\n+new")]
         for request in denied:
             result = cli(["--mode", "enforce"], request)
             self.assertEqual(result.returncode, 0)
             self.assertEqual(json.loads(result.stdout), hook._DENY)
-        warning = cli(["--mode", "warn"], event("session-c", body, tool_target_is_remote=True))
+        warning = cli(["--mode", "warn"], denied[0])
         self.assertEqual((warning.returncode, json.loads(warning.stdout)), (0, {"systemMessage": "CUX_ZONE_DENIED"}))
-        self.assertEqual(cli(["--binding", "revoke"], revoke("session-c")).returncode, 0)
-        self.assertEqual(cli(["--mode", "enforce"], event("session-c", body)).stdout, "")
-        if os.name == "nt":
-            log = profile / "CUX" / "telemetry" / "events.jsonl"
-        elif sys.platform == "darwin":
-            log = profile / "Library" / "Application Support" / "CUX" / "telemetry" / "events.jsonl"
-        else:
-            log = profile / "cux" / "telemetry" / "events.jsonl"
+        self.assertEqual(cli(["--binding", "revoke"], self.revoke()).returncode, 0)
+        self.assertEqual(json.loads(cli(["--mode", "enforce"], self.patch(body)).stdout), hook._DENY)
+        log = hook.telemetry.event_path()
         events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
         self.assertTrue(events)
         for item in events:

@@ -2,12 +2,16 @@
 
 import importlib.util
 import json
+import os
+import stat
+import runpy
 import shlex
 import subprocess
 import sys
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 
@@ -19,11 +23,59 @@ SPEC.loader.exec_module(INSTALLER_MODULE)
 
 
 class MacInstallWorkflowTests(unittest.TestCase):
+    def test_config_unchanged_block_keeps_original_quoting_and_line_endings(self):
+        candidate = "CUX_V3_DEVELOPER_BEGIN same CUX_V3_DEVELOPER_END"
+        current = "developer_instructions = '" + candidate + "' # keep\r\nmodel = \"x\"\r\n"
+        self.assertEqual(INSTALLER_MODULE._patch_config(current, candidate), current)
+        with self.assertRaisesRegex(INSTALLER_MODULE.InstallError, "cannot be reversibly replaced"):
+            INSTALLER_MODULE._patch_config(current, candidate.replace("same", "changed"))
+
+    def test_config_insertion_restores_exact_personal_bytes(self):
+        module = runpy.run_path(str(ROOT / "scripts" / "install-macos-config.py"))
+        candidate = "CUX_V3_DEVELOPER_BEGIN\nновое\nCUX_V3_DEVELOPER_END"
+        before = '# личные настройки\r\nmodel = "x"\r\n'.encode("utf-8")
+        after = INSTALLER_MODULE._patch_config(before.decode("utf-8"), candidate).encode("utf-8")
+        change = module["insertion"](before, after, INSTALLER_MODULE.InstallError)
+        self.assertEqual(module["restore"](after, change, INSTALLER_MODULE.sha256(before),
+                                           INSTALLER_MODULE.sha256, INSTALLER_MODULE.InstallError), before)
+        with self.assertRaises(INSTALLER_MODULE.InstallError):
+            module["restore"](after + b"changed", change, INSTALLER_MODULE.sha256(before),
+                              INSTALLER_MODULE.sha256, INSTALLER_MODULE.InstallError)
+
+    def test_inventory_does_not_enter_cux_and_manifest_rejects_it(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "asset.txt").write_bytes(b"asset")
+            (root / ".cux").symlink_to(root / "missing", target_is_directory=True)
+            (root / "nested").mkdir()
+            (root / "nested" / ".cux").mkdir()
+            (root / "nested" / ".cux" / "private.txt").write_bytes(b"private")
+            (root / "other" / ".CUX").mkdir(parents=True)
+            (root / "other" / ".CUX" / "private.txt").write_bytes(b"private")
+            self.assertEqual(INSTALLER_MODULE._portable_inventory(root), {"asset.txt"})
+            manifest = {"schema_version": 1, "files": [
+                {"path": ".cux/private.txt", "sha256": "0" * 64, "size": 0},
+            ]}
+            (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(INSTALLER_MODULE.InstallError, "Unsafe portable path"):
+                INSTALLER_MODULE._load_and_verify_manifest(root)
+            manifest["files"][0]["path"] = "other/.CUX/private.txt"
+            (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(INSTALLER_MODULE.InstallError, "Unsafe portable path"):
+                INSTALLER_MODULE._load_and_verify_manifest(root)
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="CUX install — Проверка ")
         self.addCleanup(self.temporary.cleanup)
-        self.code_home = Path(self.temporary.name) / "Codex home с пробелами"
-        self.code_home.mkdir()
+        root = Path(self.temporary.name).resolve()
+        project_environment = runpy.run_path(str(Path(__file__).with_name("test_cux_artifacts_environment.py")))["project_environment"]
+        env, _ = project_environment(root)
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        self.machine = root / "machine"
+        self.machine.mkdir(mode=0o700)
+        self.enterContext(patch.object(INSTALLER_MODULE._transaction["machine"], "_setting", return_value=str(self.machine)))
+        self.code_home = root / "Codex home с пробелами"
+        self.code_home.mkdir(mode=0o700)
         self.agents_path = self.code_home / "AGENTS.md"
         self.config_path = self.code_home / "config.toml"
         self.hooks_path = self.code_home / "hooks.json"
@@ -38,7 +90,7 @@ class MacInstallWorkflowTests(unittest.TestCase):
 
         self.personal_developer_text = (
             "PERSONAL DEVELOPER TEXT BEFORE\n"
-            "CUX_V3_DEVELOPER_BEGIN\nold managed CUX developer text\nCUX_V3_DEVELOPER_END\n"
+            + INSTALLER_MODULE._developer_payload(ROOT) + "\n"
             "PERSONAL DEVELOPER TEXT AFTER"
         )
         self.config_before = (
@@ -63,8 +115,10 @@ class MacInstallWorkflowTests(unittest.TestCase):
                 ],
             },
         }
-        self.hooks_path.write_text(json.dumps(self.hooks_before, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
-        self.original_hooks_bytes = self.hooks_path.read_bytes()
+        self.user_hooks = (json.dumps(self.hooks_before, ensure_ascii=False, indent=4) + "\n").encode()
+        self.command = INSTALLER_MODULE._hook_command(self.code_home, sys.executable)
+        self.original_hooks_bytes = self.user_hooks
+        self.hooks_path.write_bytes(self.original_hooks_bytes)
 
     def prepare(self):
         plan = INSTALLER_MODULE.prepare_plan(ROOT, self.code_home, python_executable=sys.executable)
@@ -177,48 +231,42 @@ class MacInstallWorkflowTests(unittest.TestCase):
         self.assertEqual(self.projects_agents.read_bytes(), initial_projects)
         self.assertEqual(self.user_profile.read_bytes(), initial_profile)
 
-        canonical_hooks = self.hooks_path.read_bytes()
-        legacy = json.loads(canonical_hooks)
-        legacy_handler = legacy["hooks"]["PreToolUse"][0]["hooks"][0]
-        legacy_handler["command"] = legacy_handler["command"].removesuffix(" --auto-mode") + " --mode enforce"
-        legacy_handler["onFailure"] = "block"
-        legacy["hooks"]["PreToolUse"].append(json.loads(json.dumps(legacy["hooks"]["PreToolUse"][0])))
-        self.hooks_path.write_text(json.dumps(legacy), encoding="utf-8")
-        legacy_bytes = self.hooks_path.read_bytes()
-        migration = self.apply(action="update")
-        self.assertEqual(migration["status"], "UPDATED")
-        self.assertTrue(INSTALLER_MODULE.verify_transaction(migration["transaction"], self.code_home)["hook_review_required"])
-        migrated = json.loads(self.hooks_path.read_bytes())["hooks"]["PreToolUse"]
-        self.assertEqual(len(migrated), 1)
-        self.assertTrue(migrated[0]["hooks"][0]["command"].endswith(" --auto-mode"))
-        self.assertEqual(migrated[0]["hooks"][0]["onFailure"], "continue")
-        INSTALLER_MODULE.rollback_transaction(migration["transaction"], migration["transaction_sha256"], self.code_home)
-        self.assertEqual(self.hooks_path.read_bytes(), legacy_bytes)
-        self.hooks_path.write_bytes(canonical_hooks)
+        self.assertEqual(self.config_path.read_bytes(), initial_config)
+        self.assertNotEqual(self.hooks_path.read_bytes(), self.original_hooks_bytes)
+        self.assertFalse((self.code_home / "cux-v3-backups").exists())
+        self.assertTrue(Path(first["transaction"]).is_relative_to(self.machine))
+        self.assertEqual(len(list(Path(first["backup"]).glob("snapshot-*"))), 1)
+        journal = Path(first["transaction"]).read_bytes()
+        for saved in Path(first["backup"]).iterdir():
+            self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+            for personal in (b"PERSONAL DEVELOPER TEXT", b"Personal global instruction", b"user-session.py",
+                             b"user_setting", b"user-prompt.py", b"User hook collection"):
+                self.assertNotIn(personal, saved.read_bytes())
 
         # A fresh interpreter loads the installer and continues from the on-disk transaction.
         restart = """
 import importlib.util, json, pathlib, sys
-root, home, transaction = map(pathlib.Path, sys.argv[1:])
+from unittest.mock import patch
+root, home, transaction, machine = map(pathlib.Path, sys.argv[1:])
 spec = importlib.util.spec_from_file_location('resumed_installer', root / 'scripts/install-macos.py')
 installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
-installer.verify_transaction(transaction, home)
-plan = installer.prepare_plan(root, home, python_executable=sys.executable)
-digest = installer.sha256(installer.plan_bytes(plan))
-print(json.dumps(installer.apply_plan(plan, digest, root, home, action='update')))
+with patch.object(installer._transaction['machine'], '_setting', return_value=str(machine)):
+    installer.verify_transaction(transaction, home)
+    plan = installer.prepare_plan(root, home, python_executable=sys.executable)
+    digest = installer.sha256(installer.plan_bytes(plan))
+    print(json.dumps(installer.apply_plan(plan, digest, root, home, action='update')))
 """
         resumed = subprocess.run(
-            [sys.executable, "-I", "-B", "-c", restart, str(ROOT), str(self.code_home), first["transaction"]],
-            check=True, text=True, capture_output=True,
+            [sys.executable, "-I", "-B", "-c", restart, str(ROOT), str(self.code_home), first["transaction"], str(self.machine)],
+            check=True, text=True, capture_output=True, timeout=60,
         )
         resumed_transaction = json.loads(resumed.stdout)
         self.assertEqual(resumed_transaction["status"], "UPDATED")
         self.assertEqual(resumed_transaction["changed_files"], 0)
         INSTALLER_MODULE.verify_transaction(resumed_transaction["transaction"], self.code_home)
-        INSTALLER_MODULE.rollback_transaction(
-            resumed_transaction["transaction"], resumed_transaction["transaction_sha256"], self.code_home
-        )
+        self.assertEqual(resumed_transaction["transaction_sha256"], first["transaction_sha256"])
+        self.assertEqual(Path(first["transaction"]).read_bytes(), journal)
 
         source_registry = json.loads((ROOT / "cux-v3" / "registry.json").read_text(encoding="utf-8"))
         installed_registry = json.loads((self.code_home / "cux-v3" / "registry.json").read_text(encoding="utf-8"))
@@ -237,14 +285,16 @@ print(json.dumps(installer.apply_plan(plan, digest, root, home, action='update')
             for handler in group.get("hooks", []) if handler.get("statusMessage") == "CUX rotation"
         ]), 1)
         INSTALLER_MODULE.verify_transaction(second["transaction"], self.code_home)
-        INSTALLER_MODULE.rollback_transaction(
-            second["transaction"], second["transaction_sha256"], self.code_home
-        )
+        self.assertEqual(second["transaction_sha256"], first["transaction_sha256"])
         INSTALLER_MODULE.verify_transaction(first["transaction"], self.code_home)
         rolled_back = INSTALLER_MODULE.rollback_transaction(
             first["transaction"], first["transaction_sha256"], self.code_home
         )
         self.assertEqual(rolled_back["status"], "ROLLED_BACK")
+        repeated = INSTALLER_MODULE.rollback_transaction(
+            second["transaction"], second["transaction_sha256"], self.code_home
+        )
+        self.assertEqual(repeated["restored_files"], 0)
         self.assertEqual(self.agents_path.read_bytes(), initial_agents)
         self.assertEqual(self.config_path.read_bytes(), initial_config)
         self.assertEqual(self.hooks_path.read_bytes(), self.original_hooks_bytes)
@@ -253,6 +303,112 @@ print(json.dumps(installer.apply_plan(plan, digest, root, home, action='update')
         self.assertFalse(installed_profiles[0].exists())
         with self.assertRaises(INSTALLER_MODULE.InstallError):
             INSTALLER_MODULE.verify_transaction(first["transaction"], self.code_home)
+
+    def test_managed_legacy_pretool_migration_replaces_only_previous_backup(self):
+        self.hooks_path.write_bytes(b"{}\n")
+        first = self.apply()
+        self.assertTrue((Path(first["backup"]) / ("snapshot-" + INSTALLER_MODULE.sha256(b"{}\n"))).is_file())
+        canonical_hooks = self.hooks_path.read_bytes()
+        legacy = json.loads(canonical_hooks)
+        legacy_handler = legacy["hooks"]["PreToolUse"][0]["hooks"][0]
+        legacy_handler["command"] = legacy_handler["command"].removesuffix(" --auto-mode") + " --mode enforce"
+        legacy_handler["onFailure"] = "block"
+        legacy["hooks"]["PreToolUse"].append(json.loads(json.dumps(legacy["hooks"]["PreToolUse"][0])))
+        self.hooks_path.write_text(json.dumps(legacy), encoding="utf-8")
+        legacy_bytes = self.hooks_path.read_bytes()
+        migration = self.apply(action="update")
+        self.assertEqual(migration["status"], "UPDATED")
+        self.assertTrue(INSTALLER_MODULE.verify_transaction(migration["transaction"], self.code_home)["hook_review_required"])
+        migrated = json.loads(self.hooks_path.read_bytes())["hooks"]["PreToolUse"]
+        self.assertEqual(len(migrated), 1)
+        self.assertTrue(migrated[0]["hooks"][0]["command"].endswith(" --auto-mode"))
+        self.assertEqual(migrated[0]["hooks"][0]["onFailure"], "continue")
+        INSTALLER_MODULE.rollback_transaction(migration["transaction"], migration["transaction_sha256"], self.code_home)
+        self.assertEqual(self.hooks_path.read_bytes(), legacy_bytes)
+        snapshots = list(Path(migration["backup"]).glob("snapshot-*"))
+        self.assertEqual(len(snapshots), 1)
+        self.assertNotEqual(snapshots[0].read_bytes(), b"{}\n")
+        self.assertNotIn(b"cux_zones_pretool_hook.py", snapshots[0].read_bytes())
+        with self.assertRaisesRegex(INSTALLER_MODULE.InstallError, "transaction SHA-256 mismatch"):
+            INSTALLER_MODULE.rollback_transaction(first["transaction"], first["transaction_sha256"], self.code_home)
+
+    def test_unconfirmed_files_stop_before_creating_a_backup(self):
+        old = self.config_before.replace(
+            json.dumps(INSTALLER_MODULE._developer_payload(ROOT), ensure_ascii=False)[1:-1],
+            r"CUX_V3_DEVELOPER_BEGIN\nold managed CUX developer text\nCUX_V3_DEVELOPER_END")
+        self.config_path.write_bytes(old.encode())
+        with self.assertRaisesRegex(INSTALLER_MODULE.InstallError, "cannot be reversibly replaced"):
+            self.prepare()
+        self.assertEqual(self.config_path.read_bytes(), old.encode())
+        self.config_path.write_bytes(self.config_before.encode())
+        profile = self.code_home / "agents" / "cux_v3_astra_xhigh_coordinator.toml"
+        profile.write_bytes(b'personal = "do not copy"\n')
+        with self.assertRaisesRegex(INSTALLER_MODULE.InstallError, "Unconfirmed prior CUX asset"):
+            self.prepare()
+        self.assertEqual(profile.read_bytes(), b'personal = "do not copy"\n')
+        self.assertEqual(list(self.machine.iterdir()), [])
+        self.assertFalse((self.code_home / "cux-v3").exists())
+
+    def test_original_modes_and_rollback_refuse_corrupt_snapshot_or_mode_drift(self):
+        config = b"# unchanged user preference\r\nmodel = 'my model'\r\n"
+        self.config_path.write_bytes(config)
+        self.config_path.chmod(0o640)
+        self.hooks_path.chmod(0o600)
+        registry = self.code_home / "cux-v3" / "registry.json"
+        registry.parent.mkdir(mode=0o700)
+        original_registry = (ROOT / "cux-v3" / "registry.json").read_bytes()
+        registry.write_bytes(original_registry)
+        registry.chmod(0o640)
+        neighbour = registry.with_name("personal.txt")
+        neighbour.write_bytes(b"not in the kit\n")
+        result = self.apply()
+        args = result["transaction"], result["transaction_sha256"], self.code_home
+        backup = Path(result["backup"])
+        for saved in backup.iterdir():
+            self.assertNotIn(b"unchanged user preference", saved.read_bytes())
+            self.assertNotIn(neighbour.read_bytes(), saved.read_bytes())
+        installed = self.agents_path.read_bytes()
+        self.config_path.chmod(0o600)
+        with self.assertRaisesRegex(INSTALLER_MODULE.InstallError, "Target changed after install"):
+            INSTALLER_MODULE.rollback_transaction(*args)
+        self.assertEqual(self.agents_path.read_bytes(), installed)
+        self.config_path.chmod(0o640)
+        snapshot = next(backup.glob("snapshot-*"))
+        original = snapshot.read_bytes()
+        snapshot.write_bytes(original + b"changed")
+        with self.assertRaisesRegex(INSTALLER_MODULE.InstallError, "Backup is missing or changed"):
+            INSTALLER_MODULE.rollback_transaction(*args)
+        self.assertEqual(self.agents_path.read_bytes(), installed)
+        snapshot.write_bytes(original)
+        INSTALLER_MODULE.rollback_transaction(*args)
+        self.assertEqual(self.config_path.read_bytes(), config)
+        self.assertEqual(registry.read_bytes(), original_registry)
+        self.assertEqual(neighbour.read_bytes(), b"not in the kit\n")
+        for path, mode in ((self.config_path, 0o640), (self.hooks_path, 0o600), (registry, 0o640)):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+        self.assertEqual(list(self.code_home.rglob(".cux-*.tmp")), [])
+        self.assertEqual(list(self.machine.rglob(".cux-*.tmp")), [])
+
+    def test_partial_apply_can_be_reversed_without_touching_unwritten_targets(self):
+        blocked = self.code_home / "cux-v3"
+        blocked.mkdir(mode=0o500)
+        plan, digest = self.prepare()
+        try:
+            with self.assertRaisesRegex(INSTALLER_MODULE.InstallError, "Apply failed"):
+                INSTALLER_MODULE.apply_plan(plan, digest, ROOT, self.code_home)
+        finally:
+            blocked.chmod(0o700)
+        transaction = Path(plan["backup_directory"]) / "transaction.json"
+        record = json.loads(transaction.read_bytes())
+        self.assertEqual(record["status"], "partial_failure")
+        self.assertGreater(len(record["written"]), 0)
+        self.assertEqual(self.config_path.read_bytes(), self.config_before.encode())
+        args = transaction, INSTALLER_MODULE.sha256(transaction.read_bytes()), self.code_home
+        result = INSTALLER_MODULE.rollback_transaction(*args)
+        self.assertEqual(result["restored_files"], len(record["written"]))
+        self.assertEqual(list(self.user_profile.parent.glob("cux_v3_*.toml")), [])
+        self.assertEqual(self.hooks_path.read_bytes(), self.original_hooks_bytes)
+        self.assertEqual(INSTALLER_MODULE.rollback_transaction(*args)["restored_files"], 0)
 
     def test_apply_refuses_target_changed_after_prepare(self):
         plan, digest = self.prepare()
@@ -320,6 +476,31 @@ print(json.dumps(installer.apply_plan(plan, digest, root, home, action='update')
                     self.prepare()
                 self.assertEqual(self.agents_path.read_bytes(), original)
                 self.assertFalse((self.code_home / "cux-v3").exists())
+
+    def test_rollback_write_failure_cleans_neighbour_and_resumes(self):
+        import resource
+        import signal
+
+        result = self.apply()
+        args = result["transaction"], result["transaction_sha256"], self.code_home
+        installed = self.agents_path.read_bytes()
+        original_limit = resource.getrlimit(resource.RLIMIT_FSIZE)
+        handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        try:
+            # Exercise the actual failing write after earlier file removals.
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1, original_limit[1]))
+            with self.assertRaises(OSError):
+                INSTALLER_MODULE.rollback_transaction(*args)
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, original_limit)
+            signal.signal(signal.SIGXFSZ, handler)
+        self.assertEqual(self.agents_path.read_bytes(), installed)
+        self.assertEqual(list(self.code_home.rglob(".cux-*.tmp")), [])
+        self.assertEqual(list(self.machine.rglob(".cux-*.tmp")), [])
+        self.assertEqual(list(self.user_profile.parent.glob("cux_v3_*.toml")), [])
+        self.assertEqual(INSTALLER_MODULE.rollback_transaction(*args)["status"], "ROLLED_BACK")
+        self.assertEqual(self.hooks_path.read_bytes(), self.original_hooks_bytes)
+        self.assertEqual(INSTALLER_MODULE.rollback_transaction(*args)["restored_files"], 0)
 
 
 if __name__ == "__main__":

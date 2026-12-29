@@ -40,7 +40,7 @@ def _assignment(value):
     return deepcopy(value)
 
 
-def _read_keys(core, owner, slots, *, bindings=None):
+def _read_keys(core, owner, slots, *, bindings=None, assignment=None):
     _check(type(slots) in (tuple, list) and slots)
     _check(core.handoff._current_thread_id() == owner["thread_id"])
     keys = []
@@ -54,8 +54,12 @@ def _read_keys(core, owner, slots, *, bindings=None):
                    and slot.matches(owner, bindings[index]))
         else:
             _check(all(getattr(slot._identity, key, None) == value for key, value in owner.items()))
+        legacy = (core.source_evidence.legacy_source_context(slot, assignment, core=core)
+                  if assignment is not None and type(slot) is core.ProtectedStorage
+                  and slot._purpose == "source" else None)
         raw = slot.read()
-        _check(type(raw) is bytes and wire._KEY_FORMAT.fullmatch(raw.decode("ascii", errors="replace")))
+        _check(type(raw) is bytes and (wire._legacy_source_key_valid(raw.decode("ascii", errors="replace"), legacy)
+               if legacy is not None else wire._KEY_FORMAT.fullmatch(raw.decode("ascii", errors="replace"))))
         keys.append(raw.decode("ascii"))
     _check(len(set(keys)) == len(keys))
     return keys
@@ -232,7 +236,7 @@ def prepare_targets(core, source, *, named=None, native=None):
            "the exact G8→G9 pair must use its existing preparation")
     if named is not None:
         _named_context(core, named, source, context, native)
-    _check(not g9_reader.is_prepared(context), "G9 requires its existing preparation")
+    _check(not g9_reader.is_prepared(core, context), "G9 requires its existing preparation")
     with core._before_write(context):
         targets = [{"source_token_id": binding["token_id"], "new_token_hash": slot.prepare_device_key()}
                    for binding, slot in zip(source["bindings"], _target_slots(core, source, context))]
@@ -254,6 +258,11 @@ class _Operation:
                 args["operation_id"] = self.document["operation_id"]
         else:
             args["body"] = body
+        if getattr(self, "_legacy_slot", None) is not None:
+            _check(self.sender and route in ("me", "rotation", "rotate-stage")
+                   and (keys is None or keys == self.keys), "historical source route mismatch")
+            args.update(legacy_source=self._legacy_source, source_slot=self._legacy_slot,
+                        assignment=self.source)
         code, result = self.transport.request(route, keys if keys is not None else self.keys, **args)
         self._validate()
         return code, result
@@ -287,7 +296,11 @@ class _Operation:
         elif not self.sender:
             self._current(self._confirmed_assignment(result))
             self._confirmed_readback(result)
+            self._before_confirmed(result)
             self.journal.save("confirmed", wire._encode(result))
+
+    def _before_confirmed(self, result):
+        pass
 
     def _confirmed_readback(self, result):
         pass
@@ -472,16 +485,26 @@ class Rotation(_Operation):
         _check([b["source_token_id"] for b in targets] == [b["token_id"] for b in self.source["bindings"]])
         self.origin = DeviceJournal(core, _owner(self.source), receipt["operation_id"])
         self.journal = DeviceJournal(core, self.owner, receipt["operation_id"])
-        self.transport = wire.DeviceGrantTransport()
         self.migration = None
         self._g8_slot = None
+        self._legacy_slot = None
+        self._legacy_source = None
         if g9 is not None:
             self._g9_keys(g9, credentials, prepared_keys=prepared_keys)
         else:
-            _check(not g9_reader.is_prepared(self.context), "G9 requires the original preparation")
+            _check(not g9_reader.is_prepared(self.core, self.context), "G9 requires the original preparation")
             if not self.sender and credentials is None:
                 credentials = _target_slots(core, self.source, self.context)
-            self.keys = _read_keys(core, self.owner, credentials)
+            if self.sender and type(credentials) in (tuple, list) and len(credentials) == 1:
+                candidate = credentials[0]
+                if type(candidate) is core.ProtectedStorage and candidate._purpose == "source":
+                    legacy = core.source_evidence.legacy_source_context(candidate, self.source, core=core)
+                    if legacy is not None:
+                        self._legacy_slot, self._legacy_source = candidate, deepcopy(legacy)
+            self.keys = _read_keys(core, self.owner, credentials,
+                                   assignment=self.source if self.sender else None)
+        self.transport = (core._HistoricalGrantTransport() if self._legacy_slot is not None
+                          else wire.DeviceGrantTransport())
         _check(len(self.keys) == len(targets))
         if not self.sender:
             wire.check_new_keys(self.raw, self.keys, rotation=True)
@@ -508,6 +531,25 @@ class Rotation(_Operation):
             save_device_key_once(slots[0], key, self.document["operation_id"])
             _check(_read_keys(self.core, self.owner, slots) == self.keys,
                    "confirmed G9 key does not match the ordinary protected slot")
+
+    def _before_confirmed(self, result):
+        proof = self._grant_stage_proof(self.document, self.raw)
+        recorded = self.core._read_record(self.core.routine_store.grant_record_path(self.context, "stage"))
+        _check(wire._same(recorded, proof), "device-grant stage proof is missing or changed")
+        source = wire._encode(self.source)
+        already_confirmed = self.journal.load("confirmed") is not None
+        confirmed_path = self.core.routine_store.grant_record_path(self.context, "confirmed")
+        published = self.core.routine_store.exists(confirmed_path)
+        if published:
+            expected = dict(proof, confirmed_sha256=self._confirmed_digest(result))
+            _check(already_confirmed and wire._same(self.core._read_record(confirmed_path), expected),
+                   "published confirmation or recipient journal is missing or changed")
+        for name, value in (("T", self.raw), ("source", source)):
+            existing = self.journal.load(name)
+            _check(existing == value or (existing is None and not already_confirmed and not published),
+                   "recipient device-grant evidence is missing or changed")
+            if existing is None:
+                self.journal.save(name, value)
 
     def _g9_keys(self, evidence, credentials, *, prepared_keys=None):
         _check(len(self.source["bindings"]) == 1 and self.source["bindings"][0]["profile"] == "issuer")
@@ -566,6 +608,11 @@ class Rotation(_Operation):
     def _validate(self):
         self.core._revalidate(self.context)
         _check(wire.stage_bytes(self.document) == self.raw)
+        if self._legacy_slot is not None:
+            _check(self.sender and self.core.source_evidence.legacy_source_context(
+                self._legacy_slot, self.source, core=self.core) == self._legacy_source
+                and _read_keys(self.core, self.owner, [self._legacy_slot], assignment=self.source) == self.keys,
+                "historical source evidence changed")
         _check(self.core.creation.known_binding_digest(self.context.receipt, self.document["handoff_sha256"]),
                "device-grant stage revision is unproven")
         if self._g9_evidence is not None:
@@ -600,30 +647,51 @@ class Rotation(_Operation):
 
     def _load(self, *, create=False):
         self._validate()
-        saved = self.origin.load("T")
-        if saved is None:
-            _check("device_grant_rotation" not in self.context.receipt,
-                   "recorded device-grant stage has lost its protected request")
-            inherited = self.migration and self.migration.get("stage_bytes")
-            _check(self.sender and (create or inherited), "protected device-grant stage is missing")
-            saved = inherited or self.raw
-            _check(self.core.creation.known_binding_digest(
-                self.context.receipt, wire._saved(saved, wire.stage_bytes)["handoff_sha256"]))
-            with self.core._before_write(self.context):
-                self.origin.save("source", wire._encode(self.source))
-                self.origin.save("T", saved)
+        if self.sender:
+            saved = self.origin.load("T")
+            if saved is None:
+                _check("device_grant_rotation" not in self.context.receipt,
+                       "recorded device-grant stage has lost its protected request")
+                inherited = self.migration and self.migration.get("stage_bytes")
+                _check(create or inherited, "protected device-grant stage is missing")
+                saved = inherited or self.raw
+                _check(self.core.creation.known_binding_digest(
+                    self.context.receipt, wire._saved(saved, wire.stage_bytes)["handoff_sha256"]))
+                with self.core._before_write(self.context):
+                    self.origin.save("source", wire._encode(self.source))
+                    self.origin.save("T", saved)
+        else:
+            stage = self.context.receipt.get("device_grant_rotation")
+            _check(type(stage) is dict and stage.get("operation_id") == self.document["operation_id"]
+                   and type(stage.get("stage_digest")) is str
+                   and type(stage.get("stage_handoff_sha256")) is str,
+                   "successor cannot prove the source stage")
+            saved = wire.stage_bytes(dict(self.document, handoff_sha256=stage["stage_handoff_sha256"]))
+            _check(wire.request_digest(saved) == stage["stage_digest"],
+                   "successor request differs from the bound source stage")
         prior = wire._saved(saved, wire.stage_bytes)
-        if self.g8 is not None or self._g8_slot is not None:
+        if self.sender and (self.g8 is not None or self._g8_slot is not None):
             inherited = self.migration.get("stage_bytes")
             _check(inherited is None or saved == inherited, "previous issuer stage differs from the saved T")
-        _check(wire._same(prior, dict(self.document, handoff_sha256=prior["handoff_sha256"])))
-        _check(self.origin.load("source") == wire._encode(self.source))
+        if self.sender:
+            _check(wire._same(prior, dict(self.document, handoff_sha256=prior["handoff_sha256"])))
+            _check(self.origin.load("source") == wire._encode(self.source),
+                   "protected device-grant source assignment is missing or changed")
+        else:
+            _check(wire._same(prior, dict(self.document, handoff_sha256=prior["handoff_sha256"])))
         self.document, self.raw = prior, saved
         self._validate()
         if self.sender:
+            proof = self._grant_stage_proof(prior, saved)
+            with self.core._before_write(self.context):
+                self.core._write_record(
+                    self.core.routine_store.grant_record_path(self.context, "stage"), proof, idempotent=True)
             self._bind_handoff()
         else:
-            stage = self.context.receipt.get("device_grant_rotation")
+            proof = self._grant_stage_proof(prior, saved)
+            recorded = self.core._read_record(self.core.routine_store.grant_record_path(self.context, "stage"))
+            _check(wire._same(recorded, proof),
+                   "successor cannot independently verify the source assignment and exact staged request")
             _check(type(stage) is dict and stage.get("operation_id") == prior["operation_id"]
                    and stage.get("stage_digest") == wire.request_digest(saved)
                    and stage.get("stage_handoff_sha256") == prior["handoff_sha256"],
@@ -648,13 +716,13 @@ class Rotation(_Operation):
         if wire._same(previous, stage):
             return
         with self.core._before_write(self.context):
-            updated = dict(receipt, device_grant_rotation=stage)
+            _check(wire._same(previous, receipt.get("device_grant_rotation")),
+                   "device-grant stage changed while acquiring the handoff lock")
             try:
-                updated["routine_device_grant_receipt_revisions"] = self.core.creation.remember_device_grant_receipt(
-                    receipt, self.context.root / "CREATION-RECEIPT.json", stage)
+                updated = self.core.routine_store.bind_stage(
+                    self.context, stage, self.core.creation.remember_device_grant_receipt)
             except ValueError as exc:
                 raise self.core.RoutineError(str(exc)) from exc
-            self.core.handoff._atomic_json(self.context.root / "CREATION-RECEIPT.json", updated)
             self.context = self.core.replace(self.context, receipt=updated)
         self._validate()
 
@@ -689,18 +757,40 @@ class Rotation(_Operation):
     def _remember(self, result):
         super()._remember(result)
         if self.sender and result["status"] == "confirmed":
-            recipient = DeviceJournal(self.core, _target(self.source, self.context), self.document["operation_id"])
-            raw = recipient.load("confirmed")
-            _check(raw is not None, "successor confirmation and per-key readbacks required")
-            confirmed = json.loads(raw, object_pairs_hook=wire._unique_fields)
-            wire.check_rotation(confirmed, self.raw, self.source["bindings"],
-                                self.source["principal_user_id"], status="confirmed")
-            expected = {key: confirmed[key] for key in result if key != "bindings"}
-            expected["bindings"] = [{"source_token_id": b["source_token_id"], "token_id": b["token_id"]}
-                                    for b in confirmed["bindings"]]
-            _check(wire._same(result, expected), "revoked source and successor readbacks disagree")
+            confirmed = self.core._read_record(self.core.routine_store.grant_record_path(self.context, "confirmed"))
+            expected = dict(self._grant_stage_proof(self.document, self.raw),
+                            confirmed_sha256=self._confirmed_digest(result))
+            _check(wire._same(confirmed, expected), "revoked source and successor readbacks disagree")
             self.journal.save("confirmed", wire._encode(result))
             self._bind_handoff(confirmed=True)
+        elif not self.sender and result["status"] == "confirmed":
+            confirmed = dict(self._grant_stage_proof(self.document, self.raw),
+                             confirmed_sha256=self._confirmed_digest(result))
+            with self.core._before_write(self.context):
+                self.core._write_record(
+                    self.core.routine_store.grant_record_path(self.context, "confirmed"),
+                    confirmed, idempotent=True)
+
+    def _grant_stage_proof(self, document, saved):
+        return dict(
+            device_id=self.source["device_id"],
+            native_project_id=self.context.receipt["project_id"],
+            operation_id=document["operation_id"],
+            source_sha256=self.core._document_hash(self.source),
+            source_thread_id=document["source_thread_id"],
+            stage_digest=wire.request_digest(saved),
+            stage_handoff_sha256=document["handoff_sha256"],
+            stage_sha256=hashlib.sha256(saved).hexdigest(),
+            successor_thread_id=document["successor_thread_id"],
+        )
+
+    @staticmethod
+    def _confirmed_digest(result):
+        projection = {key: value for key, value in result.items()
+                      if key not in ("principal_user_id", "bindings")}
+        projection["bindings"] = [{key: binding[key] for key in ("source_token_id", "token_id")}
+                                  for binding in result["bindings"]]
+        return hashlib.sha256(wire._encode(projection)).hexdigest()
 
     def stage_once(self):
         _check(self.sender and not self.readback_only, "only the active source can stage")

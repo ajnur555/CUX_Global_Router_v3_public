@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 import threading
@@ -17,6 +18,9 @@ if sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cux_own_project as own
+import cux_artifacts_binding as project_binding
+import cux_artifacts_migration as project_migration
+import cux_artifacts_project as project_artifacts
 import cux_project_cli
 import cux_project_routes as routes
 import cux_routine_client as core
@@ -35,6 +39,7 @@ COMMENT_MARKER = re.compile(r"\[\[cux-lesson:([0-9a-f-]{32,36}):r([1-9][0-9]*)\]
 MARKDOWN_LINK = re.compile(r"\[[^\]\r\n]{1,100}\]\([^\s()<>]{1,240}\)")
 SYNC_CONTRACT_PREFIX = "<!-- cux-lesson-sync-v1 "
 SYNC_SCHEMA = "cux-own-project-lessons-sync/v1"
+LEGACY_IMPORT_SCHEMA = "cux-own-project-lessons-legacy-import/v1"
 _PROCESS_WRITER_LOCK = threading.Lock()
 
 
@@ -187,87 +192,158 @@ def _read_assigned(root, assignment, *, include_lesson=True, include_zone=True, 
     return result
 
 
+def _artifact_context(root):
+    try:
+        ctx = project_artifacts.resolve_project_context()
+    except (project_binding.BindingError, project_artifacts.ProjectArtifactPathError,
+            OSError, TypeError, ValueError):
+        raise LessonInputError("confirmed lesson project binding is unavailable") from None
+    bound_root = getattr(ctx, "project_root", None)
+    if (not isinstance(bound_root, Path)
+            or os.path.normcase(os.path.abspath(os.fspath(bound_root)))
+            != os.path.normcase(os.path.abspath(os.fspath(root)))):
+        raise LessonInputError("request root differs from the confirmed project root")
+    try:
+        owner = project_binding.shared_owner_for(ctx, "tasks/lessons/owner-check")
+    except (project_binding.BindingError, OSError, TypeError, ValueError):
+        owner = None
+    if owner != getattr(ctx, "host_id", None):
+        raise LessonInputError("lesson state owner is absent or belongs to another host")
+    return ctx
+
+
+def _state_relative(lesson_id, revision):
+    return f"tasks/lessons/{lesson_id}-r{revision}.json"
+
+
+def _legacy_marker_relative(lesson_id, revision):
+    return f"tasks/lessons/legacy/{lesson_id}-r{revision}.json"
+
+
 def _state_path(root, lesson_id, revision, *, create=False):
-    folder = root / "docs" / "lessons" / ".sync"
-    path = folder / f"{lesson_id}-r{revision}.json"
+    ctx = _artifact_context(root)
+    try:
+        return project_artifacts.project_artifact_path(
+            ctx, _state_relative(lesson_id, revision), create_parent=create
+        )
+    except (project_artifacts.ProjectArtifactOwnerError,
+            project_artifacts.ProjectArtifactPathError, OSError):
+        raise LessonInputError("project lesson state path is unavailable") from None
+
+
+def _legacy_state_path(root, lesson_id, revision):
+    return root / "docs" / "lessons" / ".sync" / f"{lesson_id}-r{revision}.json"
+
+
+def _legacy_state_info(root, lesson_id, revision):
+    path = _legacy_state_path(root, lesson_id, revision)
     _no_links(root, path)
-    if (root / "docs").is_symlink() or (root / "docs" / "lessons").is_symlink():
-        raise LessonInputError("sync state directory link is not permitted")
-    _under_root(folder, root)
-    if folder.exists() and (folder.is_symlink() or not folder.is_dir()):
-        raise LessonInputError("sync state directory unavailable")
-    if path.is_symlink():
-        raise LessonInputError("sync state link is not permitted")
-    if path.exists() and path.resolve(strict=True).parent != folder.resolve(strict=True):
-        raise LessonInputError("sync state path escapes its assigned directory")
-    if create:
-        folder.mkdir(parents=True, exist_ok=True)
-        _under_root(folder, root)
-        if folder.is_symlink():
-            raise LessonInputError("sync state link is not permitted")
-    return path
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise LessonInputError("legacy sync state is unavailable") from None
+    if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+            or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+        raise LessonInputError("legacy sync state is not a private regular file")
+    return path, info
 
 
 @contextmanager
-def _writer_lock(root):
-    if not _PROCESS_WRITER_LOCK.acquire(blocking=False):
-        raise LessonWriterBusy("another lesson operation is active")
-    folder = root / "docs" / "lessons"
-    stream = None
+def _legacy_writer_lock(root):
+    path = root / "docs" / "lessons" / ".cux-lessons-writer.lock"
+    _no_links(root, path)
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        yield False
+        return
+    except OSError:
+        raise LessonInputError("legacy writer lock is unavailable") from None
+    if (stat.S_ISLNK(before.st_mode) or getattr(before, "st_file_attributes", 0) & 0x400
+            or not stat.S_ISREG(before.st_mode) or before.st_nlink != 1):
+        raise LessonInputError("legacy writer lock is not a private regular file")
+    descriptor = None
     locked = False
     try:
-        _no_links(root, folder / ".cux-lessons-writer.lock")
-        if (root / "docs").is_symlink() or folder.is_symlink():
-            raise LessonInputError("lesson directory link is not permitted")
-        folder.mkdir(parents=True, exist_ok=True)
-        _under_root(folder, root)
-        path = folder / ".cux-lessons-writer.lock"
-        if path.is_symlink():
-            raise LessonInputError("writer lock link is not permitted")
-        stream = path.open("a+b")
-    except LessonInputError:
-        _PROCESS_WRITER_LOCK.release()
-        raise
-    except OSError:
-        _PROCESS_WRITER_LOCK.release()
-        raise LessonInputError("writer lock unavailable") from None
-    try:
+        descriptor = os.open(
+            path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        )
+        opened = os.fstat(descriptor)
+        current = path.lstat()
+        if ((before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)
+                or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
+                or opened.st_nlink != 1 or not stat.S_ISREG(opened.st_mode)):
+            raise LessonInputError("legacy writer lock changed while opening")
+        project_artifacts._require_current_owner(path, opened)
         if os.name == "nt":
+            if opened.st_size < 1:
+                raise LessonInputError("legacy writer lock has no lock byte")
             import msvcrt
-            stream.seek(0, os.SEEK_END)
-            if stream.tell() == 0:
-                stream.write(b"\0")
-                stream.flush()
-            stream.seek(0)
+            os.lseek(descriptor, 0, os.SEEK_SET)
             try:
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
                 locked = True
             except OSError:
-                raise LessonWriterBusy("another lesson operation is active") from None
+                raise LessonWriterBusy("another legacy lesson operation is active") from None
         else:
             import fcntl
             try:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 locked = True
             except OSError:
-                raise LessonWriterBusy("another lesson operation is active") from None
-        yield
+                raise LessonWriterBusy("another legacy lesson operation is active") from None
+        yield True
+    except (project_artifacts.ProjectArtifactOwnerError,
+            project_artifacts.ProjectArtifactPathError, OSError) as exc:
+        if isinstance(exc, LessonWriterBusy):
+            raise
+        raise LessonInputError("legacy writer lock is unavailable") from None
     finally:
         try:
-            if locked:
+            if locked and descriptor is not None:
                 if os.name == "nt":
                     import msvcrt
-                    stream.seek(0)
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                    msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
                 else:
                     import fcntl
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+        except OSError:
+            pass
         finally:
+            if descriptor is not None:
+                os.close(descriptor)
+
+
+@contextmanager
+def _writer_lock(root, lesson_id=None, revision=None):
+    ctx = _artifact_context(root)
+    if ((lesson_id is None) != (revision is None)
+            or (lesson_id is not None and
+                (type(lesson_id) is not str or not LESSON_ID.fullmatch(lesson_id)
+                 or type(revision) is not int or revision < 1))):
+        raise LessonInputError("invalid lesson identity for writer lock")
+    if not _PROCESS_WRITER_LOCK.acquire(blocking=False):
+        raise LessonWriterBusy("another lesson operation is active")
+    try:
+        with _legacy_writer_lock(root) as legacy_locked:
+            if (lesson_id is not None
+                    and _legacy_state_info(root, lesson_id, revision) is not None
+                    and not legacy_locked):
+                raise LessonInputError("legacy sync state has no verified writer lock")
             try:
-                if stream is not None:
-                    stream.close()
-            finally:
-                _PROCESS_WRITER_LOCK.release()
+                with project_artifacts.project_lock(
+                        ctx, "tasks/lessons/writer", blocking=False):
+                    yield legacy_locked
+            except project_artifacts.ProjectArtifactLockBusy:
+                raise LessonWriterBusy("another lesson operation is active") from None
+            except (project_artifacts.ProjectArtifactOwnerError,
+                    project_artifacts.ProjectArtifactPathError, OSError):
+                raise LessonInputError("project lesson writer lock is unavailable") from None
+    finally:
+        _PROCESS_WRITER_LOCK.release()
 
 
 def _atomic_write(path, text, root):
@@ -299,14 +375,14 @@ def _atomic_write(path, text, root):
                 pass
 
 
-def _read_state(root, lesson_id, revision):
-    path = _state_path(root, lesson_id, revision)
-    raw = _read_text(path)
+def _parse_state(raw, lesson_id, revision):
     if raw is None:
         return None
     try:
-        state = json.loads(raw, object_pairs_hook=_unique_fields)
-    except (ValueError, TypeError, RecursionError):
+        if len(raw) > DOCUMENT_MAX_BYTES:
+            raise LessonInputError("sync state exceeds the compactness limit")
+        state = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=_unique_fields)
+    except (ValueError, TypeError, UnicodeError, RecursionError):
         raise LessonInputError("sync state is incomplete or invalid") from None
     required = {"schema", "writer_id", "lesson_id", "revision", "record_id", "attempted", "delivery"}
     keys = set(state) if type(state) is dict else set()
@@ -342,10 +418,118 @@ def _read_state(root, lesson_id, revision):
     return state
 
 
+def _read_project_artifact(ctx, relative):
+    try:
+        raw = project_artifacts.read_project_artifact(ctx, relative)
+    except FileNotFoundError:
+        return None
+    except (project_artifacts.ProjectArtifactOwnerError,
+            project_artifacts.ProjectArtifactPathError, OSError):
+        raise LessonInputError("project lesson state is unavailable") from None
+    if len(raw) > DOCUMENT_MAX_BYTES:
+        raise LessonInputError("project lesson state exceeds the compactness limit")
+    return raw
+
+
+def _write_project_artifact(ctx, relative, raw):
+    try:
+        project_artifacts.atomic_write_project_artifact(ctx, relative, raw)
+    except (project_artifacts.ProjectArtifactOwnerError,
+            project_artifacts.ProjectArtifactPathError, OSError, TypeError):
+        raise LessonInputError("project lesson state write failed") from None
+
+
+def _legacy_state_bytes(root, lesson_id, revision, *, legacy_locked):
+    source = _legacy_state_info(root, lesson_id, revision)
+    if source is None:
+        return None
+    if not legacy_locked:
+        raise LessonInputError("legacy sync state has no verified writer lock")
+    path, before = source
+    if before.st_size > DOCUMENT_MAX_BYTES:
+        raise LessonInputError("legacy sync state exceeds the compactness limit")
+    try:
+        raw, identity = project_migration._read_exact(path)
+        after = path.lstat()
+    except (project_migration.MigrationError, FileNotFoundError, OSError):
+        raise LessonInputError("legacy sync state changed or is unavailable") from None
+    if ((after.st_dev, after.st_ino) != identity or after.st_nlink != 1
+            or not stat.S_ISREG(after.st_mode) or len(raw) > DOCUMENT_MAX_BYTES):
+        raise LessonInputError("legacy sync state changed during read")
+    return raw
+
+
+def _legacy_marker(raw, lesson_id, revision):
+    try:
+        marker = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=_unique_fields)
+    except (ValueError, TypeError, UnicodeError, RecursionError):
+        raise LessonInputError("legacy sync migration marker is invalid") from None
+    if (type(marker) is not dict
+            or set(marker) != {"schema", "lesson_id", "revision", "legacy_sha256"}
+            or marker.get("schema") != LEGACY_IMPORT_SCHEMA
+            or marker.get("lesson_id") != lesson_id
+            or type(marker.get("revision")) is not int or marker["revision"] != revision
+            or type(marker.get("legacy_sha256")) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", marker["legacy_sha256"], re.ASCII)):
+        raise LessonInputError("legacy sync migration marker is invalid")
+    return marker
+
+
+def _write_legacy_marker(ctx, lesson_id, revision, legacy_raw):
+    marker = {"schema": LEGACY_IMPORT_SCHEMA, "lesson_id": lesson_id, "revision": revision,
+              "legacy_sha256": hashlib.sha256(legacy_raw).hexdigest()}
+    relative = _legacy_marker_relative(lesson_id, revision)
+    encoded = json.dumps(marker, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
+    _write_project_artifact(ctx, relative, encoded)
+    if _read_project_artifact(ctx, relative) != encoded.encode("utf-8"):
+        raise LessonInputError("legacy sync migration marker readback differs")
+    return marker
+
+
+def _read_state(root, lesson_id, revision, *, legacy_locked=False):
+    ctx = _artifact_context(root)
+    relative = _state_relative(lesson_id, revision)
+    marker_relative = _legacy_marker_relative(lesson_id, revision)
+    state_raw = _read_project_artifact(ctx, relative)
+    marker_raw = _read_project_artifact(ctx, marker_relative)
+    legacy_raw = _legacy_state_bytes(root, lesson_id, revision, legacy_locked=legacy_locked)
+    marker = _legacy_marker(marker_raw, lesson_id, revision) if marker_raw is not None else None
+    if marker is not None:
+        if state_raw is None:
+            raise LessonInputError("sync state is missing after migration")
+        if (legacy_raw is not None
+                and hashlib.sha256(legacy_raw).hexdigest() != marker["legacy_sha256"]):
+            raise LessonInputError("legacy sync state conflicts with its migrated revision")
+        return _parse_state(state_raw, lesson_id, revision)
+    if state_raw is not None:
+        if legacy_raw is not None:
+            if state_raw != legacy_raw:
+                raise LessonInputError("legacy and project sync states conflict")
+            _write_legacy_marker(ctx, lesson_id, revision, legacy_raw)
+        return _parse_state(state_raw, lesson_id, revision)
+    if legacy_raw is None:
+        return None
+    state = _parse_state(legacy_raw, lesson_id, revision)
+    _write_project_artifact(ctx, relative, legacy_raw)
+    if _read_project_artifact(ctx, relative) != legacy_raw:
+        raise LessonInputError("migrated sync state readback differs")
+    current_legacy = _legacy_state_bytes(root, lesson_id, revision, legacy_locked=legacy_locked)
+    if current_legacy != legacy_raw:
+        raise LessonInputError("legacy sync state changed during migration")
+    _write_legacy_marker(ctx, lesson_id, revision, legacy_raw)
+    return state
+
+
 def _write_state(root, state):
-    path = _state_path(root, state["lesson_id"], state["revision"], create=True)
+    ctx = _artifact_context(root)
+    relative = _state_relative(state["lesson_id"], state["revision"])
+    marker_relative = _legacy_marker_relative(state["lesson_id"], state["revision"])
+    marker = _read_project_artifact(ctx, marker_relative)
+    existing = _read_project_artifact(ctx, relative)
+    if marker is not None and existing is None:
+        raise LessonInputError("sync state is missing after migration")
     text = json.dumps(state, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
-    _atomic_write(path, text, root)
+    _write_project_artifact(ctx, relative, text)
 
 
 def _new_state(lesson_id, revision, writer_id, record_id=None):
@@ -454,7 +638,7 @@ def _can_replace_state(state, assignment):
                   assignment.get("tracker_record_id") is None)))
 
 
-def _upsert_lesson(existing, assignment, lesson_id, revision, line, root):
+def _upsert_lesson(existing, assignment, lesson_id, revision, line, root, *, legacy_locked=False):
     role = assignment["role"]
     if existing is None or not existing.strip():
         prefix = f"# Уроки роли: {role}\n"
@@ -480,7 +664,7 @@ def _upsert_lesson(existing, assignment, lesson_id, revision, line, root):
             raise LessonInputError("same lesson revision has conflicting content")
         if revision != old_revision + 1:
             raise LessonInputError("lesson revision is not the next revision")
-        old_state = _read_state(root, old_id, old_revision)
+        old_state = _read_state(root, old_id, old_revision, legacy_locked=legacy_locked)
         if not _can_replace_state(old_state, assignment):
             raise LessonInputError("previous revision cannot be replaced")
         for link in old_links:
@@ -501,7 +685,7 @@ def _upsert_lesson(existing, assignment, lesson_id, revision, line, root):
             parsed = [_entry_records(item)[1] for item in pair]
             compact = []
             for old_id, old_revision, old_line in (record for item in parsed for record in item):
-                state = _read_state(root, old_id, old_revision)
+                state = _read_state(root, old_id, old_revision, legacy_locked=legacy_locked)
                 if not _can_replace_state(state, assignment):
                     break
                 compact.append(old_line)
@@ -605,7 +789,92 @@ def _project_call(binding, action, path, body=None):
     return cux_project_cli.execute(request)
 
 
+def _checked_sync_state(root, assignment, lesson_id, revision, record_id, *, legacy_locked):
+    state = _read_state(root, lesson_id, revision, legacy_locked=legacy_locked)
+    if state is None:
+        raise LessonInputError("sync state is missing")
+    if state["writer_id"] != assignment["writer_id"]:
+        raise LessonInputError("sync state belongs to a different assigned writer")
+    if "write_intent" in state:
+        raise LessonInputError("local lesson write requires recovery")
+    if state["record_id"] not in (None, record_id):
+        raise LessonInputError("sync state targets a different assigned record")
+    return state
+
+
+def _current_sync_result(state, lesson_id, revision):
+    if state["delivery"] == "synced":
+        return {"status": "duplicate", "lesson_id": lesson_id, "revision": revision}
+    if state["delivery"] == "conflict":
+        return {"status": "conflict", "reason": "remote_revision_or_content_differs"}
+    if state["attempted"]:
+        return {"status": "reconcile_required", "reason": "prior_post_absent_after_get"}
+    return {"status": "reconcile_required", "reason": "sync_state_changed_during_request"}
+
+
+def _claim_sync(root, assignment, lesson_id, revision, record_id, expected, line,
+                *, allow_retry=False):
+    with _writer_lock(root, lesson_id, revision) as legacy_locked:
+        docs = _read_assigned(root, assignment, include_lesson=True, include_zone=False)
+        current_doc = docs["lesson"]["text"]
+        current_line = None if current_doc is None else _entry_for(current_doc, lesson_id, revision)
+        if current_line != line:
+            return None, {"status": "local_waiting", "reason": "lesson_changed_during_sync"}
+        state = _checked_sync_state(
+            root, assignment, lesson_id, revision, record_id, legacy_locked=legacy_locked
+        )
+        if state != expected:
+            return None, _current_sync_result(state, lesson_id, revision)
+        if state["attempted"] and not allow_retry:
+            return None, {"status": "reconcile_required", "reason": "prior_post_absent_after_get"}
+        state["record_id"] = record_id
+        state["attempted"] = True
+        state["delivery"] = "attempted"
+        _write_state(root, state)
+        return state, None
+
+
+def _finish_sync(root, assignment, lesson_id, revision, record_id, expected, line,
+                 delivery, status, reason=None):
+    with _writer_lock(root, lesson_id, revision) as legacy_locked:
+        docs = _read_assigned(root, assignment, include_lesson=True, include_zone=False)
+        current_doc = docs["lesson"]["text"]
+        current_line = None if current_doc is None else _entry_for(current_doc, lesson_id, revision)
+        if current_line != line:
+            return {"status": "local_waiting", "reason": "lesson_changed_during_sync"}
+        state = _checked_sync_state(
+            root, assignment, lesson_id, revision, record_id, legacy_locked=legacy_locked
+        )
+        if state != expected:
+            return _current_sync_result(state, lesson_id, revision)
+        state["record_id"] = record_id
+        state["delivery"] = delivery
+        _write_state(root, state)
+    result = {"status": status, "lesson_id": lesson_id, "revision": revision}
+    if reason is not None:
+        result["reason"] = reason
+    return result
+
+
 def _sync(document, root, assignment):
+    lesson_id = document.get("lesson_id")
+    revision = document.get("revision")
+    if (type(lesson_id) is not str or not LESSON_ID.fullmatch(lesson_id)
+            or type(revision) is not int or revision < 1):
+        return _sync_locked(document, root, assignment)
+    ctx = _artifact_context(root)
+    try:
+        with project_artifacts.project_lock(
+                ctx, f"tasks/lessons/sync/{lesson_id}-r{revision}", blocking=False):
+            return _sync_locked(document, root, assignment)
+    except project_artifacts.ProjectArtifactLockBusy:
+        raise LessonWriterBusy("another sync for this lesson revision is active") from None
+    except (project_artifacts.ProjectArtifactOwnerError,
+            project_artifacts.ProjectArtifactPathError, OSError):
+        raise LessonInputError("project lesson sync lock is unavailable") from None
+
+
+def _sync_locked(document, root, assignment):
     optional = {"contract", "record_id", "binding", "retry_after_get"}
     if set(document) - {"action", "root", "assignment", "lesson_id", "revision"} - optional:
         raise LessonInputError("invalid sync request")
@@ -623,6 +892,9 @@ def _sync(document, root, assignment):
     binding = document.get("binding")
     if type(contract_slug) is not str or not SLUG.fullmatch(contract_slug) or type(binding) is not dict:
         return {"status": "local_waiting", "reason": "confirmed_sync_contract_or_binding_unavailable"}
+    retry = document.get("retry_after_get", False)
+    if type(retry) is not bool:
+        raise LessonInputError("invalid retry option")
     if not _exact_keys(binding, ("identity", "direction", "kind"),
                        ("predecessor", "operation", "roles")):
         raise LessonInputError("invalid existing project binding")
@@ -631,31 +903,24 @@ def _sync(document, root, assignment):
         raise LessonInputError("invalid existing project binding")
     if contract_slug not in assignment["contracts"]:
         return {"status": "local_waiting", "reason": "sync_contract_not_assigned"}
-    docs = _read_assigned(root, assignment, include_lesson=True, include_zone=True,
-                          contracts=(contract_slug,))
-    lesson_doc = docs["lesson"]["text"]
-    if lesson_doc is None:
-        return {"status": "local_waiting", "reason": "lesson_not_on_disk"}
-    line = _entry_for(lesson_doc, lesson_id, revision)
-    if line is None:
-        raise LessonInputError("assigned lesson revision is not on disk")
-    contract = _validate_contract(root, assignment, contract_slug, identity["profile"])
-    if contract is None:
-        return {"status": "local_waiting", "reason": "confirmed_sync_contract_or_profile_unavailable"}
-    state = _read_state(root, lesson_id, revision)
-    if state is None:
-        raise LessonInputError("sync state is missing")
-    if state["writer_id"] != assignment["writer_id"]:
-        raise LessonInputError("sync state belongs to a different assigned writer")
-    if "write_intent" in state:
-        raise LessonInputError("local lesson write requires recovery")
-    if state["record_id"] not in (None, record_id):
-        raise LessonInputError("sync state targets a different assigned record")
-    if state["delivery"] == "synced":
-        return {"status": "duplicate", "lesson_id": lesson_id, "revision": revision}
-    state["record_id"] = record_id
-    if state["delivery"] == "local_only":
-        state["delivery"] = "local_pending"
+    with _writer_lock(root, lesson_id, revision) as legacy_locked:
+        docs = _read_assigned(root, assignment, include_lesson=True, include_zone=True,
+                              contracts=(contract_slug,))
+        lesson_doc = docs["lesson"]["text"]
+        if lesson_doc is None:
+            return {"status": "local_waiting", "reason": "lesson_not_on_disk"}
+        line = _entry_for(lesson_doc, lesson_id, revision)
+        if line is None:
+            raise LessonInputError("assigned lesson revision is not on disk")
+        contract = _validate_contract(root, assignment, contract_slug, identity["profile"])
+        if contract is None:
+            return {"status": "local_waiting", "reason": "confirmed_sync_contract_or_profile_unavailable"}
+        state = _checked_sync_state(
+            root, assignment, lesson_id, revision, record_id, legacy_locked=legacy_locked
+        )
+        if state["delivery"] == "synced":
+            return {"status": "duplicate", "lesson_id": lesson_id, "revision": revision}
+        snapshot = dict(state)
     marker = _comment_marker(lesson_id, revision)
     body = marker + " " + line
     path = f"/api/records/{record_id}"
@@ -663,72 +928,60 @@ def _sync(document, root, assignment):
     try:
         remote = _project_call(binding, "get", path)
     except (own.OwnProjectError, OSError, ValueError, TypeError, KeyError):
-        state["delivery"] = "local_pending"
-        _write_state(root, state)
-        return {"status": "local_waiting", "reason": "assigned_get_unavailable"}
+        if snapshot["delivery"] == "conflict":
+            return {"status": "conflict", "reason": "remote_revision_or_content_differs"}
+        if snapshot["attempted"]:
+            return {"status": "reconcile_required", "reason": "prior_post_absent_after_get"}
+        return _finish_sync(root, assignment, lesson_id, revision, record_id, snapshot, line,
+                            "local_pending", "local_waiting", "assigned_get_unavailable")
     found, previous_revision = _remote_matches(remote, record_id, contract, lesson_id, revision, body)
     if found == "conflict":
-        state["delivery"] = "conflict"
-        _write_state(root, state)
-        return {"status": "conflict", "reason": "remote_revision_or_content_differs"}
+        return _finish_sync(root, assignment, lesson_id, revision, record_id, snapshot, line,
+                            "conflict", "conflict", "remote_revision_or_content_differs")
     if found == "duplicate":
-        state["delivery"] = "synced"
-        _write_state(root, state)
-        return {"status": "duplicate", "lesson_id": lesson_id, "revision": revision}
-    retry = document.get("retry_after_get", False)
-    if type(retry) is not bool:
-        raise LessonInputError("invalid retry option")
-    if state["attempted"] and not retry:
-        _write_state(root, state)
+        return _finish_sync(root, assignment, lesson_id, revision, record_id, snapshot, line,
+                            "synced", "duplicate")
+    if snapshot["delivery"] == "conflict":
+        return {"status": "conflict", "reason": "remote_revision_or_content_differs"}
+    if snapshot["attempted"] and not retry:
         return {"status": "reconcile_required", "reason": "prior_post_absent_after_get"}
     if previous_revision is not None and previous_revision >= revision:
-        state["delivery"] = "conflict"
-        _write_state(root, state)
-        return {"status": "conflict", "reason": "remote_revision_or_content_differs"}
+        return _finish_sync(root, assignment, lesson_id, revision, record_id, snapshot, line,
+                            "conflict", "conflict", "remote_revision_or_content_differs")
     if identity["profile"] != contract["profile"] or identity["profile"] == "reader":
         return {"status": "local_waiting", "reason": "assigned_profile_cannot_write_comments"}
-    state["attempted"] = True
-    state["delivery"] = "attempted"
-    _write_state(root, state)
+    claimed, stale = _claim_sync(
+        root, assignment, lesson_id, revision, record_id, snapshot, line,
+        allow_retry=retry,
+    )
+    if stale is not None:
+        return stale
+    post_error = None
     try:
         _project_call(binding, "post", comment_path, {contract["comment_field"]: body})
     except own.WriteUncertain:
-        try:
-            readback = _project_call(binding, "get", path)
-            found, _ = _remote_matches(readback, record_id, contract, lesson_id, revision, body)
-        except (own.OwnProjectError, OSError, ValueError, TypeError, KeyError, LessonInputError):
-            found = "absent"
-        if found == "duplicate":
-            state["delivery"] = "synced"
-            _write_state(root, state)
-            return {"status": "synced", "lesson_id": lesson_id, "revision": revision}
-        if found == "conflict":
-            state["delivery"] = "conflict"
-            _write_state(root, state)
-            return {"status": "conflict", "reason": "post_readback_differs"}
-        state["delivery"] = "attempted"
-        _write_state(root, state)
-        return {"status": "reconcile_required", "reason": "post_outcome_uncertain"}
+        post_error = "uncertain"
     except (own.OwnProjectError, OSError, ValueError, TypeError, KeyError):
-        state["delivery"] = "attempted"
-        _write_state(root, state)
-        return {"status": "local_waiting", "reason": "assigned_comment_write_unavailable"}
+        post_error = "unavailable"
+    readback_available = True
     try:
         readback = _project_call(binding, "get", path)
         found, _ = _remote_matches(readback, record_id, contract, lesson_id, revision, body)
     except (own.OwnProjectError, OSError, ValueError, TypeError, KeyError, LessonInputError):
         found = "absent"
+        readback_available = False
     if found == "duplicate":
-        state["delivery"] = "synced"
-        _write_state(root, state)
-        return {"status": "synced", "lesson_id": lesson_id, "revision": revision}
+        return _finish_sync(root, assignment, lesson_id, revision, record_id, claimed, line,
+                            "synced", "synced")
     if found == "conflict":
-        state["delivery"] = "conflict"
-        _write_state(root, state)
-        return {"status": "conflict", "reason": "post_readback_differs"}
-    state["delivery"] = "attempted"
-    _write_state(root, state)
-    return {"status": "reconcile_required", "reason": "post_readback_did_not_confirm"}
+        return _finish_sync(root, assignment, lesson_id, revision, record_id, claimed, line,
+                            "conflict", "conflict", "post_readback_differs")
+    if post_error == "unavailable" and readback_available:
+        return _finish_sync(root, assignment, lesson_id, revision, record_id, claimed, line,
+                            "attempted", "local_waiting", "assigned_comment_write_unavailable")
+    reason = "post_outcome_uncertain" if post_error == "uncertain" else "post_readback_did_not_confirm"
+    return _finish_sync(root, assignment, lesson_id, revision, record_id, claimed, line,
+                        "attempted", "reconcile_required", reason)
 
 
 def execute(document):
@@ -743,12 +996,15 @@ def execute(document):
         if set(document) != {"action", "root", "assignment", "lesson"}:
             raise LessonInputError("invalid write request")
         try:
-            with _writer_lock(root):
-                lesson_id, revision, line = _lesson_record(document["lesson"])
+            lesson_id, revision, line = _lesson_record(document["lesson"])
+            with _writer_lock(root, lesson_id, revision) as legacy_locked:
                 path = _document_path(root, "lessons", assignment["role"])
                 existing = _read_text(path)
-                updated, status = _upsert_lesson(existing, assignment, lesson_id, revision, line, root)
-                state = _read_state(root, lesson_id, revision)
+                updated, status = _upsert_lesson(
+                    existing, assignment, lesson_id, revision, line, root,
+                    legacy_locked=legacy_locked,
+                )
+                state = _read_state(root, lesson_id, revision, legacy_locked=legacy_locked)
                 if status == "duplicate" and state is None:
                     raise LessonInputError("sync state is missing")
                 if state is not None and state["writer_id"] != assignment["writer_id"]:
@@ -780,8 +1036,7 @@ def execute(document):
             return {"status": "writer_busy"}
     if action == "sync":
         try:
-            with _writer_lock(root):
-                return _sync(document, root, assignment)
+            return _sync(document, root, assignment)
         except LessonWriterBusy:
             return {"status": "writer_busy"}
     raise LessonInputError("unknown action")

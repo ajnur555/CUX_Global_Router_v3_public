@@ -51,7 +51,7 @@ def _device_grant_receipt_revisions(receipt):
     return entries
 
 
-def remember_device_grant_receipt(receipt, path, stage):
+def remember_device_grant_receipt(receipt, raw, stage):
     """Keep the exact pre-write receipt fingerprint tied to its device-grant stage."""
     if receipt.get("state") != "created":
         raise ValueError("device-grant receipt revision requires a created operation")
@@ -68,7 +68,7 @@ def remember_device_grant_receipt(receipt, path, stage):
                 or entries[0]["stage_handoff_sha256"] != stage["stage_handoff_sha256"]):
             raise ValueError("device-grant stage changed after its receipt was bound")
         return entries
-    fingerprint = hashlib.sha256(path.read_bytes()).hexdigest()
+    fingerprint = hashlib.sha256(raw).hexdigest()
     return [*entries, dict(_identity(receipt), fingerprint=fingerprint,
                            handoff_sha256=receipt["handoff_sha256"],
                            stage_digest=stage["stage_digest"],
@@ -104,9 +104,9 @@ def same_device_grant_stage_transition(previous, current):
         return False
 
 
-def receipt_revision(receipt, path, fingerprint, digest):
+def receipt_revision(receipt, raw, fingerprint, digest):
     entries = _receipt_revisions(receipt)
-    if fingerprint == hashlib.sha256(path.read_bytes()).hexdigest() and digest == receipt.get("handoff_sha256"):
+    if fingerprint == hashlib.sha256(raw).hexdigest() and digest == receipt.get("handoff_sha256"):
         return True
     return (any(entry["fingerprint"] == fingerprint and entry["handoff_sha256"] == digest
                 for entry in entries)
@@ -114,8 +114,8 @@ def receipt_revision(receipt, path, fingerprint, digest):
                    for entry in _device_grant_receipt_revisions(receipt)))
 
 
-def known_fingerprint(receipt, path, fingerprint):
-    return (fingerprint == hashlib.sha256(path.read_bytes()).hexdigest()
+def known_fingerprint(receipt, raw, fingerprint):
+    return (fingerprint == hashlib.sha256(raw).hexdigest()
             or any(entry["fingerprint"] == fingerprint for entry in _receipt_revisions(receipt))
             or any(entry["fingerprint"] == fingerprint for entry in _device_grant_receipt_revisions(receipt)))
 
@@ -191,14 +191,7 @@ def require_staged_source(core, context, binding):
 
 
 def load_checkpoint(core, source, *, r2_device_journal=False):
-    handoff = core.handoff
-    root = handoff._safe_root(handoff._test_root(None, source, create=False), create=False)
-    receipt_path, checkpoint_path = root / "CREATION-RECEIPT.json", root / "HANDOFF.md"
-    for path in (receipt_path, checkpoint_path):
-        handoff._assert_under_root(path, root, path.name)
-        core._guard_path(path)
-    receipt = handoff._read_receipt(receipt_path)
-    content = handoff._validate_checkpoint(checkpoint_path, receipt, source)
+    root, receipt, content = core.routine_store.checkpoint(source)
     if r2_device_journal is True:
         release = receipt.get("ownership_release")
         acceptance = receipt.get("successor_acceptance")

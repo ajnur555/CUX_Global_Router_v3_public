@@ -15,7 +15,7 @@ if sys.flags.isolated:
     if _tools_dir not in sys.path:
         sys.path.insert(0, _tools_dir)
 
-from cux_routine_evidence_legacy import materialize_legacy_binding
+from cux_routine_evidence_legacy import materialize_legacy_binding, source_secret
 
 
 def source_mode(purpose, require_legacy_binding, *, core):
@@ -43,11 +43,29 @@ def legacy_path(value, *, core):
     return path
 
 
-def parse_legacy_binding(clear, identity, requested_path, *, core):
-    """Validate the platform-independent v1 binding before opening its target."""
+def _legacy_source_context(value, identity, *, core):
+    fields = {"source_kind", "appointment_id", "workspace_id", "assignment_sha256", "profile"}
+    if type(value) is not dict or set(value) != fields:
+        raise core.RoutineError("legacy source assignment evidence mismatch")
+    expected_profiles = {"designer-dcs1-v1": "designer", "mcp-v1.3-securestring": "author"}
+    if (value["source_kind"] not in expected_profiles
+            or value["profile"] != expected_profiles[value["source_kind"]]
+            or value["profile"] != identity.profile
+            or type(value["appointment_id"]) is not str or not value["appointment_id"]
+            or value["appointment_id"] != value["appointment_id"].strip()
+            or type(value["workspace_id"]) is not str or not value["workspace_id"]
+            or value["workspace_id"] != value["workspace_id"].strip()
+            or not core._hex_id(value["assignment_sha256"], 64)):
+        raise core.RoutineError("legacy source assignment evidence mismatch")
+    return value
+
+
+def parse_legacy_binding_context(clear, identity, requested_path, *, core):
+    """Validate the exact owner binding before opening its one historical source."""
     record = json.loads(clear, object_pairs_hook=core._unique_fields)
     expected = asdict(identity)
-    if (type(record) is not dict or set(record) != {"version", "identity", "path", "sha256"}
+    base = {"version", "identity", "path", "sha256"}
+    if (type(record) is not dict or set(record) not in (base, base | {"legacy_source"})
             or type(record["version"]) is not int or record["version"] != 1
             or type(record["identity"]) is not dict or record["identity"] != expected
             or core._document_hash(record["identity"]) != core._document_hash(expected)
@@ -57,7 +75,14 @@ def parse_legacy_binding(clear, identity, requested_path, *, core):
     if ((requested_path is not None and os.path.normcase(os.path.normpath(str(requested_path))) !=
              os.path.normcase(os.path.normpath(str(path))))):
         raise core.RoutineError("legacy source path mismatch")
-    return path, record["sha256"]
+    legacy_source = (_legacy_source_context(record["legacy_source"], identity, core=core)
+                     if "legacy_source" in record else None)
+    return path, record["sha256"], legacy_source
+
+
+def parse_legacy_binding(clear, identity, requested_path, *, core):
+    path, digest, _ = parse_legacy_binding_context(clear, identity, requested_path, core=core)
+    return path, digest
 
 
 def read_legacy_windows(identity, requested_path, *, core):
@@ -65,18 +90,52 @@ def read_legacy_windows(identity, requested_path, *, core):
     core._uuid(identity.thread_id)
     if core.handoff._current_thread_id() != identity.thread_id:
         raise core.RoutineError("actual source thread required")
-    root = Path(core.windows_dpapi.local_appdata(error=core.RoutineError))
-    binding_path = root / "CUX" / "RoutineCredentials" / identity.thread_id / (
-        "legacy-" + identity.profile + "-binding.dpapi")
-    core._guard_path(binding_path)
-    protected = core.windows_dpapi.read_file(binding_path, limit=16384, error=core.RoutineError)
-    path, digest = parse_legacy_binding(core._dpapi(protected, protect=False), identity,
-                                        requested_path, core=core)
+    binding_path = core.project_storage.credential_path(identity.thread_id,
+        "legacy-" + identity.profile + "-binding.dpapi", identity=identity, error=core.RoutineError)
+    protected = core.project_storage.binding_bytes(identity, binding_path)
+    if not protected:
+        raise core.RoutineError("legacy binding is missing")
+    path, digest, legacy_source = parse_legacy_binding_context(
+        core._dpapi(protected, protect=False), identity, requested_path, core=core)
     core._guard_path(path)
     data = core.windows_dpapi.read_file(path, limit=4096, error=core.RoutineError)
     if hashlib.sha256(data).hexdigest() != digest:
         raise core.RoutineError("legacy source protected bytes changed")
-    return core._dpapi(data, protect=False)
+    return source_secret(data, identity, legacy_source, core=core)
+
+
+def legacy_source_context(slot, assignment, *, core):
+    """Rebind historical source metadata to the current complete A-0028 assignment."""
+    if type(slot) is not core.ProtectedStorage or slot._purpose != "source":
+        return None
+    if core.sys.platform != "win32":
+        return None
+    identity = slot._identity
+    if core.handoff._current_thread_id() != identity.thread_id:
+        raise core.RoutineError("actual legacy source owner required")
+    binding_path = core.project_storage.credential_path(
+        identity.thread_id, "legacy-" + identity.profile + "-binding.dpapi",
+        identity=identity, error=core.RoutineError)
+    protected = core.project_storage.binding_bytes(identity, binding_path)
+    if not protected:
+        if slot._require_legacy_binding:
+            raise core.RoutineError("legacy binding is missing")
+        return None
+    clear = core._dpapi(protected, protect=False)
+    _, _, legacy_source = parse_legacy_binding_context(clear, identity, slot._path, core=core)
+    if legacy_source is None:
+        return None
+    current = core.grant_flow._assignment(assignment)
+    wire = core.grant_flow.wire
+    if (legacy_source["assignment_sha256"] != core._document_hash(current)
+            or any(not wire._same(current[key], getattr(identity, key)) for key in wire._B)):
+        raise core.RoutineError("historical source assignment changed")
+    if (len(current["bindings"]) != 1 or current["bindings"][0]["profile"] != identity.profile
+            or current["bindings"][0]["token_id"] != identity.token_id
+            or tuple(current["bindings"][0]["scope"]) != tuple(sorted(core._NAMED_SCOPES[identity.profile]))
+            or len(current["bindings"][0]["scope"]) != 16):
+        raise core.RoutineError("complete historical source assignment is required")
+    return legacy_source
 
 
 def read_linux_source(slot, *, core):
@@ -115,6 +174,7 @@ def primary_pregrant_path(binding, core):
     if not isinstance(binding, core.PrimaryPreGrantBinding):
         raise core.RoutineError("primary pre-grant binding required")
     core._storage_account(binding, "primary-pregrant")
+    core.project_storage.context(binding, error=core.RoutineError)
     if core.sys.platform == "darwin":
         return None
     anchor = core._recipient_path(binding.thread_id, binding.thread_id)
@@ -127,25 +187,17 @@ def primary_paths(identity, core):
     if not core._hex_id(identity.token_id):
         raise core.RoutineError("primary token id is invalid")
     name = "primary-" + identity.token_id
+    proof = core.project_storage.record_path(identity, name + "-verified.json", error=core.RoutineError)
     if core.sys.platform == "darwin":
-        import cux_macos_fs as mac
-        proof = mac.root("tasks", create=False) / (name + "-verified.json")
-        mac.child("tasks", proof, file=True)
         return None, proof
     anchor = core._recipient_path(identity.thread_id, str(uuid.UUID(identity.token_id)))
     suffix = ".json" if core.sys.platform.startswith("linux") else ".dpapi"
-    return anchor.with_name(name + suffix), anchor.with_name(name + "-verified.json")
+    return anchor.with_name(name + suffix), proof
 
 
 def read_primary_record(path, core):
     try:
-        if core.sys.platform.startswith("linux"):
-            data = core.linux_credentials.read(path)
-        elif core.sys.platform == "darwin":
-            import cux_macos_fs as mac
-            data = mac.read_file("tasks", path, 4096)
-        else:
-            return core._read_record(path)
+        data = core.project_storage.read_record(path, error=core.RoutineError)
         if len(data) <= 4096:
             record = json.loads(data, object_pairs_hook=core._unique_fields)
             if type(record) is dict:
@@ -171,10 +223,11 @@ def accepted_primary(identity, core):
 
 
 def accepted_named(identity, direction, predecessor, operation, core):
+    core.project_storage.context(identity, error=core.RoutineError)
     predecessor, operation = core._uuid(predecessor), core._uuid(operation)
     if core.handoff._current_thread_id() != identity.thread_id or predecessor == identity.thread_id:
         raise core.RoutineError("actual successor required")
-    root = core.handoff._safe_root(core.handoff._test_root(None, predecessor, create=False), create=False)
+    root, receipt = core.creation.load_checkpoint(core, predecessor, r2_device_journal=True)
     path = root / ("APP4-" + operation + "-verified.json")
     proof = core._read_record(path)
     base = {"operation_id", "thread_id", "grant_id", "request_id", "issuer_receipt_sha256",
@@ -192,9 +245,6 @@ def accepted_named(identity, direction, predecessor, operation, core):
             or any(not core._hex_id(proof[k], 64) for k in
                    ("issuer_receipt_sha256", "creation_receipt_sha256", "staged_sha256", "previous_sha256"))):
         raise core.RoutineError("confirmed named evidence does not match the assignment")
-    receipt_path = root / "CREATION-RECEIPT.json"
-    core._guard_path(receipt_path)
-    receipt = core.handoff._read_receipt(receipt_path)
     if (receipt.get("source_thread_id") != predecessor or receipt.get("operation_id") != operation
             or receipt.get("canonical_direction") != direction or receipt.get("project_id") != identity.native_project_id
             or receipt.get("successor_thread_id") != identity.thread_id or receipt.get("project_connection") != "connected"):
@@ -206,7 +256,7 @@ def accepted_named(identity, direction, predecessor, operation, core):
         raise core.RoutineError("named CUX ownership is not accepted")
     intent = {k: proof[k] for k in base}
     bound_path = path.with_name("APP4-" + operation + "-bound.json")
-    prepared = core._guard_path(bound_path, missing=True)
+    prepared = core.routine_store.exists(bound_path)
     purpose = "named-bound" if prepared else "recipient"
     if prepared:
         expected = dict(intent, assignment_sha256=core._document_hash(asdict(identity)))
@@ -220,6 +270,7 @@ def accepted_named(identity, direction, predecessor, operation, core):
 
 def resolve_source(identity, direction, *, kind, predecessor=None, operation=None, legacy_path=None, core):
     """Return the precise protected slot, its verifier (if recorded), and local proof."""
+    core.project_storage.context(identity, error=core.RoutineError)
     if kind == "legacy" and predecessor is None and operation is None:
         return core.ProtectedStorage(identity, "source", path=legacy_path), None, None
     if legacy_path is not None:
@@ -360,7 +411,8 @@ def check_r2_device_journal(identity, assignment, binding, slot, secret, operati
     """Bind a newly registered or rotated key slot to its exact confirmed journal entry."""
     operation = core._uuid(operation)
     owner = {key: assignment[key] for key in wire._B}
-    raw = core.grant_flow.DeviceJournal(core, owner, operation).load("confirmed")
+    journal = core.grant_flow.DeviceJournal(core, owner, operation)
+    raw = journal.load("confirmed")
     if type(raw) is not bytes:
         raise core.RoutineError("confirmed device-grant journal entry is required")
     try:
@@ -393,9 +445,8 @@ def check_r2_device_journal(identity, assignment, binding, slot, secret, operati
     source_owner = dict(project_id=assignment["project_id"], direction_id=assignment["direction_id"],
                         device_id=identity.previous.source_host, native_project_id=assignment["native_project_id"],
                         thread_id=predecessor, principal_user_id=assignment["principal_user_id"])
-    origin = core.grant_flow.DeviceJournal(core, source_owner, operation)
-    stage = origin.load("T")
-    source_raw = origin.load("source")
+    stage = journal.load("T")
+    source_raw = journal.load("source")
     if type(stage) is not bytes or type(source_raw) is not bytes:
         raise core.RoutineError("confirmed rotation source journal is missing")
     try:
@@ -415,7 +466,7 @@ def check_r2_device_journal(identity, assignment, binding, slot, secret, operati
         raise core.RoutineError("confirmed rotation differs from the independent assignment")
     matches = [item for item in confirmed["bindings"] if item["token_id"] == identity.token_id]
     staged = wire._saved(stage, wire.stage_bytes)
-    _, receipt = core.creation.load_checkpoint(core, predecessor, r2_device_journal=True)
+    root, receipt = core.creation.load_checkpoint(core, predecessor, r2_device_journal=True)
     try:
         core.creation.validate_created(receipt, predecessor, identity.thread_id)
         stage_binding = receipt["device_grant_rotation"]
@@ -433,6 +484,17 @@ def check_r2_device_journal(identity, assignment, binding, slot, secret, operati
             raise core.RoutineError("confirmed rotation creation or stage binding mismatch")
     except (KeyError, TypeError, ValueError):
         raise core.RoutineError("confirmed rotation creation or stage evidence is invalid") from None
+    context = core.LocalContext(root, "successor", identity.thread_id, receipt, identity.created_epoch)
+    proof = dict(device_id=source["device_id"], native_project_id=receipt["project_id"],
+                 operation_id=operation, source_sha256=core._document_hash(source),
+                 source_thread_id=predecessor, stage_digest=wire.request_digest(stage),
+                 stage_handoff_sha256=staged["handoff_sha256"],
+                 stage_sha256=hashlib.sha256(stage).hexdigest(), successor_thread_id=identity.thread_id)
+    stage_proof = core._read_record(core.routine_store.grant_record_path(context, "stage"))
+    confirmed_proof = core._read_record(core.routine_store.grant_record_path(context, "confirmed"))
+    expected_confirmed = dict(proof, confirmed_sha256=core.grant_flow.Rotation._confirmed_digest(confirmed))
+    if not wire._same(stage_proof, proof) or not wire._same(confirmed_proof, expected_confirmed):
+        raise core.RoutineError("confirmed rotation proofs are missing or changed")
     staged_keys = [item for item in staged["bindings"]
                    if len(matches) == 1 and item["source_token_id"] == matches[0]["source_token_id"]]
     if (len(matches) != 1 or label != "key:" + matches[0]["source_token_id"]
@@ -512,6 +574,22 @@ def compare_r2_project_context(response, identity, assignment, binding, *, core)
         raise core.RoutineError("R2 assignment conditions are invalid")
 
 
+def check_registration_operator(identity, binding, *, core):
+    """Require independent evidence of the designated operator before target access."""
+    try:
+        import cux_artifacts_binding as project_binding
+        ctx = project_binding.resolve_project_context()
+        expected = project_binding.registration_operator_for(ctx)
+        if (not isinstance(identity, core.AssignmentIdentity)
+                or identity.thread_id != ctx.thread_id
+                or identity.native_project_id != ctx.project_id
+                or identity.device_id != ctx.device_id
+                or (identity.project_id, identity.direction_id) != expected):
+            raise ValueError("registration operator does not match confirmed context")
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        raise core.RoutineError("designated registration operator is unavailable or mismatched") from exc
+
+
 def check_r2_route(identity, binding, method, path, *, has_query, workspace, core):
     """Apply the one binding's effective right and restrictions before the route call."""
     if workspace is not None:
@@ -527,6 +605,15 @@ def check_r2_route(identity, binding, method, path, *, has_query, workspace, cor
     if limits["conditions"]:
         raise core.RoutineError("R2 assignment has conditions outside the project-context route")
     profile = identity.profile
+    if path == "/api/project/workspace-registrations" or path.startswith("/api/project/workspace-registrations/"):
+        required = "own_workflow.write" if method == "POST" else "records.read"
+        if (profile != "author" or set(binding["scope"]) != set(core._NAMED_SCOPES["author"])
+                or workspace is not None or has_query
+                or method not in ("GET", "POST")
+                or required not in set(binding["scope"]) - set(limits["deny"])):
+            raise core.RoutineError("registration requires the operator's own author binding")
+        check_registration_operator(identity, binding, core=core)
+        return
     if method == "GET":
         permission = "records.read"
         if path.startswith("/api/attachments/") or "/attachments/" in path:
@@ -606,7 +693,7 @@ def recipient_marker(context, identity, *, create=False, core):
                     identity_sha256=core._document_hash(asdict(replace(identity, token_id=None))))
     if create:
         core._write_record(path, expected, idempotent=True)
-    if not core._guard_path(path, missing=True):
+    if not core.routine_store.exists(path):
         return False
     if core._read_record(path) != expected:
         raise core.RoutineError("Routine pre-stage marker mismatch")
@@ -635,7 +722,7 @@ def pin_recipient(context, binding, identity, response, predecessor_token_id, *,
 def check_recipient_pin(root, binding, identity, *, r4, core):
     marker = _marker_path(root, binding["operation_id"])
     pin = _pin_path(root, binding["operation_id"])
-    marked = core._guard_path(marker, missing=True)
+    marked = core.routine_store.exists(marker)
     if r4 != marked:
         raise core.RoutineError("Routine pre-stage marker is missing or unexpected")
     if marked:
@@ -643,7 +730,7 @@ def check_recipient_pin(root, binding, identity, *, r4, core):
                         identity_sha256=core._document_hash(asdict(replace(identity, token_id=None))))
         if core._read_record(marker) != expected:
             raise core.RoutineError("Routine pre-stage marker mismatch")
-    if not r4 and not core._guard_path(pin, missing=True):
+    if not r4 and not core.routine_store.exists(pin):
         return
     record = core._read_record(pin)
     if (set(record) != {"actor", "operation_id", "binding_sha256", "identity", "predecessor_token_id"}

@@ -37,6 +37,10 @@ if sys.flags.isolated:
 
 from cux_artifacts import ArtifactPathError, validate_artifact_path
 from cux_rotation import inspect_rotation
+from cux_runner_storage import (RunnerStorage, RunnerStorageError, runner_run_dir, read_runner_cache, open_runner_logs,
+                                validate_runner_storage_paths as _validate_runner_storage_paths,
+                                write_runner_artifact)
+from cux_runner_request import RequestFileError, load_request_file
 
 MAX_WAIT_SECONDS = 60
 DEFAULT_OUTPUT_CHARS = 8000
@@ -46,6 +50,21 @@ _CACHE_VERSION = 3
 
 class RequestError(ValueError):
     pass
+
+
+def validate_runner_storage_paths(request: dict[str, Any]) -> RunnerStorage:
+    if not isinstance(request, dict):
+        try:
+            return _validate_runner_storage_paths(request, cache_requested=False)
+        except RunnerStorageError as exc:
+            raise RequestError(str(exc)) from exc
+    try:
+        cache_requested = reuse_requested(request)
+        if request.get("role") in ("publisher", "capability") and request.get("reuse") is True:
+            raise RequestError("publisher and capability role execution cannot be reused")
+        return _validate_runner_storage_paths(request, cache_requested=cache_requested)
+    except RunnerStorageError as exc:
+        raise RequestError(str(exc)) from exc
 
 
 def _is_windows():
@@ -83,15 +102,10 @@ def _receipt_reference(path: Path, log_root: Path, digest: str, size: int,
 
 
 def _persist_receipt(run_dir: Path, receipt: dict[str, Any], log_root: Path,
-                     max_chars: int) -> dict[str, Any]:
+                     max_chars: int, storage: RunnerStorage) -> dict[str, Any]:
     path = run_dir / "receipt.json"
     payload = _canonical_json(receipt) + b"\n"
-    with path.open("xb") as stream:
-        if os.name != "nt":
-            os.chmod(path, 0o600)
-        stream.write(payload)
-        stream.flush()
-        os.fsync(stream.fileno())
+    write_runner_artifact(storage, f"{storage.log_root_relative}/{run_dir.name}/receipt.json", payload)
     return _receipt_reference(path, log_root, hashlib.sha256(payload).hexdigest(),
                               len(payload), max_chars)
 
@@ -228,34 +242,22 @@ def _is_final_release(request: dict[str, Any]) -> bool:
     return override or (isinstance(conditions, dict) and conditions.get("final_release") is True)
 
 
-def _load_cache(path: Path) -> dict[str, Any]:
+def _load_cache(storage: RunnerStorage) -> dict[str, Any]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(read_runner_cache(storage))
     except FileNotFoundError:
         return {"version": _CACHE_VERSION, "entries": {}}
-    except (OSError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError):
         return {"version": _CACHE_VERSION, "entries": {}}
     if not isinstance(value, dict) or value.get("version") != _CACHE_VERSION or not isinstance(value.get("entries"), dict):
         return {"version": _CACHE_VERSION, "entries": {}}
     return value
 
 
-def _write_cache(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-    try:
-        with temp.open("x", encoding="utf-8") as stream:
-            if os.name != "nt":
-                os.chmod(temp, 0o600)
-            json.dump(data, stream, sort_keys=True, separators=(",", ":"))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp, path)
-    finally:
-        try:
-            temp.unlink()
-        except FileNotFoundError:
-            pass
+def _write_cache(data: dict[str, Any], storage: RunnerStorage) -> None:
+    if storage.cache_relative is None:
+        raise RequestError("reuse requires cache_file inside the confirmed task root")
+    write_runner_artifact(storage, storage.cache_relative, _canonical_json(data))
 
 
 def _clip(text: str, max_chars: int, max_lines: int) -> str:
@@ -553,11 +555,7 @@ def _run_request_impl(request: dict[str, Any]) -> dict[str, Any]:
     argv = request.get("argv")
     if not isinstance(argv, list) or not argv or any(not isinstance(arg, str) or not arg for arg in argv):
         raise RequestError("argv must be a non-empty array of non-empty strings")
-    log_root_value = request.get("log_root")
-    if not isinstance(log_root_value, str) or not log_root_value:
-        raise RequestError("log_root must be an explicit directory")
-    if _is_windows():
-        _validate_windows_artifact_path(log_root_value, require_child=False)
+    storage = validate_runner_storage_paths(request)
     wait_seconds = request.get("wait_seconds", 60)
     if (not isinstance(wait_seconds, (int, float)) or isinstance(wait_seconds, bool)
             or wait_seconds <= 0 or wait_seconds > MAX_WAIT_SECONDS):
@@ -603,13 +601,8 @@ def _run_request_impl(request: dict[str, Any]) -> dict[str, Any]:
             raise RequestError("reuse requires source_root")
         if not isinstance(request.get("cache_file"), str) or not request["cache_file"]:
             raise RequestError("reuse requires cache_file")
-        if _is_windows():
-            _validate_windows_artifact_path(request["cache_file"])
-        log_root_value = request.get("log_root")
-        if not isinstance(log_root_value, str) or not log_root_value:
-            raise RequestError("reuse requires an explicit log_root")
         try:
-            log_root_for_cache = Path(log_root_value).resolve(strict=True)
+            log_root_for_cache = storage.log_root.resolve(strict=True)
         except OSError as exc:
             raise RequestError("log_root must exist before cache lookup") from exc
         if not log_root_for_cache.is_dir():
@@ -620,7 +613,7 @@ def _run_request_impl(request: dict[str, Any]) -> dict[str, Any]:
                          error="reuse requires this process to be in its own cux-*.service under codex-tests.slice",
                          max_chars=max_chars, max_lines=max_lines)
         source_before = _source_fingerprints(Path(request["source_root"]), request.get("source_files"))
-        cache_path = Path(request["cache_file"]).resolve()
+        cache_path = storage.cache_file
         effective_env = {**os.environ, **env_delta}
         resolved_executable = _resolve_executable(argv[0], cwd, effective_env)
         if resolved_executable is None:
@@ -637,7 +630,7 @@ def _run_request_impl(request: dict[str, Any]) -> dict[str, Any]:
                     "runtime": {"os_name": os.name, "platform": platform.platform(),
                                 "python_version": sys.version, "implementation": sys.implementation.name}}
         cache_key = hashlib.sha256(_canonical_json(identity)).hexdigest()
-        cache_data = _load_cache(cache_path)
+        cache_data = _load_cache(storage)
         entry = cache_data["entries"].get(cache_key)
         if _cache_entry_valid(entry, cache_key, log_root_for_cache):
             current_clean, current_survivors = _verify_cgroup_cleanup(reuse_scope)
@@ -654,15 +647,14 @@ def _run_request_impl(request: dict[str, Any]) -> dict[str, Any]:
                          receipt=receipt, receipt_ref=receipt_ref,
                          cache="hit", max_chars=max_chars, max_lines=max_lines)
 
-    log_root = Path(log_root_value).resolve()
+    log_root = storage.log_root.resolve()
     try:
-        log_root.mkdir(parents=True, exist_ok=True)
-        run_dir = log_root / ("run-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex)
+        run_name = "run-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex
+        run_dir = runner_run_dir(storage, run_name)
         run_dir.mkdir(mode=0o700, exist_ok=False)
-        if os.name != "nt":
-            os.chmod(run_dir, 0o700)
+        run_dir_identity = run_dir.lstat()
     except OSError as exc:
-        return _emit(request_id, "failed", error=f"log_creation_error: {type(exc).__name__}",
+        return _emit(request_id, "failed", error=f"log_creation_error: {type(exc).__name__}: {exc}",
                      max_chars=max_chars, max_lines=max_lines)
     stdout_path, stderr_path = run_dir / "stdout.log", run_dir / "stderr.log"
     started = time.monotonic()
@@ -676,10 +668,7 @@ def _run_request_impl(request: dict[str, Any]) -> dict[str, Any]:
     cgroup_survivors = -1
     status, exit_code, error = "unknown", None, None
     try:
-        with stdout_path.open("xb") as out, stderr_path.open("xb") as err:
-            if os.name != "nt":
-                os.chmod(stdout_path, 0o600)
-                os.chmod(stderr_path, 0o600)
+        with open_runner_logs(storage, run_dir, run_dir_identity) as (out, err):
             logs_ready = True
             kwargs: dict[str, Any] = {"cwd": str(cwd), "env": {**os.environ, **env_delta},
                                       "stdout": out, "stderr": err, "stdin": subprocess.DEVNULL,
@@ -712,7 +701,7 @@ def _run_request_impl(request: dict[str, Any]) -> dict[str, Any]:
             if not verified:
                 status = "cleanup_blocked"
     except OSError as exc:
-        status, error = "failed", f"launch_or_log_error: {type(exc).__name__}"
+        status, error = "failed", f"launch_or_log_error: {type(exc).__name__}: {exc}"
         if process is not None:
             lifecycle, verified = _safe_stop_owned_process(process, total_deadline)
             if not verified:
@@ -758,17 +747,17 @@ def _run_request_impl(request: dict[str, Any]) -> dict[str, Any]:
     receipt_ref: dict[str, Any] | None = None
     receipt_file_sha256: str | None = None
     try:
-        receipt_ref = _persist_receipt(run_dir, receipt, log_root, max_chars)
+        receipt_ref = _persist_receipt(run_dir, receipt, log_root, max_chars, storage)
         receipt_file_sha256 = receipt_ref["sha256"]
     except OSError as exc:
         status = "receipt_unavailable"
         error = f"receipt_persist_error: {type(exc).__name__}"
     if reuse_enabled and status == "completed" and exit_code == 0 and source_unchanged and cache_path is not None and cache_key is not None:
-        cache_data = _load_cache(cache_path)
+        cache_data = _load_cache(storage)
         cache_data["entries"][cache_key] = {"key": cache_key, "status": status, "exit_code": exit_code,
                                              "receipt": receipt,
                                              "receipt_file_sha256": receipt_file_sha256}
-        _write_cache(cache_path, cache_data)
+        _write_cache(cache_data, storage)
     stdout = _read_text(stdout_path, cap=None) if status != "completed" else ""
     stderr = _read_text(stderr_path, cap=None) if status != "completed" else ""
     return _emit(request_id, status, exit_code=exit_code, wait_seconds=elapsed,
@@ -833,18 +822,15 @@ def main(argv: list[str] | None = None) -> int:
                         help="force a fresh execution without reading or writing the reuse cache")
     args = parser.parse_args(argv)
     try:
-        if args.request_file and _is_windows():
-            request_path = _validate_windows_artifact_path(args.request_file)
-        else:
-            request_path = Path(args.request_file) if args.request_file else None
-        raw = request_path.read_text(encoding="utf-8") if request_path else sys.stdin.read()
-        request = json.loads(raw)
+        request = (load_request_file(args.request_file, validate_runner_storage_paths, encoding="utf-8",
+                                     final_release=args.final_release)
+                   if args.request_file else json.loads(sys.stdin.read()))
         if not isinstance(request, dict):
             raise RequestError("request must be a JSON object")
         if args.final_release:
             request["final_release"] = True
         result = run_request(request)
-    except (OSError, json.JSONDecodeError, RequestError) as exc:
+    except (OSError, json.JSONDecodeError, RequestError, RequestFileError) as exc:
         result = _emit(None, "failed", error=f"{type(exc).__name__}: {exc}")
     except KeyboardInterrupt:
         result = _emit(None, "cancelled_unknown", error="interrupted before command receipt")

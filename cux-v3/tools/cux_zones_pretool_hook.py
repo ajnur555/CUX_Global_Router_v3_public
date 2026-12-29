@@ -9,11 +9,13 @@ import os
 from pathlib import Path
 import re
 import sys
-import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cux_artifacts_telemetry as telemetry
+import cux_artifacts_migration as migration
+import cux_artifacts_project as project
 import cux_zones
+from cux_stream_guard_zones import git_read
 
 _STATE = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "cux-zone-bindings"
 _DENY = {"hookSpecificOutput": {"hookEventName": "PreToolUse",
@@ -84,6 +86,41 @@ def _card_valid(card):
             and card.get("status") in ("PLANNED", "WIP"))
 
 
+def _unit(ctx, session, agent):
+    return "zone-bindings/" + ctx.host_id + "/" + _state_path(session, agent).name
+
+
+def _checkpoint_path(ctx, record):
+    task = project._identifier(record["card"]["id"], "task id")
+    relative = "tasks/" + task + "/CHECKPOINT.md"
+    expected = project.project_artifact_path(ctx, relative)
+    actual = _absolute(record["checkpoint"])
+    if not _same_path(actual, expected) or not _same_path(_absolute(record["root"], directory=True), ctx.project_root):
+        raise ValueError("checkpoint or confirmed project mismatch")
+    return actual
+
+
+def _checkpoint(ctx, record):
+    task = project._identifier(record["card"]["id"], "task id")
+    relative = "tasks/" + task + "/CHECKPOINT.md"
+    project._require_shared_owner(ctx, relative, project._relative_parts(relative))
+    return _checkpoint_path(ctx, record)
+
+
+def _record(files):
+    if not isinstance(files, dict) or set(files) != {"."} or not isinstance(files["."], bytes):
+        raise ValueError("invalid binding unit")
+    return _object(files["."].decode("utf-8"))
+
+
+def _worktree(value):
+    worktree = _absolute(value, directory=True)
+    top = Path(git_read(worktree, "rev-parse", "--show-toplevel").decode("utf-8").strip())
+    if not top.is_absolute() or not _same_path(worktree, top.resolve(strict=True)):
+        raise ValueError("worktree must be the Git root")
+    return worktree
+
+
 def binding_action(action, data):
     """Issue, refresh or revoke a binding; the hook reads roles only from that binding."""
     if action in ("issue", "refresh"):
@@ -95,42 +132,40 @@ def binding_action(action, data):
     else:
         raise ValueError("invalid binding action")
     _id(data["owner_id"])
-    if not _STATE.is_absolute():
-        raise ValueError("CODEX_HOME must be absolute")
-    target = _state_path(data["session_id"], data["agent_id"])
-    _STATE.mkdir(parents=True, exist_ok=True)
-    lock = target.with_suffix(".lock")
-    lock.mkdir()  # A second operator must retry after the first completes.
-    try:
-        if action == "revoke":
-            old = _read_json(target)
-            if (set(old) != _ACTION_FIELDS | {"card", "policy"}
-                    or _id(old.get("owner_id")) != data["owner_id"]
-                    or old.get("session_id") != data["session_id"]
-                    or old.get("agent_id") != data["agent_id"]):
-                raise ValueError("owner mismatch")
-            target.unlink()
-            return
-        if action == "refresh" and target.exists():
-            old = _read_json(target)
-            if (set(old) != _ACTION_FIELDS | {"card", "policy"}
-                    or any(old.get(key) != data[key] for key in
-                           ("session_id", "agent_id", "owner_id", "project_id", "role", "root", "worktree"))):
+    ctx = project.resolve_project_context()
+    if ctx.thread_id != data["session_id"]:
+        raise ValueError("confirmed main session required")
+    unit = _unit(ctx, data["session_id"], data["agent_id"])
+    current = migration.read_unit(ctx, unit, allow_new=True)
+    old = _record(current) if current is not None else None
+    revoked = old is not None and old.get("revoked") is True
+    if old is not None and (old.get("session_id") != data["session_id"]
+                            or old.get("agent_id") != data["agent_id"]
+                            or old.get("owner_id") != data["owner_id"]):
+        raise ValueError("binding owner mismatch")
+    if action == "revoke":
+        if old is None or revoked:
+            raise ValueError("active binding required")
+        if set(old) != _ACTION_FIELDS | {"card", "policy"} or old.get("project_id") != ctx.project_id:
+            raise ValueError("binding identity mismatch")
+        next_record = {"revoked": True, "session_id": data["session_id"],
+                       "agent_id": data["agent_id"], "owner_id": data["owner_id"]}
+    else:
+        if old is not None and not revoked:
+            if action != "refresh" or set(old) != _ACTION_FIELDS | {"card", "policy"}:
+                raise ValueError("revoke existing binding first")
+            if any(old.get(key) != data[key] for key in
+                   ("session_id", "agent_id", "owner_id", "project_id", "role", "root", "worktree")):
                 raise ValueError("binding identity mismatch")
-        elif target.exists():
-            raise ValueError("revoke existing binding first")
+        if revoked and action == "refresh":
+            raise ValueError("revoked binding requires new issue")
         _id(data["project_id"])
+        if data["project_id"] != ctx.project_id:
+            raise ValueError("confirmed project mismatch")
         case_probe = Path(data["worktree"]) / "cux-zones.json"
-        worktree = _absolute(data["worktree"], directory=True, case_probe=case_probe)
+        worktree = _worktree(data["worktree"])
         root = _absolute(data["root"], directory=True, case_probe=case_probe)
-        if (_inside(_STATE.resolve(), root, case_probe)
-                or _inside(_STATE.resolve(), worktree, case_probe)):
-            raise ValueError("binding state must be outside project and worktree")
         card_path = _absolute(data["card_path"])
-        checkpoint = _absolute(data["checkpoint"])
-        if (checkpoint.name != "CHECKPOINT.md" or _inside(checkpoint, root, case_probe)
-                or _inside(checkpoint, worktree, case_probe) or _inside(checkpoint, _STATE.resolve())):
-            raise ValueError("checkpoint must be a separate task checkpoint")
         role = data["role"]
         if role not in ("executor", "worker", "reviewer", "publisher") and not _solo_role(role):
             raise ValueError("invalid role")
@@ -139,28 +174,20 @@ def binding_action(action, data):
         card = _read_json(card_path)
         if not _card_valid(card):
             raise ValueError("invalid active card")
+        if old is not None and not revoked and old.get("card", {}).get("id") != card["id"]:
+            raise ValueError("legacy task does not match new task")
         policy_text = (worktree / "cux-zones.json").read_text(encoding="utf-8-sig")
         cux_zones.policy(policy_text.encode("utf-8"))
-        record = dict(data, root=str(root), worktree=str(worktree), card_path=str(card_path),
-                      checkpoint=str(checkpoint), card=card, policy=policy_text)
-        fd, tmp = tempfile.mkstemp(prefix=".binding-", dir=_STATE)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-                json.dump(record, stream, ensure_ascii=False, sort_keys=True)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(tmp, target)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-    finally:
-        lock.rmdir()
+        next_record = dict(data, root=str(root), worktree=str(worktree), card_path=str(card_path),
+                           card=card, policy=policy_text)
+        next_record["checkpoint"] = str(_checkpoint(ctx, next_record))
+    encoded = json.dumps(next_record, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    migration.write_unit(ctx, unit, {".": encoded}, expected=current)
 
 
 def _read_binding(event):
-    if not _STATE.is_absolute():
-        raise ValueError("CODEX_HOME must be absolute")
-    record = _read_json(_state_path(event["session_id"], event.get("agent_id")))
+    ctx, files = migration.read_zone_binding(event)
+    record = _record(files)
     if set(record) != _ACTION_FIELDS | {"card", "policy"}:
         raise ValueError("incomplete binding")
     _id(record["project_id"])
@@ -174,17 +201,19 @@ def _read_binding(event):
         raise ValueError("invalid binding role")
     if record.get("session_id") != event["session_id"] or record.get("agent_id") != event.get("agent_id"):
         raise ValueError("identity mismatch")
-    worktree = _absolute(record["worktree"], directory=True)
+    worktree = _worktree(record["worktree"])
     case_probe = worktree / "cux-zones.json"
     root = _absolute(record["root"], directory=True, case_probe=case_probe)
     cwd = _absolute(event.get("workspace_cwd") or event["cwd"], directory=True,
                     case_probe=case_probe)
-    checkpoint = _absolute(record["checkpoint"])
-    if (checkpoint.name != "CHECKPOINT.md" or _inside(checkpoint, root, case_probe)
-            or _inside(checkpoint, worktree, case_probe) or _inside(checkpoint, _STATE.resolve())):
-        raise ValueError("invalid checkpoint")
+    if record["project_id"] != ctx.project_id:
+        raise ValueError("confirmed project mismatch")
+    # read_zone_binding already verified this exact task's owner against the
+    # trusted parent session, including for a direct worker.
+    _checkpoint_path(ctx, record)
     if not (_inside(cwd, root, case_probe) or _inside(cwd, worktree, case_probe)):
         raise ValueError("cwd mismatch")
+    record["_project_root"] = ctx.project_root
     return record
 
 
@@ -343,7 +372,18 @@ def _authorize_zone_paths(zones, card, paths, case_insensitive):
 
 
 def _binding_exists(event):
-    return _state_path(event["session_id"], event.get("agent_id")).exists()
+    _, files = migration.read_zone_binding(event)
+    return files is not None
+
+
+def _check_task_path(path, task_root, case_probe):
+    if not _inside(path, task_root, case_probe) or _same_path(path, task_root, case_probe):
+        raise ValueError("service path is outside the assigned task")
+    for parent in (path, *path.parents):
+        if _same_path(parent, task_root, case_probe):
+            break
+        if (parent / ".git").exists() or parent.name == ".git":
+            raise ValueError("nested worktree requires its own assignment")
 
 
 def _effective_mode(event):
@@ -384,7 +424,8 @@ def evaluate(event, mode=None):
     if kind is None:
         return
     map_path = _project_map(event)
-    bound = _binding_exists(event)
+    ctx, files = migration.read_zone_binding(event)
+    bound = files is not None
     if map_path is None and not bound:
         return
     if not isinstance(args, dict):
@@ -405,20 +446,32 @@ def evaluate(event, mode=None):
     if record is None:
         config = cux_zones.policy(map_path.read_bytes())
         worktree = map_path.parent
+        service_root = ctx.project_root / ".cux"
         for item in entries:
             for raw in item["paths"]:
                 original = _lexical_target(raw, cwd)
                 lexical = Path(os.path.abspath(original))
-                for path in dict.fromkeys((lexical, original.resolve(strict=False))):
+                resolved = original.resolve(strict=False)
+                for path in dict.fromkeys((lexical, resolved)):
+                    if _inside(path, service_root, map_path):
+                        if not _same_path(lexical, resolved, map_path):
+                            raise ValueError("linked service target")
+                        if _inside(worktree, service_root, map_path) and _inside(path, worktree, map_path):
+                            _worktree(str(worktree))
+                        else:
+                            relative = _relative(path, service_root, map_path)
+                            parts = project._relative_parts(relative)
+                            if len(parts) < 3 or parts[0] != "tasks":
+                                raise ValueError("service path requires an assigned task")
+                            project._require_shared_owner(ctx, relative, parts)
+                            _check_task_path(path, service_root / "tasks" / parts[1], map_path)
+                            continue
                     if not _inside(path, worktree, map_path):
                         continue
                     rel = _relative(path, worktree, map_path)
                     if not rel:
                         continue
                     case_insensitive = _case_insensitive(map_path)
-                    if (path.name == "CHECKPOINT.md"
-                            or case_insensitive and path.name.casefold() == "checkpoint.md"):
-                        continue
                     owners = _owners(config["zones"], rel, case_insensitive)
                     is_map = (rel.casefold() == "cux-zones.json" if case_insensitive
                               else rel == "cux-zones.json")
@@ -429,12 +482,23 @@ def evaluate(event, mode=None):
         return
     checkpoint = _absolute(record["checkpoint"])
     worktree = _absolute(record["worktree"], directory=True, case_probe=case_probe)
+    project_root = record["_project_root"]
     resolved = [(_target(path, cwd, case_probe), item) for item in entries for path in item["paths"]]
     for item in entries:
         if len(item["paths"]) == 2 and _target(item["paths"][1], cwd, case_probe).exists():
             raise ValueError("move destination already exists")
-    product = [(path, item) for path, item in resolved
-               if not _same_path(path, checkpoint, case_probe)]
+    def service(path):
+        # A candidate worktree nested inside the project's service tree remains
+        # product: evaluate it from its own worktree, not its parent task.
+        if not _same_path(worktree, project_root, case_probe) and _inside(path, worktree, case_probe):
+            return False
+        service_root = project_root / ".cux"
+        if not _inside(path, service_root, case_probe) or _same_path(path, service_root, case_probe):
+            return False
+        _check_task_path(path, checkpoint.parent, case_probe)
+        return True
+
+    product = [(path, item) for path, item in resolved if not service(path)]
     if not product:
         return
     card, zones = _validate_card(record, mode)
@@ -483,6 +547,7 @@ def main(argv=None):
     group.add_argument("--mode", choices=("enforce", "warn"))
     group.add_argument("--auto-mode", action="store_true")
     group.add_argument("--binding", choices=("issue", "refresh", "revoke"))
+    group.add_argument("--binding-check", action="store_true")
     args = parser.parse_args(argv)
     mode = args.mode
     try:
@@ -490,13 +555,19 @@ def main(argv=None):
         if args.binding:
             binding_action(args.binding, data)
             return 0
+        if args.binding_check:
+            record = _read_binding(dict(data, cwd=str(Path.cwd())))
+            if any(record.get(key) != data.get(key) for key in _ACTION_FIELDS):
+                raise ValueError("assigned binding does not match launch")
+            _validate_card(record)
+            return 0
         if args.auto_mode:
             mode = _effective_mode(data)
             if mode is None:
                 return 0
         evaluate(data, mode)
     except (ValueError, KeyError, TypeError, OSError, UnicodeError):
-        if args.binding:
+        if args.binding or args.binding_check:
             print("CUX binding operation failed", file=sys.stderr)
             return 2
         mode = mode or "enforce"

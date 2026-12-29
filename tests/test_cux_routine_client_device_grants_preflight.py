@@ -2,18 +2,22 @@
 import copy
 import hashlib
 import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cux-v3" / "tools"))
+import cux_artifacts as artifacts
 import cux_routine_client as core
 import cux_routine_client_device_grants as wire
 import cux_routine_client_device_grants_flow as flow
 import cux_routine_client_device_grants_g8 as g8
 import cux_routine_client_device_grants_g9 as g9
+import test_cux_routine_client_device_grants as projects
 
 
 SOURCE = "11111111-1111-4111-8111-111111111111"
@@ -354,6 +358,23 @@ class ReadOnlyPreflightTests(ExactPairTestCase):
 
 
 class G9LocalReadyTests(ExactPairTestCase):
+    def bound_target(self, source):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, CODEX_HOME=str(base / "codex"), CODEX_THREAD_ID=TARGET))
+        projects.begin_pair(base, source["native_project_id"], SOURCE, TARGET, source["device_id"])
+        receipt = dict(source_thread_id=SOURCE, successor_thread_id=TARGET,
+                       project_id=source["native_project_id"], operation_id=OPERATION,
+                       canonical_direction=source["direction_id"], creation_attempt=1,
+                       successor_title="G9 target", project_connection="connected")
+        raw = projects.checkpoint_bytes(receipt)
+        receipt["handoff_sha256"] = hashlib.sha256(raw).hexdigest()
+        core.creation.remember_creation(receipt)
+        with patch.dict(os.environ, CODEX_THREAD_ID=SOURCE):
+            projects.save_receipt(SOURCE, receipt, content=raw)
+        root = projects.attest_journal(SOURCE, OPERATION)
+        context = core.LocalContext(root, "successor", TARGET, receipt, 123)
+        return context, hashlib.sha256(core.routine_store.receipt_bytes(context)).hexdigest()
+
     def test_confirm_lost_response_pending_does_not_repeat_and_confirmed_reads_back(self):
         rotation = object.__new__(flow.Rotation)
         rotation.sender = False
@@ -477,21 +498,16 @@ class G9LocalReadyTests(ExactPairTestCase):
 
     def test_successor_rotation_requires_confirmed_exact_source_and_target(self):
         source = assignment()
-        receipt = dict(source_thread_id=SOURCE, successor_thread_id=TARGET,
-                       project_id=source["native_project_id"], operation_id=OPERATION,
-                       canonical_direction=source["direction_id"], creation_attempt=1,
-                       handoff_sha256="a" * 64)
-        context = core.LocalContext(Path("C:/local/Handoffs/source"), "successor", TARGET,
-                                    receipt, 123)
+        context, fingerprint = self.bound_target(source)
         client = SimpleNamespace(created_context=Mock(return_value=context), _revalidate=Mock(),
-                                 handoff=SimpleNamespace(_current_thread_id=Mock(return_value=TARGET)),
-                                 creation=SimpleNamespace(receipt_revision=Mock(return_value=True)))
+                                 handoff=core.handoff, routine_store=core.routine_store,
+                                 creation=SimpleNamespace(receipt_revision=Mock(wraps=core.creation.receipt_revision)))
         token = "A" * 32
         projection = dict(source=copy.deepcopy(source), operation_id=OPERATION,
                           successor_thread_id=TARGET, creation_attempt=1, confirmed=True)
         evidence = dict(plan_bytes=b"plan", plan_sha="b" * 64, ready_sha="c" * 64,
                         source_projection=projection)
-        plan = dict(creation_receipt_sha256="d" * 64, handoff_sha256="a" * 64)
+        plan = dict(creation_receipt_sha256=fingerprint, handoff_sha256=context.receipt["handoff_sha256"])
         journal = SimpleNamespace(load=Mock(return_value=None), save=Mock())
         with patch.object(flow, "DeviceJournal", return_value=journal), \
              patch.object(wire, "DeviceGrantTransport"), \
@@ -543,12 +559,16 @@ class G9LocalReadyTests(ExactPairTestCase):
             return locked()
 
         client = SimpleNamespace(handoff=SimpleNamespace(_current_thread_id=Mock(return_value=TARGET)),
-                                 _before_write=before_write)
+                                 _before_write=before_write,
+                                 routine_store=SimpleNamespace(
+                                     grant_record_path=lambda _, event: Path(event),
+                                     exists=Mock(return_value=False)),
+                                 _document_hash=core._document_hash, _write_record=Mock())
         rotation = object.__new__(flow.Rotation)
         rotation.sender = False
         rotation.context = context
         rotation.document = dict(operation_id=OPERATION, source_thread_id=SOURCE,
-                                 successor_thread_id=TARGET, bindings=[])
+                                 successor_thread_id=TARGET, handoff_sha256=receipt["handoff_sha256"], bindings=[])
         rotation.source = source
         rotation.owner = dict(source, thread_id=TARGET)
         rotation.raw = b"stage"
@@ -557,8 +577,18 @@ class G9LocalReadyTests(ExactPairTestCase):
         rotation._g9_evidence = {"exact": True}
         rotation._validate = Mock(side_effect=lambda: events.append("validate"))
         rotation._current = Mock(side_effect=lambda _: events.append("me"))
-        rotation.journal = SimpleNamespace(load=Mock(return_value=None),
-                                           save=Mock(side_effect=lambda *args: events.append("confirmed")))
+        records = {}
+        def save_record(name, value):
+            records[name] = value
+            events.append(name)
+        rotation.journal = SimpleNamespace(load=Mock(side_effect=lambda name: records.get(name)),
+                                           save=Mock(side_effect=save_record))
+        client._read_record = Mock(return_value=dict(
+            device_id=source["device_id"], native_project_id=receipt["project_id"],
+            operation_id=OPERATION, source_sha256=core._document_hash(source),
+            source_thread_id=SOURCE, stage_digest=wire.request_digest(rotation.raw),
+            stage_handoff_sha256=receipt["handoff_sha256"],
+            stage_sha256=hashlib.sha256(rotation.raw).hexdigest(), successor_thread_id=TARGET))
         result = rotation_response(source, receipt, "confirmed", "e" * 64)
         result["bindings"] = [dict(source["bindings"][0], source_token_id="issuer-a",
                                    token_id="next-issuer")]
@@ -578,7 +608,10 @@ class G9LocalReadyTests(ExactPairTestCase):
              patch.object(wire, "check_new_keys"):
             flow.Rotation._remember(rotation, result)
 
-        self.assertEqual(events, ["me", "validate", "lock", "store", "readback", "unlock", "confirmed"])
+        self.assertEqual(events, ["me", "validate", "lock", "store", "readback", "unlock", "T", "source", "confirmed",
+                                  "lock", "unlock"])
+        self.assertEqual(records["T"], rotation.raw)
+        self.assertEqual(records["source"], wire._encode(source))
         expected_assignment = dict(flow._target(source, context), grant_id=source["grant_id"],
                                    bindings=[dict(source["bindings"][0], token_id="next-issuer")])
         rotation._current.assert_called_once_with(expected_assignment)
@@ -633,17 +666,20 @@ class G9LocalReadyTests(ExactPairTestCase):
 
     def test_exact_plan_ready_and_protected_target_are_read_locally(self):
         source = assignment()
-        local = "C:/cux-local"
-        root = Path(local) / "<PROJECT>ProjectPanel"
-        receipt = dict(source_thread_id=SOURCE, successor_thread_id=TARGET,
-                       project_id=source["native_project_id"], operation_id=OPERATION,
-                       canonical_direction=source["direction_id"], creation_attempt=1,
-                       handoff_sha256="a" * 64, successor_title="G9 target")
-        context = core.LocalContext(root / "Handoffs" / SOURCE, "successor", TARGET,
-                                    receipt, 123)
+        local_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(local_dir.cleanup)
+        local = local_dir.name
+        handoff_kind, = [key for key, parts in artifacts._PRIVATE_ARTIFACT_ROOTS.items()
+                         if parts and parts[-1].casefold() == "handoffs"]
+        handoff_root = Path(local).joinpath(*artifacts._PRIVATE_ARTIFACT_ROOTS[handoff_kind])
+        root = handoff_root.parent
+        context, fingerprint = self.bound_target(source)
+        receipt = context.receipt
+        prepared_root = handoff_root / SOURCE
+        prepared_root.mkdir(parents=True)
         plan = dict(source_thread_id=SOURCE, successor_thread_id=TARGET,
                     project_id=source["native_project_id"], operation_id=OPERATION,
-                    handoff_sha256=receipt["handoff_sha256"], creation_receipt_sha256="b" * 64,
+                    handoff_sha256=receipt["handoff_sha256"], creation_receipt_sha256=fingerprint,
                     install_manifest_sha256="c" * 64, canonical_direction=source["direction_id"],
                     scope="issuer.rotate", host_id="local", computer_name="HOST", cwd=r"C:\CUX",
                     created_epoch=123, device_id=source["device_id"],
@@ -653,7 +689,7 @@ class G9LocalReadyTests(ExactPairTestCase):
         plan_bytes = json.dumps(plan).encode("utf-8")
         plan_sha = hashlib.sha256(plan_bytes).hexdigest()
         ready_name = plan["receipt_name"]
-        verifier_path = context.root / (ready_name[:-5] + ".dpapi")
+        verifier_path = prepared_root / (ready_name[:-5] + ".dpapi")
         verifier_blob, recipient_blob, token = b"verifier", b"recipient", b"A" * 32
         ready = dict(state="verifier_ready", source_thread_id=SOURCE, successor_thread_id=TARGET,
                      project_id=source["native_project_id"], device_id=source["device_id"],
@@ -667,22 +703,23 @@ class G9LocalReadyTests(ExactPairTestCase):
                      observed_utc="2026-12-27T00:00:00Z")
         ready_bytes = json.dumps(ready).encode("utf-8")
         ready_sha = hashlib.sha256(ready_bytes).hexdigest()
+        (prepared_root / ready_name).write_bytes(ready_bytes)
         parent = root / "IssuerRecipient"
         reservation = hashlib.sha256((json.dumps([SOURCE, ready_name], separators=(",", ":")) + "\n").encode()).hexdigest()
         recipient_path = parent / OPERATION / "recipient.dpapi"
         files = {
             parent / (reservation + ".reservation.json"): json.dumps(
                 {"operation_id": OPERATION, "plan_sha256": plan_sha}).encode("utf-8"),
-            context.root / ready_name: ready_bytes,
+            prepared_root / ready_name: ready_bytes,
             verifier_path: verifier_blob,
             recipient_path: recipient_blob,
         }
         client = SimpleNamespace(windows_dpapi=SimpleNamespace(local_appdata=lambda **_: local),
                                  RoutineError=wire.RoutineError,
                                  created_context=Mock(return_value=context), _revalidate=Mock(),
-                                 handoff=SimpleNamespace(_current_thread_id=Mock(return_value=TARGET)),
-                                 _native_epoch=Mock(return_value=123),
-                                 creation=SimpleNamespace(receipt_revision=Mock(return_value=True)))
+                                 _guard_path=core._guard_path,
+                                 handoff=core.handoff, routine_store=core.routine_store, _uuid=core._uuid,
+                                 _native_epoch=Mock(return_value=123), creation=core.creation)
         reads = []
 
         def read(_, path):
@@ -696,7 +733,7 @@ class G9LocalReadyTests(ExactPairTestCase):
             self.assertEqual((data, entropy), (verifier_blob, b""))
             return hashlib.sha256(token).hexdigest().encode("ascii")
 
-        with patch.object(g9, "os", SimpleNamespace(name="nt")), \
+        with patch.object(g9, "os", SimpleNamespace(name="nt", path=os.path)), \
              patch.object(g9.socket, "gethostname", return_value="HOST"), \
              patch.object(g9, "_read", side_effect=read), \
              patch.object(g9, "_unprotect", side_effect=unprotect), \
@@ -709,7 +746,7 @@ class G9LocalReadyTests(ExactPairTestCase):
                                   expected_device_id=source["device_id"])
             reads.clear()
             source_context = core.LocalContext(context.root, "source", SOURCE, receipt, 456)
-            client.handoff._current_thread_id.return_value = SOURCE
+            os.environ["CODEX_THREAD_ID"] = SOURCE
             source_hash = g9.read_prepared_hash(
                 client, source_context, source, plan_bytes, plan_sha, ready_sha)
             self.assertEqual(source_hash, hashlib.sha256(token).hexdigest())
@@ -718,7 +755,7 @@ class G9LocalReadyTests(ExactPairTestCase):
                               successor_thread_id=TARGET, creation_attempt=1, confirmed=True)
             evidence = dict(plan_bytes=plan_bytes, plan_sha=plan_sha, ready_sha=ready_sha,
                             source_projection=projection)
-            client.handoff._current_thread_id.return_value = TARGET
+            os.environ["CODEX_THREAD_ID"] = TARGET
             rotation = flow.Rotation(client, source, None, None, role="successor", g9=evidence)
             self.assertEqual(rotation.keys, [token.decode("ascii")])
             self.assertEqual(rotation.document["bindings"], [dict(
@@ -730,7 +767,7 @@ class G9LocalReadyTests(ExactPairTestCase):
             evidence["ready_sha"] = "0" * 64
             with self.assertRaises(wire.RoutineError):
                 flow.Rotation(client, source, None, None, role="successor", g9=evidence)
-        self.assertIn(context.root / ready_name, reads)
+        self.assertIn(prepared_root / ready_name, reads)
         self.assertIn(verifier_path, reads)
         self.assertIn(recipient_path, reads)
 

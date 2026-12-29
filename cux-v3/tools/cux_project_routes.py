@@ -15,6 +15,7 @@ if sys.flags.isolated:
 
 PROFILES = frozenset(("author", "reader", "coordinator", "designer", "security"))
 ID = r"[0-9a-f]{32}"
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 NO_QUERY = object()
 
 
@@ -37,6 +38,10 @@ def allowed(method, path, profile, *, q=NO_QUERY):
         return _valid_search(q)
     if q is not NO_QUERY:
         return False
+    if path == "/api/project/workspace-registrations":
+        return profile == "author" and method == "POST"
+    if re.fullmatch(rf"/api/project/workspace-registrations/{UUID}", path):
+        return profile == "author" and method == "GET"
     if re.fullmatch(r"/api/project/center(?:/.*)?", path):
         if method == "GET":
             return True

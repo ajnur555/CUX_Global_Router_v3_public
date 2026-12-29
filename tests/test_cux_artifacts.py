@@ -102,7 +102,7 @@ class ArtifactPathTests(unittest.TestCase):
 
     def check(self, path, *, require_child=True):
         return cux_artifacts.validate_artifact_path(
-            path, local_app_data=self.env.get("LOCALAPPDATA"), require_child=require_child
+            path, local_app_data=self.env.get("LOCALAPPDATA"), require_child=require_child, legacy_read=True
         )
 
     def virtual_roots(self):
@@ -175,7 +175,7 @@ class ArtifactPathTests(unittest.TestCase):
                 patch.object(cux_artifacts, "_resolve_path", side_effect=resolve), \
                 patch.object(cux_artifacts, "_get_windows_api", return_value=api), \
                 patch.object(cux_artifacts.os, "getpid", return_value=700):
-            actual = cux_artifacts.validate_artifact_path(candidate, local_app_data=str(self.local))
+            actual = cux_artifacts.validate_artifact_path(candidate, local_app_data=str(self.local), legacy_read=True)
         self.assertEqual(actual, redirected / "tasks" / "packet.json")
         self.assertEqual(api.closed, [700, 701])
 
@@ -214,7 +214,7 @@ class ArtifactPathTests(unittest.TestCase):
                     patch.object(cux_artifacts, "_get_windows_api", return_value=api), \
                     patch.object(cux_artifacts.os, "getpid", return_value=700):
                 with self.assertRaises(cux_artifacts.ArtifactPathError):
-                    cux_artifacts.validate_artifact_path(candidate, local_app_data=declared_local)
+                    cux_artifacts.validate_artifact_path(candidate, local_app_data=declared_local, legacy_read=True)
             self.assertEqual(api.closed, sorted(set(api.closed)))
 
     def test_virtualized_path_rejects_unapproved_roots_and_reparse_components(self):
@@ -233,7 +233,7 @@ class ArtifactPathTests(unittest.TestCase):
                     patch.object(cux_artifacts, "_get_windows_api", return_value=api), \
                     patch.object(cux_artifacts.os, "getpid", return_value=700):
                 with self.assertRaises(cux_artifacts.ArtifactPathError):
-                    cux_artifacts.validate_artifact_path(path, local_app_data=str(self.local))
+                    cux_artifacts.validate_artifact_path(path, local_app_data=str(self.local), legacy_read=True)
 
         symlink = self.cux / "linked" / "packet.json"
         api.reparse_paths.add(self.cux / "linked")
@@ -242,7 +242,7 @@ class ArtifactPathTests(unittest.TestCase):
                 patch.object(cux_artifacts, "_get_windows_api", return_value=api), \
                 patch.object(cux_artifacts.os, "getpid", return_value=700):
             with self.assertRaises(cux_artifacts.ArtifactPathError):
-                cux_artifacts.validate_artifact_path(symlink, local_app_data=str(self.local))
+                cux_artifacts.validate_artifact_path(symlink, local_app_data=str(self.local), legacy_read=True)
 
     def test_win32_bindings_declare_abi_and_free_known_folder_on_success_or_error(self):
         storage = ctypes.create_unicode_buffer(str(self.local))
@@ -412,12 +412,12 @@ class ArtifactPathTests(unittest.TestCase):
                 patch.object(cux_artifacts, "_get_windows_api", return_value=api), \
                 patch.object(cux_artifacts.os, "getpid", return_value=700):
             self.assertEqual(
-                cux_artifacts.validate_artifact_path(candidate, local_app_data=str(self.local)),
+                cux_artifacts.validate_artifact_path(candidate, local_app_data=str(self.local), legacy_read=True),
                 redirected / "tasks" / "packet.json",
             )
             with patch.object(api, "package_family_name", return_value=None):
                 with self.assertRaises(cux_artifacts.ArtifactPathError):
-                    cux_artifacts.validate_artifact_path(candidate, local_app_data=str(self.local))
+                    cux_artifacts.validate_artifact_path(candidate, local_app_data=str(self.local), legacy_read=True)
         self.assertEqual(state["closed"], [123, 123, 700, 701, 123, 700, 701])
 
     def test_win32_process_times_and_reparse_metadata_fail_closed(self):
@@ -476,7 +476,7 @@ class ArtifactPathTests(unittest.TestCase):
         api = FakeWindowsApi(
             self.local, parents={700: 0}, families={700: None}, creation_times={700: 100}
         )
-        with patch.dict(os.environ, self.env, clear=False), \
+        with patch.dict(os.environ, self.env, clear=True), \
                 patch.object(cux_packet, "_is_windows", return_value=True), \
                 patch.object(cux_artifacts, "_is_windows", return_value=True), \
                 patch.object(cux_artifacts, "_get_windows_api", return_value=api), \
@@ -484,7 +484,7 @@ class ArtifactPathTests(unittest.TestCase):
                 patch.object(Path, "read_bytes", side_effect=AssertionError("packet bytes read before guard")):
             with self.assertRaises(cux_packet.PacketError):
                 cux_packet.validate_packet(packet)
-        self.assertEqual(api.closed, [700])
+        self.assertEqual(api.closed, [])
 
     def test_ledger_path_blocks_before_parent_mkdir_or_lock(self):
         ledger = self.outside / "new" / "review-read-budget.json"
@@ -492,7 +492,7 @@ class ArtifactPathTests(unittest.TestCase):
         api = FakeWindowsApi(
             self.local, parents={700: 0}, families={700: None}, creation_times={700: 100}
         )
-        with patch.dict(os.environ, self.env, clear=False), \
+        with patch.dict(os.environ, self.env, clear=True), \
                 patch.object(cux_packet, "_is_windows", return_value=True), \
                 patch.object(cux_artifacts, "_is_windows", return_value=True), \
                 patch.object(cux_artifacts, "_get_windows_api", return_value=api), \
@@ -500,7 +500,7 @@ class ArtifactPathTests(unittest.TestCase):
             with self.assertRaises(cux_packet.PacketError):
                 cux_packet.reserve_read(packet, ledger)
         self.assertFalse(ledger.parent.exists())
-        self.assertEqual(api.closed, [700])
+        self.assertEqual(api.closed, [])
 
     def test_launcher_request_file_blocks_before_read_or_launch(self):
         request_file = self.outside / "request.json"
@@ -508,17 +508,16 @@ class ArtifactPathTests(unittest.TestCase):
         api = FakeWindowsApi(
             self.local, parents={700: 0}, families={700: None}, creation_times={700: 100}
         )
-        with patch.dict(os.environ, self.env, clear=False), \
-                patch.object(cux_launch, "_is_windows", return_value=True), \
+        with patch.dict(os.environ, self.env, clear=True), \
                 patch.object(cux_artifacts, "_is_windows", return_value=True), \
                 patch.object(cux_artifacts, "_get_windows_api", return_value=api), \
                 patch.object(cux_artifacts.os, "getpid", return_value=700), \
                 patch.object(Path, "read_text", side_effect=AssertionError("request bytes read before guard")), \
-                patch("argparse.ArgumentParser.parse_args", return_value=type("Args", (), {"request_file": str(request_file), "validate_agent_file": None, "model": None, "effort": None})()), \
+                patch("argparse.ArgumentParser.parse_args", return_value=type("Args", (), {"request_file": str(request_file), "validate_agent_file": None, "model": None, "effort": None, "final_release": False})()), \
                 patch.object(cux_launch, "launch") as launch, contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(cux_launch.main(), 1)
         launch.assert_not_called()
-        self.assertEqual(api.closed, [700])
+        self.assertEqual(api.closed, [])
 
     def test_runner_request_file_blocks_before_read_or_run(self):
         request_file = self.outside / "runner-request.json"
@@ -526,17 +525,17 @@ class ArtifactPathTests(unittest.TestCase):
         api = FakeWindowsApi(
             self.local, parents={700: 0}, families={700: None}, creation_times={700: 100}
         )
-        with patch.dict(os.environ, self.env, clear=False), \
+        with patch.dict(os.environ, self.env, clear=True), \
                 patch.object(cux_runner, "_is_windows", return_value=True), \
                 patch.object(cux_artifacts, "_is_windows", return_value=True), \
                 patch.object(cux_artifacts, "_get_windows_api", return_value=api), \
                 patch.object(cux_artifacts.os, "getpid", return_value=700), \
                 patch.object(Path, "read_text", side_effect=AssertionError("runner request read before guard")), \
-                patch("argparse.ArgumentParser.parse_args", return_value=type("Args", (), {"request_file": str(request_file)})()), \
+                patch("argparse.ArgumentParser.parse_args", return_value=type("Args", (), {"request_file": str(request_file), "final_release": False})()), \
                 patch.object(cux_runner, "run_request") as run, contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(cux_runner.main(), 1)
         run.assert_not_called()
-        self.assertEqual(api.closed, [700])
+        self.assertEqual(api.closed, [])
 
     def test_launcher_preflights_log_and_cache_before_reserving_ledger(self):
         ledger = self.cux / "stage" / "review-read-budget.json"
@@ -558,7 +557,7 @@ class ArtifactPathTests(unittest.TestCase):
             }
             with self.subTest(path=case["log_root"]), \
                     patch.dict(os.environ, self.env, clear=False), \
-                    patch.object(cux_launch, "_is_windows", return_value=True), \
+                    patch.object(cux_packet, "_is_windows", return_value=True), \
                     patch.object(cux_launch, "validate_packet", return_value=packet), \
                     patch.object(cux_launch, "bind_request"), \
                     patch.object(cux_launch, "run_request") as run, \

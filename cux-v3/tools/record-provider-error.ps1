@@ -18,10 +18,8 @@ if (-not [string]::IsNullOrWhiteSpace($RetryAfterUtc)) {
     $parsedRetry = [DateTimeOffset]::MinValue
     if ([DateTimeOffset]::TryParse($RetryAfterUtc, [ref]$parsedRetry)) { $safeRetry = $parsedRetry.ToUniversalTime().ToString('o') }
 }
-$codexHome = if ([string]::IsNullOrWhiteSpace($env:CODEX_HOME)) { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.codex' } else { [IO.Path]::GetFullPath($env:CODEX_HOME) }
-$directory = Join-Path $codexHome 'cux-v3-local\provider-incidents'
-New-Item -ItemType Directory -Path $directory -Force | Out-Null
-$path = Join-Path $directory (([DateTimeOffset]::UtcNow.ToString('yyyy-MM-dd')) + '.jsonl')
+Import-Module (Join-Path $PSScriptRoot 'Cux.ProviderScheduler.psm1') -Force
+$path = Get-CuxProjectArtifactPath -Relative ('provider-incidents/' + [DateTimeOffset]::UtcNow.ToString('yyyy-MM-dd') + '.jsonl')
 $entry = [ordered]@{
     schema_version = 1
     occurred_at_utc = [DateTimeOffset]::UtcNow.ToString('o')

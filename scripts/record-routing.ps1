@@ -62,23 +62,5 @@ $event = [ordered]@{
     failure_code = if ($FailureCode) { $FailureCode } else { $null }
     fallback_profile = if ($FallbackProfile) { $FallbackProfile } else { $null }
 }
-$eventDirectory = Join-Path $projectRoot 'shared-state\routing-events'
-if (-not (Test-Path -LiteralPath $eventDirectory)) { New-Item -ItemType Directory -Path $eventDirectory | Out-Null }
-Assert-CuxNoReparse $eventDirectory
-$logPath = Join-Path $eventDirectory ($machineId + '.jsonl')
-if ((Get-CuxPathKind $logPath) -eq 'other') { throw 'Routing log path is not a file' }
-$line = ($event | ConvertTo-Json -Compress -Depth 6) + "`n"
-$stream = $null
-for ($attempt = 0; $attempt -lt 20 -and -not $stream; $attempt++) {
-    try { $stream = [IO.File]::Open($logPath, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read) }
-    catch [IO.IOException] {
-        if ($attempt -eq 19) { throw 'Routing log remained locked by another writer' }
-        Start-Sleep -Milliseconds 50
-    }
-}
-try {
-    $bytes = [Text.UTF8Encoding]::new($false).GetBytes($line)
-    $stream.Write($bytes, 0, $bytes.Length)
-    $stream.Flush($true)
-} finally { $stream.Dispose() }
+$logPath = (Invoke-CuxRoutingStore 'record' @{event=$event}).path
 [ordered]@{ status='RECORDED'; event_id=$event.event_id; machine_id=$machineId; log=$logPath } | ConvertTo-Json

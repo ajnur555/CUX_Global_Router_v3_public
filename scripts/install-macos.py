@@ -6,16 +6,15 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
-import io
 import json
 import os
 import platform
 import re
+import runpy
 import shlex
 import stat
 import sys
-import tempfile
-import uuid
+from types import SimpleNamespace
 from pathlib import Path, PurePosixPath
 
 
@@ -32,7 +31,7 @@ class InstallError(RuntimeError):
     """An install plan or target state is invalid."""
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MIN_AGENT_PROFILES = 28
 AGENTS_BEGIN = "<!-- BEGIN CUX_GLOBAL_POLICY_V3 -->"
 AGENTS_END = "<!-- END CUX_GLOBAL_POLICY_V3 -->"
@@ -62,7 +61,7 @@ def _relative(value: object, *, field: str) -> str:
     if not isinstance(value, str) or not value or "\\" in value or ":" in value:
         raise InstallError(f"Invalid portable path in {field}")
     path = PurePosixPath(value)
-    if path.is_absolute() or any(part in ("", ".", "..") for part in path.parts):
+    if path.is_absolute() or any(part in ("", ".", "..") or part.casefold() == ".cux" for part in path.parts):
         raise InstallError(f"Unsafe portable path in {field}: {value}")
     if path.as_posix() != value:
         raise InstallError(f"Non-canonical portable path in {field}: {value}")
@@ -98,73 +97,27 @@ def _assert_no_symlink(path: Path) -> None:
             raise InstallError(f"Symlink path is not allowed: {candidate}")
 
 
-def _file_state(path: Path) -> tuple[str | None, int | None]:
-    _assert_no_symlink(path)
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return None, None
-    if not stat.S_ISREG(info.st_mode):
-        raise InstallError(f"Expected a regular file: {path}")
-    data = path.read_bytes()
-    return sha256(data), stat.S_IMODE(info.st_mode)
-
-
-def _read_optional(path: Path) -> bytes | None:
+def _owned_file(path: Path):
     _assert_no_symlink(path)
     try:
         info = path.lstat()
     except FileNotFoundError:
         return None
-    if not stat.S_ISREG(info.st_mode):
-        raise InstallError(f"Expected a regular file: {path}")
-    return path.read_bytes()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+            or info.st_mode & 0o7000 or not info.st_mode & stat.S_IRUSR):
+        raise InstallError(f"Unsafe owner, type, links or mode: {path}")
+    return info
 
 
-def _atomic_write(path: Path, data: bytes, *, mode: int = 0o644) -> None:
-    path = _absolute(path)
-    _assert_no_symlink(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _assert_no_symlink(path.parent)
-    existing_mode = None
-    try:
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode):
-            raise InstallError(f"Expected a regular file: {path}")
-        existing_mode = stat.S_IMODE(info.st_mode)
-    except FileNotFoundError:
-        pass
-
-    descriptor, temporary_name = tempfile.mkstemp(prefix=".cux-", suffix=".tmp", dir=path.parent)
-    temporary = Path(temporary_name)
-    try:
-        os.fchmod(descriptor, existing_mode if existing_mode is not None else mode)
-        with io.BufferedWriter(io.FileIO(descriptor, mode="w", closefd=True)) as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        directory_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    except BaseException:
-        try:
-            os.close(descriptor)
-        except OSError:
-            pass
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
-        raise
+def _file_state(path: Path) -> tuple[str | None, int | None]:
+    info = _owned_file(path)
+    if info is None:
+        return None, None
+    return sha256(path.read_bytes()), stat.S_IMODE(info.st_mode)
 
 
-def _atomic_json(path: Path, value: object, *, mode: int = 0o600) -> bytes:
-    data = (json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    _atomic_write(path, data, mode=mode)
-    return data
+def _read_optional(path: Path) -> bytes | None:
+    return path.read_bytes() if _owned_file(path) is not None else None
 
 
 def _source_path(root: Path, relative: str) -> Path:
@@ -206,7 +159,7 @@ def _check_global_override(code_home: Path) -> None:
 
 
 def _skip_portable_file(relative: str) -> bool:
-    if relative in {".git", "manifest.json", "AGENTS.before.md", "AGENTS.override.md", "config.before.toml"}:
+    if any(part.casefold() == ".cux" for part in PurePosixPath(relative).parts) or relative in {".git", "manifest.json", "AGENTS.before.md", "AGENTS.override.md", "config.before.toml"}:
         return True
     if re.search(r"(^|/)__pycache__(/|$)|\.(pyc|pyo)$", relative):
         return True
@@ -393,49 +346,8 @@ def _parse_toml(text: str, *, label: str) -> dict:
 
 
 def _patch_config(current: str, developer_text: str) -> str:
-    parsed_before = _parse_toml(current, label="CODEX_HOME/config.toml")
-    key_pattern = re.compile(
-        r"^(?P<prefix>[ \t]*developer_instructions[ \t]*=[ \t]*)"
-        r"(?P<value>\"(?:[^\"\\]|\\.)*\"|'[^'\r\n]*')"
-        r"(?P<suffix>[ \t]*(?:\#.*)?)(?P<ending>\r?\n|\r|$)",
-        re.MULTILINE,
-    )
-    lines = current.splitlines(keepends=True)
-    root_end = len(current)
-    offset = 0
-    for line in lines:
-        if re.match(r"^[ \t]*\[[^\r\n]*\][ \t]*(?:\#.*)?(?:\r?\n|\r|$)", line):
-            root_end = offset
-            break
-        offset += len(line)
-    root_text = current[:root_end]
-    matches = list(key_pattern.finditer(root_text))
-    exists = "developer_instructions" in parsed_before
-    if len(matches) > 1:
-        raise InstallError("Multiple top-level developer_instructions assignments")
-    if exists and len(matches) != 1:
-        raise InstallError("Existing developer_instructions format needs manual review")
-    if matches:
-        match = matches[0]
-        try:
-            current_value = tomllib.loads("developer_instructions = " + match.group("value"))["developer_instructions"]
-        except (tomllib.TOMLDecodeError, KeyError) as exc:
-            raise InstallError("Cannot read existing developer_instructions value") from exc
-        merged_developer_text = _merge_developer_text(current_value, developer_text)
-        replacement = match.group("prefix") + json.dumps(merged_developer_text, ensure_ascii=False) + match.group("suffix") + match.group("ending")
-        patched = current[:match.start()] + replacement + current[match.end():]
-    else:
-        merged_developer_text = developer_text
-        line_ending = "\r\n" if "\r\n" in current else "\n"
-        patched = "developer_instructions = " + json.dumps(merged_developer_text, ensure_ascii=False) + line_ending + current
-    parsed_after = _parse_toml(patched, label="updated config.toml")
-    for setting in ("model", "model_reasoning_effort"):
-        if parsed_after.get(setting) != parsed_before.get(setting):
-            raise InstallError(f"Installer changed the existing {setting} setting")
-    if parsed_after.get("developer_instructions") != merged_developer_text:
-        raise InstallError("Updated developer_instructions did not round-trip")
-    return patched
-
+    module = __import__("runpy").run_path(str(Path(__file__).with_name("install-macos-config.py")))
+    return module["patch"](current, developer_text, _parse_toml, _merge_developer_text, InstallError)
 
 def _merge_developer_text(current: object, candidate: str) -> str:
     if not isinstance(current, str):
@@ -627,9 +539,9 @@ def prepare_plan(
     machine_id = _machine_id(code_home)
     executable = python_executable or sys.executable
     entries = _selected_assets(kit_root, indexed, code_home, machine_id)
-    integrations, _ = _integration_entries(kit_root, code_home, machine_id, executable)
+    integrations, outputs = _integration_entries(kit_root, code_home, machine_id, executable)
     now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-    return {
+    return _transaction["finish_plan"]({
         "schema_version": SCHEMA_VERSION,
         "kit_version": manifest.get("kit_version"),
         "prepared_at": now,
@@ -644,7 +556,7 @@ def prepare_plan(
         "entries": entries + integrations,
         "new_session_required": True,
         "hook_review_required": True,
-    }
+    }, outputs)
 
 
 def plan_bytes(plan: dict) -> bytes:
@@ -677,266 +589,19 @@ def _verify_plan(plan: dict, approved_sha256: str, kit_root: Path, code_home: Pa
 
     expected_assets = _selected_assets(kit_root, indexed, code_home, machine_id)
     expected_integrations, outputs = _integration_entries(kit_root, code_home, machine_id, executable)
-    expected = expected_assets + expected_integrations
-    planned = plan.get("entries")
-    if not isinstance(planned, list) or planned != expected:
+    expected = _transaction["finish_plan"]({**plan, "entries": expected_assets + expected_integrations}, outputs)
+    if plan_bytes(plan) != plan_bytes(expected):
         raise InstallError("Install plan entries no longer match current source and target state")
-    return expected, outputs
+    return expected["entries"], outputs
 
 
-def _backup_root(code_home: Path) -> Path:
-    parent = code_home / "cux-v3-backups"
-    macos = parent / "macos"
-    for directory in (parent, macos):
-        _assert_no_symlink(directory)
-        try:
-            info = directory.lstat()
-        except FileNotFoundError:
-            directory.mkdir(mode=0o700)
-            info = directory.lstat()
-        if not stat.S_ISDIR(info.st_mode):
-            raise InstallError(f"Backup path is not a directory: {directory}")
-    return macos
-
-
-def apply_plan(
-    plan: dict,
-    approved_sha256: str,
-    kit_root: os.PathLike[str] | str,
-    code_home: os.PathLike[str] | str,
-    *,
-    action: str = "apply",
-) -> dict:
-    """Apply an approved plan and retain only the copies needed for rollback."""
-    kit_root = _absolute(kit_root)
-    code_home = _absolute(code_home)
-    if action not in ("apply", "update"):
-        raise InstallError("Action must be apply or update")
-    if not code_home.is_dir():
-        raise InstallError("CODEX_HOME directory is missing")
-    entries, outputs = _verify_plan(plan, approved_sha256, kit_root, code_home)
-
-    current_by_target = {}
-    for entry in entries:
-        target = _target_path(code_home, entry["target"])
-        current_bytes = _read_optional(target)
-        current_hash = sha256(current_bytes) if current_bytes is not None else None
-        if current_hash != entry["before_sha256"]:
-            raise InstallError(f"Target changed after prepare: {entry['target']}")
-        current_by_target[entry["target"]] = (target, current_bytes, current_hash)
-
-    backup_parent = _backup_root(code_home)
-    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    transaction_root = backup_parent / f"{stamp}-{uuid.uuid4().hex[:8]}"
-    transaction_root.mkdir(mode=0o700)
-    snapshot_root = transaction_root / "snapshot"
-    snapshot_root.mkdir(mode=0o700)
-
-    transaction_entries = []
-    for entry in entries:
-        target, current_bytes, current_hash = current_by_target[entry["target"]]
-        before_mode = None
-        snapshot_relative = None
-        if current_bytes is not None and current_hash != entry["after_sha256"]:
-            _, before_mode = _file_state(target)
-            snapshot_relative = "snapshot/" + entry["target"]
-            snapshot_path = _assert_below(transaction_root / snapshot_relative, transaction_root, label="Snapshot path")
-            _atomic_write(snapshot_path, current_bytes, mode=0o600 if before_mode is None else before_mode)
-            if sha256(snapshot_path.read_bytes()) != current_hash:
-                raise InstallError(f"Backup verification failed: {entry['target']}")
-        transaction_entries.append({
-            **entry,
-            "before_existed": current_bytes is not None,
-            "before_mode": before_mode,
-            "snapshot": snapshot_relative,
-        })
-
-    transaction = {
-        "schema_version": SCHEMA_VERSION,
-        "status": "applying",
-        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-        "kit_version": plan["kit_version"],
-        "kit_root": str(kit_root),
-        "codex_home": str(code_home),
-        "source_manifest_sha256": plan["source_manifest_sha256"],
-        "approved_plan_sha256": approved_sha256,
-        "machine_id": plan["machine_id"],
-        "hook_command": plan["hook_command"],
-        "hook_review_required": True,
-        "entries": transaction_entries,
-    }
-    transaction_path = transaction_root / "transaction.json"
-    _atomic_json(transaction_path, transaction)
-
-    try:
-        for entry in entries:
-            if entry["kind"] == "asset":
-                source = _source_path(kit_root, entry["source"])
-                source_bytes = source.read_bytes()
-                if entry["transform"] == "machine_registry_projection_v1":
-                    source_bytes = _project_registry(source_bytes, plan["machine_id"])
-                elif entry["transform"] != "copy":
-                    raise InstallError(f"Unsupported asset transform: {entry['transform']}")
-                payload = source_bytes
-            else:
-                payload = outputs[entry["target"]]
-            if sha256(payload) != entry["after_sha256"]:
-                raise InstallError(f"Prepared output changed: {entry['target']}")
-            target = _target_path(code_home, entry["target"])
-            current = _read_optional(target)
-            current_hash = sha256(current) if current is not None else None
-            if current_hash == entry["after_sha256"]:
-                continue
-            if current_hash != entry["before_sha256"]:
-                raise InstallError(f"Target changed during apply: {entry['target']}")
-            default_mode = 0o600 if entry["target"] in ("config.toml", "hooks.json") else 0o644
-            _atomic_write(target, payload, mode=default_mode)
-            if sha256(target.read_bytes()) != entry["after_sha256"]:
-                raise InstallError(f"Post-write SHA-256 mismatch: {entry['target']}")
-        for entry in entries:
-            target = _target_path(code_home, entry["target"])
-            current, _ = _file_state(target)
-            if current != entry["after_sha256"]:
-                raise InstallError(f"Install verification failed: {entry['target']}")
-    except Exception as exc:
-        transaction["status"] = "partial_failure"
-        state_bytes = _atomic_json(transaction_path, transaction)
-        raise InstallError(
-            f"Apply failed; rollback state is {transaction_path} "
-            f"(sha256 {sha256(state_bytes)}): {exc}"
-        ) from exc
-
-    transaction["status"] = "applied"
-    transaction["completed_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-    state_bytes = _atomic_json(transaction_path, transaction)
-    return {
-        "status": "APPLIED" if action == "apply" else "UPDATED",
-        "transaction": str(transaction_path),
-        "transaction_sha256": sha256(state_bytes),
-        "backup": str(snapshot_root),
-        "assets": sum(1 for entry in entries if entry["kind"] == "asset"),
-        "changed_files": sum(1 for entry in entries if entry["before_sha256"] != entry["after_sha256"]),
-        "hook_review_required": True,
-        "new_session_required": True,
-    }
-
-
-def _load_transaction(path: os.PathLike[str] | str, approved_sha256: str | None = None) -> tuple[dict, bytes, Path]:
-    transaction_path = _absolute(path)
-    _assert_no_symlink(transaction_path)
-    data = _read_optional(transaction_path)
-    if data is None:
-        raise InstallError("Transaction file is missing")
-    digest = sha256(data)
-    if approved_sha256 is not None and (not re.fullmatch(r"[a-f0-9]{64}", approved_sha256) or digest != approved_sha256):
-        raise InstallError("Approved transaction SHA-256 mismatch")
-    try:
-        transaction = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise InstallError("Transaction file is invalid UTF-8 JSON") from exc
-    if not isinstance(transaction, dict) or transaction.get("schema_version") != SCHEMA_VERSION:
-        raise InstallError("Unsupported transaction file")
-    transaction_home = transaction.get("codex_home")
-    if not isinstance(transaction_home, str):
-        raise InstallError("Transaction CODEX_HOME is invalid")
-    if not _path_below(transaction_path, _absolute(transaction_home)):
-        raise InstallError("Transaction is outside its CODEX_HOME")
-    return transaction, data, transaction_path
-
-
-def verify_transaction(
-    transaction_path: os.PathLike[str] | str,
-    code_home: os.PathLike[str] | str,
-) -> dict:
-    transaction, data, path = _load_transaction(transaction_path)
-    code_home = _absolute(code_home)
-    if transaction.get("codex_home") != str(code_home):
-        raise InstallError("Transaction belongs to another CODEX_HOME")
-    _check_global_override(code_home)
-    if transaction.get("status") != "applied":
-        raise InstallError(f"Transaction is not complete: {transaction.get('status')}")
-    entries = transaction.get("entries")
-    if not isinstance(entries, list):
-        raise InstallError("Transaction entries are invalid")
-    for entry in entries:
-        if not isinstance(entry, dict):
-            raise InstallError("Transaction entry is invalid")
-        target = _target_path(code_home, entry.get("target"))
-        current, _ = _file_state(target)
-        if current != entry.get("after_sha256"):
-            raise InstallError(f"Installed file changed: {entry.get('target')}")
-    return {
-        "status": "VERIFIED",
-        "transaction": str(path),
-        "transaction_sha256": sha256(data),
-        "verified_files": len(entries),
-        "hook_review_required": bool(transaction.get("hook_review_required", True)),
-    }
-
-
-def rollback_transaction(
-    transaction_path: os.PathLike[str] | str,
-    approved_sha256: str,
-    code_home: os.PathLike[str] | str,
-) -> dict:
-    transaction, data, path = _load_transaction(transaction_path, approved_sha256)
-    code_home = _absolute(code_home)
-    if transaction.get("codex_home") != str(code_home):
-        raise InstallError("Transaction belongs to another CODEX_HOME")
-    if transaction.get("status") not in ("applying", "partial_failure", "applied"):
-        raise InstallError(f"Transaction cannot be rolled back: {transaction.get('status')}")
-    entries = transaction.get("entries")
-    if not isinstance(entries, list):
-        raise InstallError("Transaction entries are invalid")
-
-    transaction_root = path.parent
-    restore_actions = []
-    for entry in entries:
-        if not isinstance(entry, dict):
-            raise InstallError("Transaction entry is invalid")
-        target_relative = _relative(entry.get("target"), field="transaction target")
-        target = _target_path(code_home, target_relative)
-        current, _ = _file_state(target)
-        allowed = {entry.get("before_sha256"), entry.get("after_sha256")}
-        if current not in allowed:
-            raise InstallError(f"Target changed after install; rollback refused: {target_relative}")
-        before_hash = entry.get("before_sha256")
-        after_hash = entry.get("after_sha256")
-        if current == before_hash or before_hash == after_hash:
-            continue
-        if entry.get("before_existed") is True:
-            snapshot_relative = _relative(entry.get("snapshot"), field="snapshot")
-            snapshot = _assert_below(transaction_root.joinpath(*PurePosixPath(snapshot_relative).parts), transaction_root, label="Snapshot")
-            snapshot_data = _read_optional(snapshot)
-            if snapshot_data is None or sha256(snapshot_data) != before_hash:
-                raise InstallError(f"Backup is missing or changed: {snapshot_relative}")
-            before_mode = entry.get("before_mode")
-            if not isinstance(before_mode, int):
-                raise InstallError(f"Backup mode is invalid: {snapshot_relative}")
-            restore_actions.append((target, snapshot_data, before_mode, current))
-        elif current == after_hash:
-            restore_actions.append((target, None, None, current))
-
-    for target, snapshot_data, before_mode, expected_current in restore_actions:
-        actual_current, _ = _file_state(target)
-        if actual_current != expected_current:
-            raise InstallError("Target changed during rollback; rollback stopped")
-        if snapshot_data is not None:
-            _atomic_write(target, snapshot_data, mode=before_mode)
-        else:
-            target.unlink()
-
-    for entry in entries:
-        target = _target_path(code_home, entry["target"])
-        current, _ = _file_state(target)
-        if current != entry.get("before_sha256"):
-            raise InstallError(f"Rollback verification failed: {entry['target']}")
-    return {
-        "status": "ROLLED_BACK",
-        "transaction": str(path),
-        "transaction_sha256": sha256(data),
-        "restored_files": sum(1 for entry in entries if entry.get("before_sha256") != entry.get("after_sha256")),
-    }
+_transaction = runpy.run_path(str(Path(__file__).with_name("install-macos-transaction.py")),
+                              init_globals={"api": SimpleNamespace(**globals())})
+apply_plan = _transaction["apply_plan"]
+verify_transaction = _transaction["verify_transaction"]
+rollback_transaction = _transaction["rollback_transaction"]
+_atomic_write = _transaction["_atomic_write"]
+_load_transaction = _transaction["_load_transaction"]
 
 
 def _default_code_home(value: str | None) -> Path:
@@ -991,7 +656,7 @@ def _cli() -> int:
                 raise InstallError("Plan output directory is missing")
             plan = prepare_plan(kit_root, code_home)
             data = plan_bytes(plan)
-            _atomic_write(output, data, mode=0o600)
+            _transaction["write_new"](output, data)
             _print_result({
                 "status": "PREPARED",
                 "plan": str(output),

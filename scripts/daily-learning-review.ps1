@@ -31,17 +31,14 @@ $sufficientData = ([int]$report.objective_events -ge [int]$report.minimum_total_
 $status = if (-not $sufficientData) { 'INSUFFICIENT_DATA' } elseif ($proposals.Count) { 'PROPOSALS_READY' } else { 'NO_MATERIAL_CHANGE' }
 $daily = [ordered]@{
     schema_version=2; generated_at=[DateTimeOffset]::UtcNow.ToString('o'); reviewer_machine_id=$machineId
-    source_machine_logs=@(Get-ChildItem -LiteralPath (Join-Path $projectRoot 'shared-state\routing-events') -Filter '*.jsonl' -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+    source_machine_logs=@($report.source_machine_logs)
     accepted_events=$report.accepted_events; objective_events=$report.objective_events; minimum_total_objective_events=$report.minimum_total_objective_events
     minimum_comparable_examples_per_route=$report.minimum_comparable_examples_per_route; skipped_events=$report.skipped_events; malformed_events=$report.malformed_events
     proposals=@($proposals); policy_changes_applied=$false; self_modification_allowed=$false; requires_user_confirmation=$true; creates_schedule=$false; status=$status
 }
 $shouldWrite = $WriteReport -and ($Diagnostic -or $proposals.Count -gt 0)
 if ($shouldWrite) {
-    $directory = Join-Path $projectRoot 'shared-state\daily-reviews'
-    if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory | Out-Null }
-    $file = Join-Path $directory ((Get-Date).ToString('yyyy-MM-dd') + '-' + $machineId + '.json')
-    Write-CuxAtomicText $file (($daily | ConvertTo-Json -Depth 10) + "`n")
+    $file = (Invoke-CuxRoutingStore 'review' @{report=$daily}).path
     [ordered]@{status=$status; report=$file; proposals=$proposals.Count; rules_changed=$false; schedule_created=$false; requires_user_confirmation=$true; diagnostic=[bool]$Diagnostic} | ConvertTo-Json
 } elseif ($WriteReport) {
     [ordered]@{status=('QUIET_' + $status); report=$null; proposals=0; rules_changed=$false; schedule_created=$false; requires_user_confirmation=$false; diagnostic=$false} | ConvertTo-Json

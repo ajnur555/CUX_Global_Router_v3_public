@@ -11,9 +11,13 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cux-v3" / "tools"))
 import cux_artifacts_telemetry as telemetry
+import cux_artifacts_binding as binding
+import cux_artifacts_migration as migration
+import cux_artifacts_project as project
 
 TOOLS = Path(__file__).resolve().parents[1] / "cux-v3" / "tools"
 ZONE_PROBE = """
@@ -41,29 +45,39 @@ class TelemetryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=Path(tempfile.gettempdir()).resolve())
         self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name).resolve() / "project"
+        root.mkdir()
+        self.project_root = root
+        self.home = Path(self.tmp.name).resolve() / "codex-home"
+        self.sid = "12345678-1234-1234-1234-123456789abc"
+        self.session = self.home / "sessions" / "2026" / "12" / f"rollout-{self.sid}.jsonl"
+        self.session.parent.mkdir(parents=True)
+        self.header = {"type": "session_meta", "payload": {"id": self.sid, "session_id": self.sid,
+                       "cwd": str(root), "runtime_workspace_roots": [str(root)]}}
+        self.session.write_text(json.dumps(self.header) + "\n", encoding="utf-8")
         patcher = mock.patch.dict(os.environ, {"XDG_DATA_HOME": self.tmp.name, "LOCALAPPDATA": self.tmp.name,
-                                               "CODEX_HOME": self.tmp.name, "HOME": self.tmp.name,
-                                               "CODEX_THREAD_ID": ""})
+                                               "CODEX_HOME": str(self.home), "HOME": self.tmp.name,
+                                               "CODEX_THREAD_ID": self.sid})
         patcher.start()
         self.addCleanup(patcher.stop)
-        path_patcher = mock.patch.object(telemetry, "event_path", return_value=Path(self.tmp.name) / "events.jsonl")
-        path_patcher.start()
-        self.addCleanup(path_patcher.stop)
+        project_id = "12345678-1234-1234-1234-123456789abd"
+        binding.bind({"thread": {"id": self.sid, "hostId": "local", "cwd": str(root)},
+                      "project": {"projectId": project_id, "hostId": "local", "path": str(root),
+                                  "rootPaths": [str(root)], "catalog_complete": True},
+                      "membership": {"id": self.sid, "projectId": project_id, "hostId": "local",
+                                     "cwd": str(root), "history_complete": True},
+                      "native_ref": "test:project", "connection": "not_connected", "device_id": None,
+                      "device_ref": None, "owners": [], "registration_operator": None})
 
     def cli_event_path(self):
-        root = Path(self.tmp.name)
-        if os.name == "nt":
-            return root / "CUX" / "telemetry" / "events.jsonl"
-        if sys.platform == "darwin":
-            return root / "Library" / "Application Support" / "CUX" / "telemetry" / "events.jsonl"
-        return root / "cux" / "telemetry" / "events.jsonl"
+        return telemetry.event_path()
 
     def run_isolated(self, command, input_text=None, extra_env=None):
         event_path = self.cli_event_path()
         prior = event_path.read_text(encoding="utf-8").splitlines() if event_path.exists() else []
         env = dict(os.environ)
         env.update({"LOCALAPPDATA": self.tmp.name, "XDG_DATA_HOME": self.tmp.name,
-                    "CODEX_HOME": self.tmp.name, "HOME": self.tmp.name})
+                    "CODEX_HOME": str(self.home), "HOME": self.tmp.name})
         if extra_env:
             env.update(extra_env)
         result = subprocess.run(
@@ -90,8 +104,18 @@ class TelemetryTests(unittest.TestCase):
         tasks.mkdir()
         result, guard = self.run_cli("cux_stream_guard.py", "--stage", "wip", "--tasks-dir", tasks)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        result, packet_event = self.run_cli("cux_packet.py", "validate", "--packet", self.packet_path())
+        packet_path, ledger_path, ctx, unit = self.packet_path()
+        result, packet_event = self.run_cli("cux_packet.py", "validate", "--packet", packet_path)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["role"], "reviewer")
+        result, read_event = self.run_cli("cux_packet.py", "consume-read", "--packet", packet_path,
+                                          "--ledger", ledger_path)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["reads"], 1)
+        state = migration.read_unit(ctx, unit)
+        self.assertEqual(set(state), {"packet.json", "proof.txt", "review-read-budget.json"})
+        ledger_state = json.loads(state["review-read-budget.json"].decode())
+        self.assertEqual((ledger_state["stage_id"], ledger_state["reads"]), ("stage-1", 1))
         result, hook = self.run_cli("cux_prompt_hook.py", "--status")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         request = {"action": "bootstrap_status", "source_thread_id": "12345678-1234-1234-1234-123456789abc",
@@ -105,33 +129,43 @@ class TelemetryTests(unittest.TestCase):
                          ("cux_stream_guard", "wip", "ok"))
         self.assertEqual((packet_event["tool"], packet_event["stage"], packet_event["status"]),
                          ("cux_packet", "validate", "ok"))
+        self.assertEqual((read_event["tool"], read_event["stage"], read_event["status"]),
+                         ("cux_packet", "consume-read", "ok"))
         self.assertEqual((hook["tool"], hook["stage"], hook["rotation_status"]),
                          ("cux_prompt_hook", "pending", "pending"))
         self.assertEqual((handoff["tool"], handoff["stage"], handoff["status"]),
                          ("cux_handoff", "bootstrap_status", "blocked"))
 
     def packet_path(self):
-        root = Path(self.tmp.name)
-        source = root / "source.txt"
-        proof = root / "proof.txt"
+        source = self.project_root / "source.txt"
         source.write_text("source", encoding="utf-8")
-        proof.write_text("receipt", encoding="utf-8")
-        def digest(path):
-            return hashlib.sha256(path.read_bytes()).hexdigest()
+        proof = b"receipt"
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        ctx = project.resolve_project_context()
+        task = str(uuid.uuid4())
+        binding.assign_owner({"object": f"tasks/{task}", "host_id": ctx.host_id, "exclusive": True,
+                              "basis": "isolated telemetry packet", "evidence_ref": "isolated telemetry packet"})
+        unit = f"tasks/{task}"
+        ledger_name = "review-read-budget.json"
 
         packet = {
             "schema_version": 1, "role": "reviewer", "stage_id": "stage-1", "goal": "review",
             "revision": "v1", "environment_digest": "env-v1", "conditions_digest": "criteria-v1",
-            "source_root": str(root), "invariants": ["preserve"], "criteria": ["check"],
+            "source_root": str(self.project_root), "invariants": ["preserve"], "criteria": ["check"],
             "non_goals": ["publish"], "read_budget": 2,
-            "files": [{"path": "source.txt", "sha256": digest(source)}],
+            "files": [{"path": "source.txt", "sha256": digest(source.read_bytes())}],
             "reviewer_delivery": {"path": "proof.txt", "sha256": digest(proof),
                                   "available_chars": 100, "available_lines": 10},
             "evidence": [{"path": "proof.txt", "sha256": digest(proof), "scope": "test", "status": "pass"}],
         }
-        path = root / "packet.json"
-        path.write_text(json.dumps(packet), encoding="utf-8")
-        return path
+        members = {"packet.json": json.dumps(packet).encode(), "proof.txt": proof, ledger_name: None}
+        migration.attest_unit(ctx, unit, {
+            "kind": "new", "evidence_ref": "isolated telemetry packet", "revision": "v1",
+            "members": dict.fromkeys(members),
+        })
+        migration.write_unit(ctx, unit, members)
+        return (project.project_artifact_path(ctx, unit + "/packet.json"),
+                project.project_artifact_path(ctx, unit + "/" + ledger_name), ctx, unit)
 
     def test_zone_checks_keep_warning_and_nested_event_distinct_at_2500(self):
         tasks = Path(self.tmp.name) / "tasks"
@@ -279,7 +313,7 @@ class TelemetryTests(unittest.TestCase):
 
         env = dict(os.environ)
         env.update({"LOCALAPPDATA": self.tmp.name, "XDG_DATA_HOME": self.tmp.name,
-                    "CODEX_HOME": self.tmp.name, "HOME": self.tmp.name})
+                    "CODEX_HOME": str(self.home), "HOME": self.tmp.name})
         xray = subprocess.run(
             [sys.executable, "-I", "-B", str(TOOLS / "cux_artifacts_telemetry.py"), "--xray", "--hours", "1"],
             cwd=self.tmp.name, env=env, capture_output=True, text=True, timeout=30, check=False)
@@ -298,11 +332,9 @@ class TelemetryTests(unittest.TestCase):
 
     def test_current_session_metadata_only(self):
         sid = "12345678-1234-1234-1234-123456789abc"
-        root = Path(self.tmp.name) / "sessions"
-        root.mkdir()
-        path = root / ("rollout-" + sid + ".jsonl")
+        path = self.session
         rows = [
-            {"type": "session_meta", "payload": {"id": sid}},
+            self.header,
             {"type": "response_item", "payload": {"type": "function_call", "name": "spawn_agent", "arguments": "private"}},
             {"type": "event_msg", "payload": {"type": "token_count", "info": {
                 "last_token_usage": {"input_tokens": 9}, "total_token_usage": {"input_tokens": 9,
@@ -331,11 +363,11 @@ class TelemetryTests(unittest.TestCase):
         event_path.write_text("\n".join(json.dumps(row) for row in rows) + "\nnot-json\n", encoding="utf-8")
 
         sid = "12345678-1234-1234-1234-123456789abc"
-        codex_home = Path(self.tmp.name) / "codex-home"
+        codex_home = self.home
         session = codex_home / "sessions" / "2026" / "12" / f"rollout-{sid}.jsonl"
-        session.parent.mkdir(parents=True)
+        session.parent.mkdir(parents=True, exist_ok=True)
         session.write_text("\n".join(json.dumps(row) for row in [
-            {"type": "session_meta", "payload": {"id": sid}},
+            self.header,
             {"type": "response_item", "payload": {"type": "function_call", "name": "spawn_agent",
                                                        "arguments": "PRIVATE_TRANSCRIPT /sensitive/path"}},
             {"type": "event_msg", "payload": {"type": "token_count", "info": {

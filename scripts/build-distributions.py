@@ -37,7 +37,7 @@ def portable_path(value: object) -> str:
     ):
         raise ValueError(f"Invalid portable path: {value}")
     parts = {part.casefold() for part in path.parts}
-    if parts & {".git", "private", "public-overrides", "backups", "__pycache__"} or (
+    if parts & {".git", ".cux", "private", "public-overrides", "backups", "__pycache__"} or (
         path.name.casefold() in {"manifest.json", "auth.json", ".env"}
         or (path.name.casefold() == "config.toml" and value != "tests/fixtures/config.toml")
         or path.name.casefold().startswith(".env.")

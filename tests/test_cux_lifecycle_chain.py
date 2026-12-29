@@ -1,6 +1,7 @@
 """Regression coverage for continuous local assignment succession."""
 import hashlib
 import json
+import os
 import sys
 import unittest
 import uuid
@@ -8,11 +9,11 @@ from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_cux_primary as primary_tests
 import test_cux_routine_client as routine_tests
+import test_cux_routine_client_device_grants as project_tests
 import cux_own_project as own
 import cux_routine_client as core
 
@@ -79,15 +80,8 @@ class LifecycleChainTests(unittest.TestCase):
                 verifier = fixture.prepare(profile, mode)
                 fixture.confirm_and_reopen(verifier)
                 item = fixture.item
-                actor = [item.thread_id]
                 contexts = {verifier: fixture.context}
-                roots, active = {}, [None]
-                stack.enter_context(patch.object(core.handoff, "_current_thread_id", side_effect=lambda: actor[0]))
-                stack.enter_context(patch.object(core.handoff, "_test_root",
-                    side_effect=lambda _, source, **kw: roots[source]))
-                stack.enter_context(patch.object(core.handoff, "_safe_root", side_effect=lambda root, **kw: root))
-                stack.enter_context(patch.object(core.handoff, "_read_receipt",
-                    side_effect=lambda path: json.loads(path.read_text(encoding="utf-8"))))
+                active = [None]
                 stack.enter_context(patch.object(core.handoff, "handle",
                     return_value=dict(ownership_released=True, successor_accepted=True)))
                 stack.enter_context(patch.object(core, "created_context",
@@ -122,19 +116,15 @@ class LifecycleChainTests(unittest.TestCase):
                 check_courier_failure = mode is None and profile == "reader"
                 for generation in range(2):
                     successor = uid()
-                    digest = str(generation + 1) * 64
-                    operation = str(uuid.uuid5(uuid.UUID(item.thread_id), digest))
-                    root = fixture.root / ("handoff-" + item.thread_id)
-                    root.mkdir()
-                    roots[item.thread_id] = root
                     receipt = dict(schema_version=2, state="created", creation_attempt=1,
-                        operation_id=operation, handoff_sha256=digest, source_thread_id=item.thread_id,
+                        source_thread_id=item.thread_id,
                         successor_thread_id=successor, successor_title="Task v1." + str(generation + 2),
                         project_id=item.native_project_id, canonical_direction=item.direction_id,
                         project_connection="connected", ownership_release=None, successor_acceptance=None,
                         creation_attempts=[dict(result="created", creation_attempt=1,
-                            operation_id=operation, successor_thread_id=successor)])
-                    (root / "CREATION-RECEIPT.json").write_text(json.dumps(receipt), encoding="utf-8")
+                            successor_thread_id=successor)])
+                    root = project_tests.bind_context(fixture, fixture.root, item.thread_id, receipt, item.device_id)
+                    operation, digest = receipt["operation_id"], receipt["handoff_sha256"]
                     active[0] = core.LocalContext(root, "source", item.thread_id, receipt, item.created_epoch + 1)
                     options = dict(source_kind="primary") if generation == 0 else dict(
                         source_kind="routine", previous_source_id=previous_source,
@@ -145,7 +135,7 @@ class LifecycleChainTests(unittest.TestCase):
                     source = source_client()
                     if check_r4_failures and generation == 1:
                         self.assert_r4_context_drift_refused(contexts, previous_verifier, source_client)
-                    actor[0] = successor
+                    os.environ["CODEX_THREAD_ID"] = successor
                     target = replace(item, thread_id=successor, created_epoch=active[0].created_epoch,
                         issuer_grant_id=None, token_id=None,
                         previous=core.PreviousAssignment(operation, item.thread_id, item.device_id, item.token_id)
@@ -171,7 +161,7 @@ class LifecycleChainTests(unittest.TestCase):
                         created_epoch=target.created_epoch, project_token_hash=fingerprint, profile=profile,
                         api_only=target.api_only, courier_continuity=target.courier_continuity)
                     expected[0] = binding
-                    actor[0] = item.thread_id
+                    os.environ["CODEX_THREAD_ID"] = item.thread_id
                     if check_r4_failures and generation == 1:
                         before = actions.count("stage")
                         self.assert_r4_context_drift_refused(contexts, previous_verifier,
@@ -180,7 +170,7 @@ class LifecycleChainTests(unittest.TestCase):
                     self.assertEqual(source.stage_once(binding)["state"], "pending")
                     target_complete = replace(target, token_id=uuid.uuid4().hex)
                     contexts[fingerprint] = context_for(target_complete)
-                    actor[0] = successor
+                    os.environ["CODEX_THREAD_ID"] = successor
                     before = actions.count("confirm")
                     if check_r4_failures and generation == 0:
                         for candidate, predecessor_id in (
@@ -252,17 +242,12 @@ class LifecycleChainTests(unittest.TestCase):
                 fixture = routine_tests.NamedRecipientTests()
                 fixture.setUp()
                 stack.callback(fixture.doCleanups)
-                stack.enter_context(patch.object(core, "sys", SimpleNamespace(platform="win32", modules=sys.modules)))
                 fixture.set_profile(profile)
                 pre = fixture.prepare()
                 fixture.client().bind_pregrant()
                 fixture.net.side_effect = fixture.frames
                 proof = fixture.client().confirm_once()
                 self.assertTrue(proof["current"])
-                stack.enter_context(patch.object(core.handoff, "_test_root", return_value=fixture.ctx.root))
-                stack.enter_context(patch.object(core.handoff, "_safe_root", side_effect=lambda root, **kw: root))
-                stack.enter_context(patch.object(core.handoff, "_read_receipt",
-                    side_effect=lambda path: json.loads(path.read_text(encoding="utf-8"))))
                 stack.enter_context(patch.object(core.handoff, "handle",
                     return_value=dict(ownership_released=True, successor_accepted=True)))
                 stack.enter_context(patch.object(core, "prepared_source", return_value=dict(operation_id=uid())))
@@ -282,14 +267,9 @@ class LifecycleChainTests(unittest.TestCase):
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         with ExitStack() as stack:
-            stack.enter_context(patch.object(core, "sys", SimpleNamespace(platform="win32", modules=sys.modules)))
-            stack.enter_context(patch.object(core.handoff, "_safe_root", side_effect=lambda root, **kw: root))
             stack.enter_context(patch.object(core, "prepared_source", side_effect=lambda *args: {
                 key: fixture.ctx.receipt[key] for key in ("operation_id", "handoff_sha256")}))
-            roots = {fixture.ctx.actor: fixture.ctx.root}
             digests = {fixture.ctx.actor: fixture.ctx.receipt["handoff_sha256"]}
-            stack.enter_context(patch.object(core.handoff, "_test_root",
-                side_effect=lambda _, source, **kw: roots[source]))
             stack.enter_context(patch.object(core.handoff, "handle", side_effect=lambda request:
                 dict(ownership_released=True, successor_accepted=True,
                      handoff_sha256=digests[request["source_thread_id"]])))
@@ -307,7 +287,7 @@ class LifecycleChainTests(unittest.TestCase):
                         fixture.pair.reader.device_id, fixture.members[role]["source_token_id"]))
                     for role in fixture.roles]
                 pair = core.OrdinaryRoles(*items)
-                fixture.actor.return_value = pair.reader.thread_id
+                os.environ["CODEX_THREAD_ID"] = pair.reader.thread_id
                 for role in fixture.roles:
                     item = getattr(pair, role)
                     fixture.net.side_effect = [(200, projects[role])] * 3
@@ -316,30 +296,27 @@ class LifecycleChainTests(unittest.TestCase):
                     old = fixture.dst
                     source = pair.reader.thread_id
                     successor = uid()
-                    digest = "f" * 64
-                    operation = str(uuid.uuid5(uuid.UUID(source), digest))
-                    root = old.root / "next-handoff"
-                    root.mkdir()
-                    roots[source] = root
                     receipt = dict(old.receipt, source_thread_id=source, successor_thread_id=successor,
-                        operation_id=operation, handoff_sha256=digest, successor_title="Task v1.3")
+                                   successor_title="Task v1.3")
                     receipt["creation_attempts"] = [dict(result="created", creation_attempt=1,
-                        operation_id=operation, successor_thread_id=successor)]
-                    digests[source] = digest
+                        successor_thread_id=successor)]
+                    base = Path(os.environ["CODEX_HOME"]).parent
+                    root = project_tests.bind_context(fixture, base, source, receipt, pair.reader.device_id)
+                    operation, digests[source] = receipt["operation_id"], receipt["handoff_sha256"]
                     fixture.ctx = core.LocalContext(root, "source", source, receipt, pair.reader.created_epoch + 1)
                     fixture.dst = replace(fixture.ctx, role="successor", actor=successor)
                     fixture.pair, fixture.operation = pair, operation
                     fixture.members = {role: dict(source_token_id=getattr(pair, role).token_id,
                         successor_token_id=uuid.uuid4().hex, origin=pair.origin(role),
                         scopes=list(core._ROLE_SCOPES[role])) for role in fixture.roles}
-                    fixture.actor.return_value = source
+                    os.environ["CODEX_THREAD_ID"] = source
                     fixture.net.side_effect = [(200, projects[r]) for r in fixture.roles]
                     next_source = core.RoleSetSource(pair, fixture.native)
                     fixture.prepare()
                     fixture.net.side_effect = ([(200, projects[r]) for r in fixture.roles] +
                         [(200, fixture.status("reader", 1)), (200, fixture.status("author"))] + fixture.reads())
                     self.assertEqual(next_source.stage_once()["state"], "pending")
-                    fixture.actor.return_value = successor
+                    os.environ["CODEX_THREAD_ID"] = successor
                     next_recipient = core.RoleSetRecipient(pair, fixture.native)
                     fixture.net.side_effect = fixture.confirmations()
                     self.assertEqual(next_recipient.confirm_once()["receipt_sha256"], "e" * 64)

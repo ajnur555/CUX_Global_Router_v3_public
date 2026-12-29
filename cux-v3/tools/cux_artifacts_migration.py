@@ -1,0 +1,846 @@
+"""One-owner migration and revision checks for ordinary project artifact files.
+
+Only the actual main may attest a unit. The attestation is a projection of
+evidence main has independently checked; paths, hashes and a reference alone
+do not establish provenance or uninterrupted ownership. Callers must never
+pass unprotected secret material. Every writer of a managed unit must use this
+module and must not already hold its unit lock.
+"""
+
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import threading
+import uuid
+
+if sys.flags.isolated:
+    _tools_dir = str(Path(__file__).resolve().parent)
+    if _tools_dir not in sys.path:
+        sys.path.insert(0, _tools_dir)
+
+import cux_artifacts_project as project
+
+
+class MigrationError(ValueError):
+    pass
+
+
+_writer_state = threading.local()
+_NO_EXPECTED_MARKER = object()
+
+
+@contextmanager
+def handoff_writers(ctx, unit):
+    """Serialize handoff writers on this confirmed project and device.
+
+    Lock order: project handoff writers, operation, unit. Other artifact
+    groups keep their existing locks. This is not a cross-device lock.
+    """
+    if not isinstance(unit, str) or not unit.startswith("handoffs/"):
+        yield
+        return
+    key = (os.getpid(), ctx.project_root, ctx.project_id, ctx.host_id)
+    held = getattr(_writer_state, "key", None)
+    if held is not None:
+        if held != key:
+            raise MigrationError("nested handoff writer context differs")
+        yield
+        return
+    with project.project_lock(ctx, "locks/" + ctx.host_id + "/handoff-writers"):
+        _writer_state.key = key
+        try:
+            yield
+        finally:
+            del _writer_state.key
+
+
+_HANDOFF_MEMBERS = frozenset({
+    "HANDOFF.md",
+    "CREATION-RECEIPT.json",
+    "DIRECTION-RECONCILIATION.json",
+})
+
+
+def _digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _json(data):
+    return (json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise MigrationError("duplicate marker field")
+        result[key] = value
+    return result
+
+
+def _unit(ctx, unit):
+    if project.resolve_project_context() != ctx:
+        raise MigrationError("confirmed current project binding required")
+    parts = project._relative_parts(unit)
+    if len(parts) < 2 or parts[0] in {"migrations", "project-bindings", "locks"}:
+        raise MigrationError("invalid unit")
+    if (parts[0] == "rotation" and len(parts) == 3 and "." not in parts[2]
+            and parts[2] != ctx.thread_id):
+        raise MigrationError("rotation unit belongs to another thread")
+    if parts[0] == "credentials":
+        raise MigrationError("credentials require their protected owner-specific storage")
+    # Apply the same scope and shared-owner checks as writes to the real unit.
+    project._validate_scope(ctx, parts, writing=True)
+    project._require_shared_owner(ctx, unit, parts)
+    return unit
+
+
+def _member(unit, name):
+    if name == ".":
+        return unit
+    project._relative_parts(name)
+    if name.startswith("/"):
+        raise MigrationError("invalid member")
+    return unit + "/" + name
+
+
+def _marker(unit):
+    return "migrations/" + _digest(unit.encode("utf-8")) + ".json"
+
+
+def _text(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > 1024 or any(c in value for c in "\r\n\x00"):
+        raise MigrationError("nonempty evidence reference required")
+    return value
+
+
+def _read_marker(ctx, unit):
+    raw = project.read_project_artifact(ctx, _marker(unit))
+    try:
+        envelope = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs)
+        if (not isinstance(envelope, dict) or set(envelope) != {"body", "sha256"}
+                or _digest(_json(envelope["body"])) != envelope["sha256"]):
+            raise MigrationError("unit marker integrity mismatch")
+        obj = envelope["body"]
+        if (not isinstance(obj, dict) or obj.get("version") != 1 or obj.get("unit") != unit
+                or obj.get("project_id") != ctx.project_id or obj.get("host_id") != ctx.host_id
+                or obj.get("device_id") != ctx.device_id or obj.get("state") not in {"authorized", "started", "complete"}):
+            raise MigrationError("unit marker identity or state mismatch")
+        return obj, raw
+    except (UnicodeError, ValueError, TypeError) as exc:
+        raise MigrationError("invalid unit marker") from exc
+
+
+def _put_marker(ctx, unit, obj, *, expected_previous=_NO_EXPECTED_MARKER):
+    envelope = {"body": obj, "sha256": _digest(_json(obj))}
+    encoded = _json(envelope)
+    if expected_previous is _NO_EXPECTED_MARKER:
+        project.atomic_write_project_artifact(ctx, _marker(unit), encoded)
+    else:
+        project.atomic_write_project_artifact(
+            ctx, _marker(unit), encoded, expected_previous=expected_previous
+        )
+    if project.read_project_artifact(ctx, _marker(unit)) != encoded:
+        raise MigrationError("unit marker readback mismatch")
+    return encoded
+
+
+def _hashes(files):
+    if not isinstance(files, dict) or not files:
+        raise MigrationError("the complete unit must be nonempty")
+    if any(not isinstance(name, str) or (data is not None and not isinstance(data, bytes)) for name, data in files.items()):
+        raise MigrationError("members must map names to bytes or declared absence")
+    if "." in files and len(files) != 1:
+        raise MigrationError("a single-file unit cannot contain other members")
+    return {name: None if data is None else _digest(data) for name, data in sorted(files.items())}
+
+
+def _read_members(ctx, unit, hashes):
+    files = {}
+    for name, digest in hashes.items():
+        try:
+            data = project.read_project_artifact(ctx, _member(unit, name))
+        except FileNotFoundError:
+            if digest is not None:
+                raise
+            data = None
+        if digest is None and data is not None:
+            raise MigrationError("unexpected previously absent member")
+        files[name] = data
+    return files
+
+
+def _read_exact(path, *, aliases=None, name=None):
+    """Open precisely one attested source, without creating anything in A."""
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts:
+        raise MigrationError("legacy source must be an exact absolute path")
+    for component in tuple(reversed(path.parents)) + (path,):
+        info = component.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise MigrationError("legacy source contains a link or reparse point")
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise MigrationError("legacy source is not a regular file")
+    if not before.st_ino:
+        raise MigrationError("legacy physical identity is unavailable")
+    project._require_current_owner(path, before)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        opened = os.fstat(fd)
+        after = path.lstat()
+        if ((before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)
+                or (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino)
+                or not stat.S_ISREG(opened.st_mode)):
+            raise MigrationError("legacy source changed during open")
+        identity = (opened.st_dev, opened.st_ino)
+        revision = (opened.st_size, opened.st_mtime_ns)
+        if aliases is not None and identity in aliases:
+            previous_name, previous_revision, data = aliases[identity]
+            if previous_name != name or previous_revision != revision:
+                raise MigrationError("legacy physical alias differs in member or revision")
+        else:
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                data = stream.read()
+        end = os.fstat(fd)
+        final_path = path.lstat()
+        if ((end.st_size, end.st_mtime_ns) != (opened.st_size, opened.st_mtime_ns)
+                or (final_path.st_dev, final_path.st_ino) != (opened.st_dev, opened.st_ino)):
+            raise MigrationError("legacy source changed during read")
+        if aliases is not None:
+            aliases[identity] = (name, revision, data)
+        return data, identity
+    finally:
+        os.close(fd)
+
+
+def _legacy(ctx, marker):
+    unit, sources = marker["unit"], marker["sources"]
+    roots = _validate_legacy_sources(unit, sources)
+    kind = _legacy_parts(unit, sources)[0]
+    platform_kind = kind if sys.platform in {"linux", "darwin"} and kind != "zone-bindings" else None
+    return _read_legacy_roots(roots, sources, platform_kind=platform_kind)
+
+
+def _read_legacy_roots(roots, sources, *, platform_kind):
+    """Compare complete roots independently, sharing bytes only for physical aliases."""
+    result = None
+    aliases = {}
+    for root in roots:
+        candidate, missing = {}, []
+        for name, source in sources.items():
+            path = root if name == "." else root / Path(*project._relative_parts(name))
+            if source is None:
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    candidate[name] = None
+                    continue
+                raise MigrationError("legacy member declared absent is present")
+            try:
+                if platform_kind is not None:
+                    fs = __import__("cux_linux_fs" if sys.platform == "linux" else "cux_macos_fs")
+                    data = fs.read_file(platform_kind, path, None)
+                    checked, _ = _read_exact(path)
+                    if checked != data:
+                        raise MigrationError("legacy source changed during platform-checked read")
+                else:
+                    data, _ = _read_exact(path, aliases=aliases, name=name)
+            except FileNotFoundError:
+                missing.append(name)
+                continue
+            if _digest(data) != source["sha256"]:
+                raise MigrationError("legacy source revision differs")
+            candidate[name] = data
+        present_count = sum(1 for name, source in sources.items() if source is not None and name in candidate)
+        if missing and present_count:
+            raise MigrationError("legacy root has an incomplete unit")
+        if missing:
+            continue
+        if result is not None and result != candidate:
+            raise MigrationError("legacy root compositions disagree")
+        result = candidate
+    if result is None:
+        raise MigrationError("legacy unit is absent")
+    return result
+
+
+def _check_msix_redirect(path, checked, expected):
+    if len(expected) != 2 or path != expected[0] or checked != expected[1]:
+        raise MigrationError("legacy redirect differs from exact nominal/MSIX location")
+    nominal = project._existing_info(path)
+    cached = project._existing_info(checked)
+    if nominal is None and cached is None:
+        return  # A declared absence still has two exact locations.
+    if nominal is None or cached is None or not nominal.st_ino or not project._same_file(nominal, cached):
+        raise MigrationError("legacy nominal/MSIX redirect is not a physical alias")
+
+
+def ctx_rotation_id(sources):
+    """Return the UUID only for the complete, exact legacy rotation pair."""
+    if not isinstance(sources, dict) or len(sources) != 2:
+        return None
+    for name in sources:
+        match = re.fullmatch(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json", name)
+        if match and set(sources) == {name, match.group(1) + ".sticky.json"}:
+            return match.group(1)
+    return None
+
+
+def _legacy_parts(unit, sources):
+    parts = project._relative_parts(unit)
+    if (len(parts) == 3 and parts[0] == "tasks"
+            and re.fullmatch(r"routine-[0-9a-f-]{36}", parts[1])):
+        source, operation = parts[1][8:], parts[2]
+        if (str(uuid.UUID(source)) != source or str(uuid.UUID(operation)) != operation
+                or any(not re.fullmatch(r"(?:routine|APP4|roles)-" + operation + r"-[a-z4-]+\.json", name)
+                       for name in sources)):
+            raise MigrationError("invalid legacy Routine journal address")
+        return "handoffs", source
+    return parts
+
+
+def _validate_legacy_sources(unit, sources):
+    """Map a unit to exact previous locations; never create old storage."""
+    parts = _legacy_parts(unit, sources)
+    kind = parts[0]
+    if kind == "tasks" and len(parts) not in (2, 3):
+        raise MigrationError("task unit must identify a task or stage")
+    if kind == "handoffs" and len(parts) != 2:
+        raise MigrationError("handoff unit must identify a handoff")
+    if kind in {"rotation", "zone-bindings"} and len(parts) < 2:
+        raise MigrationError("host unit required")
+    if kind not in {"tasks", "handoffs", "rotation", "zone-bindings"}:
+        raise MigrationError("legacy unit root is not supported")
+    if not isinstance(sources, dict) or not sources:
+        raise MigrationError("legacy composition required")
+    suffix = parts[1:] if kind in {"tasks", "handoffs"} else parts[2:]
+    rotation_pair = (kind == "rotation" and len(parts) == 3
+                     and parts[2] == ctx_rotation_id(sources))
+    if kind == "zone-bindings":
+        home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+        if not home.is_absolute() or ".." in home.parts:
+            raise MigrationError("CODEX_HOME must be absolute")
+        roots = [home / "cux-zone-bindings"]
+    elif os.name == "nt":
+        import cux_artifacts as artifacts
+        root_kind = "cux_tasks"
+        if kind == "handoffs":
+            keys = [key for key in artifacts._PRIVATE_ARTIFACT_ROOTS if key.endswith("_handoffs")]
+            if len(keys) != 1:
+                raise MigrationError("one allowlisted legacy handoff root required")
+            root_kind = keys[0]
+        nominal, _, family, api = artifacts._allowlisted_root_context(root_kind)
+        if kind == "rotation":
+            nominal = nominal.parent / "rotation"
+        roots = [nominal]
+        if family == artifacts._CODEX_PACKAGE_FAMILY_NAME:
+            private = (Path(api.known_local_app_data()) / "Packages" / family / "LocalCache" / "Local")
+            private = private.joinpath(*artifacts._PRIVATE_ARTIFACT_ROOTS[root_kind])
+            roots.append(private.parent / "rotation" if kind == "rotation" else private)
+    elif sys.platform in {"linux", "darwin"}:
+        fs = __import__("cux_linux_fs" if sys.platform == "linux" else "cux_macos_fs")
+        roots = [fs.root(kind, create=False)]
+    else:
+        raise MigrationError("legacy platform root is not supported")
+    base_roots = roots
+    roots = base_roots if rotation_pair else [root.joinpath(*suffix) for root in base_roots]
+    for name, source in sources.items():
+        if name == "." and kind in {"tasks", "handoffs"}:
+            raise MigrationError("legacy shared unit requires explicit members")
+        expected = [root if name == "." else root / Path(*project._relative_parts(name)) for root in roots]
+        if kind == "rotation" and any(
+            not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?:\.sticky)?\.json" if rotation_pair else r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\.json", path.name)
+            or path.parent != base for path, base in zip(expected, base_roots)
+        ):
+            raise MigrationError("rotation source must be an exact state file")
+        if kind == "zone-bindings" and any(
+            not re.fullmatch(r"[0-9a-f]+-(?:[0-9a-f]+|main)\.json", path.name)
+            or path.parent != base for path, base in zip(expected, base_roots)
+        ):
+            raise MigrationError("zone binding source must be an exact principal file")
+        if os.name == "nt" and kind != "zone-bindings":
+            for path in expected:
+                if kind == "rotation":
+                    checked = artifacts.validate_artifact_path(path, legacy_read=True)
+                else:
+                    checked = artifacts._validate_allowlisted_artifact_path(path, root_kind=root_kind)
+                if checked != path:
+                    _check_msix_redirect(path, checked, expected)
+        if source is None:
+            continue
+        paths = source["paths"]
+        if len(paths) != len(expected) or any(Path(path) != expected[i] for i, path in enumerate(paths)):
+            raise MigrationError("legacy path differs from exact nominal/MSIX location")
+    if not any(source is not None for source in sources.values()):
+        raise MigrationError("legacy composition needs an existing member")
+    return roots
+
+
+def attest_unit(ctx, unit, evidence):
+    """Save main's independently checked first-use evidence, once per unit.
+
+    evidence: {kind: 'new'|'legacy', evidence_ref, revision, members}.
+    members maps names to null for new/absent members, or to {sha256, paths}
+    for existing legacy members. The name '.' denotes exactly the unit file.
+    Each paths list is the exact nominal/MSIX location(s) verified by main;
+    this function does not search for other files or validate provenance.
+    """
+    if os.environ.get("CODEX_THREAD_ID") != ctx.thread_id or project.resolve_project_context() != ctx:
+        raise MigrationError("actual confirmed main is required")
+    _unit(ctx, unit)
+    if not isinstance(evidence, dict) or set(evidence) != {"kind", "evidence_ref", "revision", "members"}:
+        raise MigrationError("complete main evidence required")
+    kind = evidence["kind"]
+    if kind not in {"new", "legacy"}:
+        raise MigrationError("invalid first-use kind")
+    _text(evidence["evidence_ref"])
+    _text(evidence["revision"])
+    members = evidence["members"]
+    if not isinstance(members, dict) or not members:
+        raise MigrationError("exact unit members required")
+    for name, source in members.items():
+        _member(unit, name)
+        if kind == "new":
+            if source is not None:
+                raise MigrationError("new unit cannot have legacy sources")
+        elif source is not None and (not isinstance(source, dict) or set(source) != {"sha256", "paths"}
+              or not isinstance(source["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", source["sha256"])
+              or not isinstance(source["paths"], list) or not source["paths"]
+              or any(not isinstance(p, str) or not Path(p).is_absolute() or ".." in Path(p).parts for p in source["paths"])):
+            raise MigrationError("exact legacy locations and revision hashes required")
+    if kind == "legacy":
+        _validate_legacy_sources(unit, members)
+    marker = {"version": 1, "unit": unit, "project_id": ctx.project_id, "host_id": ctx.host_id,
+              "device_id": ctx.device_id, "thread_id": ctx.thread_id, "kind": kind,
+              "evidence_ref": evidence["evidence_ref"], "revision": evidence["revision"],
+              "sources": members, "state": "authorized", "hashes": {}}
+    with handoff_writers(ctx, unit), project.project_lock(ctx, unit + "/.unit"):
+        _unit(ctx, unit)
+        try:
+            old, _ = _read_marker(ctx, unit)
+        except FileNotFoundError:
+            for name in members:
+                try:
+                    project.read_project_artifact(ctx, _member(unit, name))
+                except FileNotFoundError:
+                    continue
+                raise MigrationError("unmarked project member already exists")
+            _put_marker(ctx, unit, marker, expected_previous=None)
+        else:
+            if old != marker:
+                raise MigrationError("unit already attested or transitioned")
+
+
+def _read_unit_contents(ctx, unit, *, allow_new=False, single_file=False):
+    marker, raw = _read_marker(ctx, unit)
+    if single_file and (not isinstance(marker.get("sources"), dict) or set(marker["sources"]) != {"."}):
+        raise MigrationError("zone binding must be a single-file unit")
+    if marker["state"] == "authorized" and marker["kind"] == "new" and allow_new:
+        for name in marker["sources"]:
+            try:
+                project.read_project_artifact(ctx, _member(unit, name))
+            except FileNotFoundError:
+                continue
+            raise MigrationError("unmarked destination member already exists")
+        if project.read_project_artifact(ctx, _marker(unit)) != raw:
+            raise MigrationError("unit changed during new-unit read")
+        return None
+    if marker["state"] == "authorized" and marker["kind"] == "legacy":
+        for name in marker["sources"]:
+            try:
+                project.read_project_artifact(ctx, _member(unit, name))
+            except FileNotFoundError:
+                continue
+            raise MigrationError("unmarked destination member already exists")
+        files = _legacy(ctx, marker)
+        # A concurrent start must never return the older state.
+        if project.read_project_artifact(ctx, _marker(unit)) != raw:
+            raise MigrationError("unit changed during legacy read")
+        if single_file and (set(files) != {"."} or not isinstance(files["."], bytes)):
+            raise MigrationError("zone binding must be a single-file unit")
+        return files
+    if marker["state"] != "complete":
+        raise MigrationError("unit transition is incomplete")
+    hashes = marker.get("hashes")
+    if not isinstance(hashes, dict) or not hashes:
+        raise MigrationError("unit composition missing")
+    files = _read_members(ctx, unit, hashes)
+    if _hashes(files) != hashes or project.read_project_artifact(ctx, _marker(unit)) != raw:
+        raise MigrationError("unit revision or composition changed")
+    if single_file and (set(files) != {"."} or not isinstance(files["."], bytes)):
+        raise MigrationError("zone binding must be a single-file unit")
+    return files
+
+
+def read_unit(ctx, unit, *, allow_new=False):
+    """Read a complete unit; absence or damage never revives older state."""
+    _unit(ctx, unit)
+    return _read_unit_contents(ctx, unit, allow_new=allow_new)
+
+
+def read_handoff_receipt(ctx, unit):
+    """Read only the creation receipt for a preliminary handoff orphan check."""
+    parts = project._relative_parts(unit)
+    if (len(parts) != 2 or parts[0] != "handoffs"
+            or not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", parts[1])):
+        raise MigrationError("handoff unit must use a canonical UUID")
+    _unit(ctx, unit)
+    marker, raw = _read_marker(ctx, unit)
+    if marker.get("thread_id") != parts[1]:
+        raise MigrationError("handoff marker source identity differs from its unit")
+    names = {"HANDOFF.md", "CREATION-RECEIPT.json", "DIRECTION-RECONCILIATION.json"}
+    sources = marker.get("sources")
+    kind, state = marker.get("kind"), marker.get("state")
+    if kind == "legacy" and state in {"authorized", "complete"}:
+        if not isinstance(sources, dict) or set(sources) != names:
+            raise MigrationError("legacy handoff composition differs from the exact unit")
+        source_hashes = {}
+        for name in names:
+            source = sources[name]
+            if source is None and name == "DIRECTION-RECONCILIATION.json":
+                source_hashes[name] = None
+                continue
+            if (not isinstance(source, dict) or set(source) != {"sha256", "paths"}
+                    or not isinstance(source["sha256"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", source["sha256"])
+                    or not isinstance(source["paths"], list) or not source["paths"]
+                    or any(not isinstance(path, str) or not Path(path).is_absolute() or ".." in Path(path).parts
+                           for path in source["paths"])):
+                raise MigrationError("handoff legacy source evidence is incomplete")
+            source_hashes[name] = source["sha256"]
+    elif kind == "new" and state == "complete":
+        if not isinstance(sources, dict) or set(sources) != names or any(
+                source is not None for source in sources.values()):
+            raise MigrationError("new handoff source declaration is invalid")
+    else:
+        raise MigrationError("handoff transition is not an authorized legacy or complete unit")
+
+    def file_stamp(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+    def legacy_stamp(path):
+        path = Path(path)
+        try:
+            for component in tuple(reversed(path.parents)) + (path,):
+                info = component.lstat()
+                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                    raise MigrationError("legacy handoff source contains a link or reparse point")
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or not info.st_ino:
+            raise MigrationError("legacy handoff source is not a stable regular file")
+        project._require_current_owner(path, info)
+        return file_stamp(info)
+
+    def destination_absent():
+        for name in names:
+            path = project.project_artifact_path(ctx, _member(unit, name))
+            if project._existing_info(path) is not None:
+                raise MigrationError("authorized legacy handoff already has destination members")
+
+    if state == "authorized":
+        if marker.get("hashes") != {} or "target" in marker:
+            raise MigrationError("authorized legacy handoff has an unexpected transition")
+        roots = _validate_legacy_sources(unit, sources)
+        before = []
+        complete_roots = []
+        for root in roots:
+            row = {}
+            missing = False
+            present = 0
+            for name in names:
+                path = root / Path(*project._relative_parts(name))
+                stamp = legacy_stamp(path)
+                row[name] = stamp
+                if sources[name] is None:
+                    if stamp is not None:
+                        raise MigrationError("legacy handoff member declared absent is present")
+                elif stamp is None:
+                    missing = True
+                else:
+                    present += 1
+            if missing and present:
+                raise MigrationError("legacy handoff root has an incomplete unit")
+            before.append(row)
+            if not missing:
+                complete_roots.append(root)
+        if not complete_roots:
+            raise MigrationError("legacy handoff is absent")
+        destination_absent()
+
+        receipt_name = "CREATION-RECEIPT.json"
+        receipt = None
+        aliases = {}
+        for root in complete_roots:
+            path = root / receipt_name
+            data, _ = _read_exact(Path(path), aliases=aliases, name=receipt_name)
+            if _digest(data) != source_hashes[receipt_name]:
+                raise MigrationError("legacy creation receipt revision differs")
+            if receipt is not None and receipt != data:
+                raise MigrationError("legacy creation receipt roots disagree")
+            receipt = data
+        if receipt is None:
+            raise MigrationError("legacy creation receipt is absent")
+
+        for root, previous in zip(roots, before):
+            after = {name: legacy_stamp(root / Path(*project._relative_parts(name))) for name in names}
+            if after != previous:
+                raise MigrationError("legacy handoff composition changed during receipt read")
+        destination_absent()
+        if project.read_project_artifact(ctx, _marker(unit)) != raw:
+            raise MigrationError("handoff unit changed during legacy receipt read")
+        _unit(ctx, unit)
+        return receipt
+
+    hashes = marker.get("hashes")
+    if not isinstance(hashes, dict) or set(hashes) != names or "target" in marker:
+        raise MigrationError("complete handoff composition is invalid")
+    for name, value in hashes.items():
+        if value is None and name == "DIRECTION-RECONCILIATION.json":
+            if kind == "legacy" and sources[name] is not None:
+                raise MigrationError("complete legacy intent absence differs from its source")
+            continue
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise MigrationError("complete handoff member revision is invalid")
+
+    paths = {name: project.project_artifact_path(ctx, _member(unit, name)) for name in names}
+    before = {}
+    for name, path in paths.items():
+        if hashes[name] is None:
+            if project._existing_info(path) is not None:
+                raise MigrationError("absent optional handoff member is present")
+            before[name] = None
+            continue
+        try:
+            before[name] = file_stamp(project._regular_file(path))
+        except FileNotFoundError as exc:
+            raise MigrationError("complete handoff member is missing") from exc
+
+    receipt = project.read_project_artifact(ctx, _member(unit, "CREATION-RECEIPT.json"))
+    if _digest(receipt) != hashes["CREATION-RECEIPT.json"]:
+        raise MigrationError("complete creation receipt revision differs")
+    for name, path in paths.items():
+        if hashes[name] is None:
+            if project._existing_info(path) is not None:
+                raise MigrationError("absent optional handoff member is present")
+            continue
+        try:
+            after = file_stamp(project._regular_file(path))
+        except FileNotFoundError as exc:
+            raise MigrationError("complete handoff member is missing") from exc
+        if after != before[name]:
+            raise MigrationError("complete handoff composition changed during receipt read")
+    if project.read_project_artifact(ctx, _marker(unit)) != raw:
+        raise MigrationError("handoff unit changed during receipt read")
+    _unit(ctx, unit)
+    return receipt
+
+
+def read_zone_binding(event):
+    """Read only this runtime's attested main or direct-worker zone binding."""
+    try:
+        import cux_artifacts_binding as binding
+
+        ctx, session = binding.resolve_zone_project_context(event)
+        session_id = session["thread_id"]
+        agent_id = event.get("agent_id")
+        if agent_id is not None:
+            agent_id = binding._id(agent_id)
+        suffix = session_id.encode().hex() + "-" + (agent_id.encode().hex() if agent_id else "main")
+        if len(suffix) > 240:
+            raise MigrationError("zone binding identity is too long")
+        unit = f"zone-bindings/{ctx.host_id}/{suffix}.json"
+        parts = project._relative_parts(unit)
+        if (len(parts) != 3 or parts[0] != "zone-bindings" or parts[1] != ctx.host_id
+                or parts[2] != suffix + ".json"):
+            raise MigrationError("zone binding is outside the current host")
+        project._validate_scope(ctx, parts, writing=False)
+        files = _read_unit_contents(ctx, unit, allow_new=True, single_file=True)
+        if files is not None:
+            if set(files) != {"."} or not isinstance(files["."], bytes):
+                raise MigrationError("invalid zone binding unit")
+            try:
+                record = json.loads(files["."].decode("utf-8"), object_pairs_hook=_pairs)
+            except (UnicodeError, ValueError, TypeError) as exc:
+                raise MigrationError("invalid zone binding record") from exc
+            if (not isinstance(record, dict) or record.get("session_id") != session_id
+                    or record.get("agent_id") != agent_id or not isinstance(record.get("card"), dict)):
+                raise MigrationError("zone binding identity mismatch")
+            task_id = project._identifier(record["card"].get("id"), "task id")
+            binding._verify_zone_task_owner(ctx, session, f"tasks/{task_id}")
+        return ctx, files
+    except MigrationError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, UnicodeError, RuntimeError) as exc:
+        raise MigrationError("zone binding unavailable or invalid") from exc
+
+
+def _commit(ctx, unit, marker, files, *, expected_members, expected_marker):
+    hashes = _hashes(files)
+    if set(expected_members) != set(files):
+        raise MigrationError("expected unit composition differs")
+    for name in hashes:
+        _member(unit, name)
+    changed = {
+        name: data for name, data in files.items()
+        if data != expected_members[name]
+    }
+    if any(data is None and expected_members[name] is not None for name, data in changed.items()):
+        raise MigrationError("existing unit members cannot be silently removed")
+    marker = dict(marker, state="started", target=hashes)
+    started_raw = _put_marker(ctx, unit, marker, expected_previous=expected_marker)
+    for name, data in sorted(changed.items()):
+        if data is not None:
+            project.atomic_write_project_artifact(
+                ctx, _member(unit, name), data, expected_previous=expected_members[name]
+            )
+    actual = _read_members(ctx, unit, hashes)
+    if _hashes(actual) != hashes:
+        raise MigrationError("unit readback failed")
+    marker.update(state="complete", hashes=hashes)
+    marker.pop("target")
+    _put_marker(ctx, unit, marker, expected_previous=started_raw)
+
+
+def migrate_unit(ctx, unit):
+    _unit(ctx, unit)
+    with handoff_writers(ctx, unit), project.project_lock(ctx, unit + "/.unit"):
+        _unit(ctx, unit)
+        marker, marker_raw = _read_marker(ctx, unit)
+        if marker["state"] == "complete":
+            return read_unit(ctx, unit)
+        if marker["state"] != "authorized" or marker["kind"] != "legacy":
+            raise MigrationError("legacy transition not authorized or interrupted")
+        files = _legacy(ctx, marker)
+        for name in files:
+            try:
+                project.read_project_artifact(ctx, _member(unit, name))
+            except FileNotFoundError:
+                continue
+            raise MigrationError("unmarked destination member already exists")
+        _commit(
+            ctx, unit, marker, files,
+            expected_members={name: None for name in files}, expected_marker=marker_raw,
+        )
+        return files
+
+
+def write_unit(ctx, unit, files, *, expected=None):
+    _unit(ctx, unit)
+    with handoff_writers(ctx, unit), project.project_lock(ctx, unit + "/.unit"):
+        _unit(ctx, unit)
+        marker, marker_raw = _read_marker(ctx, unit)
+        if marker["state"] == "authorized" and marker["kind"] == "new":
+            if expected is not None:
+                raise MigrationError("first write must not supply a prior revision")
+            if set(files) != set(marker["sources"]):
+                raise MigrationError("first composition differs from main evidence")
+            for name in files:
+                try:
+                    project.read_project_artifact(ctx, _member(unit, name))
+                except FileNotFoundError:
+                    continue
+                raise MigrationError("unmarked destination member already exists")
+            expected_members = {name: None for name in files}
+        elif (marker["state"] == "authorized" and marker["kind"] == "legacy"
+              and unit.startswith(f"zone-bindings/{ctx.host_id}/")):
+            # Commit the replacement itself, never a transient active copy of
+            # the old grant. Recheck the attested source under the same lock.
+            if (set(files) != {"."} or not isinstance(files["."], bytes)
+                    or expected != _read_unit_contents(ctx, unit, single_file=True)):
+                raise MigrationError("expected zone binding revision changed")
+            expected_members = {".": None}
+        elif marker["state"] == "complete":
+            current = read_unit(ctx, unit)
+            if expected is None or expected != current:
+                raise MigrationError("expected unit revision changed")
+            if set(files) != set(marker["hashes"]):
+                raise MigrationError("changing the unit composition needs a separate transition")
+            if any(current[name] is not None and files[name] is None for name in current):
+                raise MigrationError("existing unit members cannot be silently removed")
+            expected_members = current
+        else:
+            raise MigrationError("unit transition is incomplete or legacy not migrated")
+        _commit(
+            ctx, unit, marker, files,
+            expected_members=expected_members, expected_marker=marker_raw,
+        )
+
+
+def _finish_unit(ctx, unit, expected_members=None, expected_thread_id=None):
+    """Finish only a fully present, independently verifiable interrupted write."""
+    _unit(ctx, unit)
+    with handoff_writers(ctx, unit), project.project_lock(ctx, unit + "/.unit"):
+        _unit(ctx, unit)
+        marker, marker_raw = _read_marker(ctx, unit)
+        target = marker.get("target")
+        if marker["state"] != "started" or not isinstance(target, dict) or not target:
+            raise MigrationError("no verifiable started transition")
+        if expected_members is not None:
+            sources = marker.get("sources")
+            if (marker.get("thread_id") != expected_thread_id
+                    or not isinstance(sources, dict) or set(sources) != expected_members
+                    or set(target) != expected_members):
+                raise MigrationError("interrupted handoff identity or composition differs")
+            required = {"HANDOFF.md", "CREATION-RECEIPT.json"}
+            if any(not isinstance(target[name], str)
+                   or not re.fullmatch(r"[0-9a-f]{64}", target[name]) for name in required):
+                raise MigrationError("interrupted handoff pair must be present")
+            intent_hash = target["DIRECTION-RECONCILIATION.json"]
+            if intent_hash is not None and (not isinstance(intent_hash, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", intent_hash)):
+                raise MigrationError("interrupted handoff intent is invalid")
+        actual = _read_members(ctx, unit, target)
+        if _hashes(actual) != target:
+            raise MigrationError("interrupted unit is incomplete or differs")
+        marker.update(state="complete", hashes=target)
+        marker.pop("target")
+        _put_marker(ctx, unit, marker, expected_previous=marker_raw)
+        return target
+
+
+def finish_unit(ctx, unit):
+    _finish_unit(ctx, unit)
+
+
+def finish_handoff(ctx, unit):
+    """Finish only the exact, owned lifecycle handoff unit."""
+    prefix = "handoffs/"
+    if not isinstance(unit, str) or not unit.startswith(prefix):
+        raise MigrationError("handoff unit must use a canonical UUID")
+    source_id = unit[len(prefix):]
+    try:
+        canonical = str(uuid.UUID(source_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise MigrationError("handoff unit must use a canonical UUID") from exc
+    if unit != prefix + canonical:
+        raise MigrationError("handoff unit must use a canonical UUID")
+    return _finish_unit(ctx, unit, expected_members=_HANDOFF_MEMBERS, expected_thread_id=canonical)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--stdin", action="store_true", required=True)
+    parser.parse_args()
+    request = json.load(sys.stdin, object_pairs_hook=_pairs)
+    if (isinstance(request, dict) and set(request) == {"action", "unit"}
+            and request["action"] == "finish_handoff"):
+        hashes = finish_handoff(project.resolve_project_context(), request["unit"])
+        print(json.dumps({"status": "finished", "unit": request["unit"], "hashes": hashes}))
+        return
+    if not isinstance(request, dict) or set(request) != {"unit", "evidence"}:
+        raise MigrationError("expected unit and evidence")
+    attest_unit(project.resolve_project_context(), request["unit"], request["evidence"])
+    print(json.dumps({"status": "attested"}))
+
+
+if __name__ == "__main__":
+    main()

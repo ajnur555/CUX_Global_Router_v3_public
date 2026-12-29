@@ -24,11 +24,16 @@ if sys.flags.isolated:
 import cux_handoff as handoff
 import cux_linux_credentials as linux_credentials
 import cux_macos_keychain as macos_keychain
+import cux_routine_client_project_storage as project_storage
 import cux_routine_evidence as source_evidence
+from cux_routine_evidence_legacy import _InitialLegacySource
 import cux_routine_client_creation as creation
+import cux_routine_client_store as routine_store
 import cux_routine_client_device_grants_storage as grant_storage
 import cux_routine_client_device_grants_flow as grant_flow
-from cux_routine_client_device_grants import RoutineError, _NoRedirect, _unique_fields, _uuid
+from cux_routine_client_device_grants import (
+    RoutineError, _NoRedirect, _unique_fields, _uuid, _document_hash,
+    _COORDINATOR_SCOPES, _READER_SCOPES, _CONTRIBUTOR_SCOPES, _NAMED_SCOPES)
 import cux_windows_dpapi as windows_dpapi
 from cux_native_epoch import MAX_RECORD_BYTES, parse_native_session_meta
 
@@ -186,23 +191,10 @@ def _revalidate(context):
 def _before_write(context):
     """Serialize short local writes with CUX's existing ownership-transition lock."""
     _revalidate(context)
-    lock = context.root / ".lock"
-    _guard_path(lock, missing=True)
-    try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except OSError:
-        raise RoutineError("handoff is locked or inaccessible; reconcile before continuing") from None
-    try:
-        try:
-            os.write(fd, str(os.getpid()).encode("ascii"))
-        finally:
-            os.close(fd)
+    with routine_store.locked(context.receipt["source_thread_id"]):
         # A release could have completed between the initial check and lock acquisition.
         _revalidate(context)
         yield
-    finally:
-        _guard_path(lock)
-        lock.unlink()
 
 
 def _expected_binding(context, expected, *, historical=False):
@@ -223,10 +215,13 @@ def _expected_binding(context, expected, *, historical=False):
 
 
 def _read_record(path):
-    _guard_path(path)
     try:
-        with path.open("rb") as stream:
-            raw = stream.read(16385)
+        if path.name.startswith("primary-"):
+            _guard_path(path)
+            with path.open("rb") as stream:
+                raw = stream.read(16385)
+        else:
+            raw = routine_store.record_bytes(path)
         if len(raw) > 16384:
             raise ValueError
         data = json.loads(raw, object_pairs_hook=_unique_fields)
@@ -241,6 +236,8 @@ def _write_record(path, data, *, idempotent=False):
     serialized = json.dumps(data, sort_keys=True, separators=(",", ":"))
     if len(serialized.encode("utf-8")) > 16384:
         raise RoutineError("Routine record exceeds the supported size")
+    if not path.name.startswith("primary-"):
+        return routine_store.write_record(path, data, serialized.encode("utf-8"), idempotent)
     _guard_path(path, missing=True)
     try:
         with path.open("x", encoding="utf-8") as stream:
@@ -285,7 +282,7 @@ class Journal:
             if type(r4) is not bool or (r4 and context.role != "successor"):
                 raise RoutineError("invalid Routine intent version")
             for event in ("result", "readback-pending", "readback-confirmed", "readback-unavailable"):
-                if _guard_path(self._event_path(event), missing=True):
+                if routine_store.exists(self._event_path(event)):
                     raise RoutineError("prior evidence exists; only exact-operation readback is allowed")
             record = {"role": context.role, "actor": context.actor, "binding": binding}
             if r4:
@@ -344,9 +341,9 @@ class Journal:
                 proof = self._proof(binding, receipt, state)
                 if state == "pending":
                     result_path = self._event_path("result")
-                    if _guard_path(self._event_path("readback-confirmed"), missing=True):
+                    if routine_store.exists(self._event_path("readback-confirmed")):
                         raise RoutineError("readback cannot regress from confirmed to pending")
-                    if context.role == "successor" and _guard_path(result_path, missing=True):
+                    if context.role == "successor" and routine_store.exists(result_path):
                         result = _read_record(result_path)
                         if result != {"status": "unavailable"}:
                             raise RoutineError("write result requires confirmed readback")
@@ -363,7 +360,7 @@ class Journal:
         result = {"binding": binding, "result": {"status": "unknown"}}
         for event in ("result", "readback-pending", "readback-confirmed", "readback-unavailable"):
             path = self._event_path(event)
-            if not _guard_path(path, missing=True):
+            if not routine_store.exists(path):
                 continue
             record = _read_record(path)
             if record == {"status": "unavailable"} and event in ("result", "readback-unavailable"):
@@ -484,8 +481,9 @@ class ProtectedStorage(grant_storage.DeviceStorage):
 
     def __init__(self, identity, purpose, *, operation=None, path=None, unassigned_recipient=False, require_legacy_binding=False):
         self._account = _storage_account(identity, purpose, operation, unassigned_recipient=unassigned_recipient)
+        project_storage.context(identity, error=RoutineError)
         self._purpose, self._require_legacy_binding = source_evidence.source_mode(purpose, require_legacy_binding, core=sys.modules[__name__])
-        self._identity = identity
+        self._identity, self._operation = identity, operation
         self._path = Path(path) if path is not None else None
         if sys.platform == "darwin":
             if path is not None:
@@ -496,21 +494,21 @@ class ProtectedStorage(grant_storage.DeviceStorage):
         elif os.name == "nt" or self._path is not None:
             if self._path is None and purpose != "source":
                 raise RoutineError("explicit DPAPI path required")
+            project_storage.check_slot(self)
         else:
             raise RoutineError("protected storage is unsupported")
 
     def read(self):
+        project_storage.check_slot(self)
         if sys.platform == "darwin":
-            return _keychain(self._account)
+            return project_storage.read_slot(self)
         try:
             if self._purpose == "source":
                 return source_evidence.read_source(self, core=sys.modules[__name__])
             if sys.platform.startswith("linux"):
                 data = linux_credentials.read(self._path)
             else:
-                _guard_path(self._path)
-                with self._path.open("rb") as stream:
-                    data = stream.read(4097)
+                data = project_storage.read_slot(self)
             if not data or len(data) > 4096:
                 raise RoutineError("protected credential is invalid")
             clear = data if sys.platform.startswith("linux") else _dpapi(data, protect=False)
@@ -522,10 +520,11 @@ class ProtectedStorage(grant_storage.DeviceStorage):
             raise RoutineError("protected credential is unreadable") from None
 
     def create(self, value):
+        project_storage.check_slot(self)
         if self._purpose not in ("recipient", "named-pregrant", "named-bound", "primary", "primary-pregrant", "device-grant"):
             raise RoutineError("source credential creation is unsupported")
         if sys.platform == "darwin":
-            return _keychain(self._account, value=value)
+            return project_storage.publish_slot(self, value)
         record = json.dumps({"account": self._account, "secret": value.decode("ascii")},
                             sort_keys=True, separators=(",", ":")).encode("utf-8")
         if sys.platform.startswith("linux"):
@@ -534,53 +533,59 @@ class ProtectedStorage(grant_storage.DeviceStorage):
                 return linux_credentials.create(self._path, record)
             except (OSError, ValueError):
                 raise RoutineError("protected credential cannot be created; reconcile exact binding") from None
-        protected = _dpapi(record, protect=True)
-        _guard_path(self._path, missing=True)
-        try:
-            with self._path.open("xb") as stream:
-                stream.write(protected)
-                stream.flush()
-                os.fsync(stream.fileno())
-        except OSError:
-            raise RoutineError("protected credential cannot be created; reconcile exact binding") from None
+        project_storage.publish_slot(self, _dpapi(record, protect=True))
 
     def exists(self):
+        project_storage.check_slot(self)
         if sys.platform.startswith("linux"):
             try:
                 return linux_credentials.exists(self._path)
             except (OSError, ValueError):
                 raise RoutineError("protected credential is inaccessible") from None
-        if self._path is None:
+        if self._purpose == "source" and sys.platform != "darwin":
             return self.read() is not None
-        return _guard_path(self._path, missing=True)
+        return project_storage.read_slot(self) is not None
 
     def remove_pregrant(self, expected):
+        project_storage.check_slot(self)
         _named_check(self._purpose in ("named-pregrant", "primary-pregrant"))
-        if self._path is None:
-            _keychain(self._account, delete_matching=expected)
+        if not sys.platform.startswith("linux"):
+            project_storage.retire_pregrant(self, expected)
         else:
             _named_check(secrets.compare_digest(self.read(), expected))
             try:
-                if sys.platform.startswith("linux"):
-                    linux_credentials.remove(self._path)
-                else:
-                    self._path.unlink()
+                linux_credentials.remove(self._path)
             except OSError:
-                raise RoutineError("pre-grant DPAPI cleanup failed") from None
+                raise RoutineError("pre-grant cleanup failed") from None
         _named_check(not self.exists())
+
+
+class _HistoricalGrantTransport(grant_flow.wire.DeviceGrantTransport):
+    def request(self, route, keys, *, legacy_source, source_slot, assignment, identity=None,
+                operation_id=None, body=None):
+        current = grant_flow._assignment(assignment)
+        key = grant_flow.wire._historical_key(route, keys, identity, body, legacy_source, current)
+        core = sys.modules[__name__]
+        if type(source_slot) is _InitialLegacySource:
+            if route != "me" or source_slot.core is not core:
+                raise RoutineError("initial historical source is only valid for me")
+            _InitialLegacySource.check(source_slot, current, legacy_source, key)
+        elif (type(source_slot) is not ProtectedStorage
+              or source_evidence.legacy_source_context(source_slot, current, core=core) != legacy_source
+              or ProtectedStorage.read(source_slot) != key.encode("ascii")):
+            raise RoutineError("verified historical source slot changed")
+        request = grant_flow.wire._prepare_grant_request(route, identity, None, operation_id, body)
+        request.add_header("X-Panel-Grant-Keys", json.dumps([key]))
+        return grant_flow.wire._exchange(self._opener, request)
 
 
 def _recipient_path(actor, operation):
     _uuid(actor)
     _uuid(operation)
+    project_storage.context(actor=actor, error=RoutineError)
     if sys.platform.startswith("linux"):
         return linux_credentials.path_for(actor, operation)
-    local = os.environ.get("LOCALAPPDATA")
-    if not local:
-        raise RoutineError("LOCALAPPDATA is unavailable")
-    root = Path(local)
-    _guard_path(root, directory=True)
-    return root / "CUX" / "RoutineCredentials" / actor / (operation + ".dpapi")
+    return project_storage.credential_path(actor, operation + ".dpapi", error=RoutineError)
 
 
 def _ensure_recipient_directory(path):
@@ -590,10 +595,8 @@ def _ensure_recipient_directory(path):
         except (OSError, ValueError):
             raise RoutineError("protected credential directory is inaccessible") from None
     if path is not None:
-        for directory in (path.parents[2], path.parents[1], path.parent):
-            if not _guard_path(directory, directory=True, missing=True):
-                directory.mkdir(exist_ok=True)
-                _guard_path(directory, directory=True)
+        if project_storage.credential_path(handoff._current_thread_id(), path.name, create_parent=True, error=RoutineError) != path:
+            raise RoutineError("protected credential path changed")
 
 
 class RecipientStore:
@@ -612,6 +615,7 @@ class RecipientStore:
         if identity.token_id is None and (named_bound or identity.issuer_grant_id is not None):
             raise RoutineError("incomplete identity is allowed only for Routine recipient")
         _revalidate(context)
+        project_storage.context(identity, actor=context.actor, error=RoutineError)
         _uuid(context.actor)
         _uuid(context.receipt.get("operation_id"))
         self._context = deepcopy(context)
@@ -649,7 +653,7 @@ class RecipientStore:
             if self._storage._identity.token_id is None:
                 source_evidence.recipient_marker(self._context, self._storage._identity,
                                                 create=True, core=sys.modules[__name__])
-            _named_check(not _guard_path(_named_path(self._context, "pregrant"), missing=True))
+            _named_check(not routine_store.exists(_named_path(self._context, "pregrant")))
             _ensure_recipient_directory(path)
             if self._storage.exists():
                 secret = self._own_secret()
@@ -745,7 +749,7 @@ def _accepted_recipient(identity, direction, predecessor, operation):
     predecessor, operation = _uuid(predecessor), _uuid(operation)
     if handoff._current_thread_id() != identity.thread_id or predecessor == identity.thread_id:
         raise RoutineError("actual successor required")
-    root = handoff._safe_root(handoff._test_root(None, predecessor, create=False), create=False)
+    root, receipt = creation.load_checkpoint(sys.modules[__name__], predecessor, r2_device_journal=True)
     path = root / ("routine-" + operation + "-successor.json")
     handoff._assert_under_root(path, root, "Routine intent")
     record = _read_record(path)
@@ -764,10 +768,6 @@ def _accepted_recipient(identity, direction, predecessor, operation):
             or not re.fullmatch(r"[0-9a-f]{64}", binding["project_token_hash"])):
         raise RoutineError("previous recipient binding is invalid")
     _identity_binding(identity, binding, successor=True)
-    receipt_path = root / "CREATION-RECEIPT.json"
-    handoff._assert_under_root(receipt_path, root, "creation receipt")
-    _guard_path(receipt_path)
-    receipt = handoff._read_receipt(receipt_path)
     if (receipt.get("source_thread_id") != predecessor or receipt.get("operation_id") != operation
             or receipt.get("canonical_direction") != direction
             or receipt.get("project_connection") != "connected"
@@ -789,7 +789,7 @@ def _accepted_recipient(identity, direction, predecessor, operation):
     confirmed = False
     for event in ("result", "readback-confirmed"):
         evidence_path = path.with_name(path.stem + "-" + event + ".json")
-        if _guard_path(evidence_path, missing=True):
+        if routine_store.exists(evidence_path):
             evidence = _read_record(evidence_path)
             if evidence == {"status": "unavailable"} and event == "result":
                 continue
@@ -981,11 +981,6 @@ def _hex_id(value, size=32):
     return isinstance(value, str) and len(value) == size and re.fullmatch("[0-9a-f]+", value)
 
 
-def _document_hash(document):
-    raw = json.dumps(document, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
 @dataclass(frozen=True)
 class OrdinaryRoles:
     """The original reader and registered_reader_author link, or two prior V7 edges."""
@@ -1085,7 +1080,7 @@ def prepare_role_set(assignments, native_project_id):
     """Called by the created recipient only. Return the public V7 document."""
     ctx = _roles_context(assignments, native_project_id, "successor")
     path = _roles_path(ctx.root, ctx.receipt["operation_id"], "binding")
-    existing = _guard_path(path, missing=True)
+    existing = routine_store.exists(path)
     targets = {}
     for role in _ROLES:
         item = getattr(assignments, role)
@@ -1172,7 +1167,8 @@ def _accepted_roles(assignments):
     item = assignments.reader
     prev = item.previous
     _require(handoff._current_thread_id() == item.thread_id)
-    root = handoff._safe_root(handoff._test_root(None, prev.predecessor_thread, create=False), create=False)
+    root, prior = creation.load_checkpoint(sys.modules[__name__], prev.predecessor_thread, r2_device_journal=True)
+    _require(prior.get("operation_id") == prev.id and prior.get("successor_thread_id") == item.thread_id)
     receipt = _read_record(_roles_path(root, prev.id, "verified"))
     proof = receipt.get("proof")
     _require(type(proof) is dict and _hex_id(proof.get("handoff_sha256"), 64)
@@ -1241,7 +1237,7 @@ class _RoleSetTransfer:
         claimed = set()
         for role in _ROLES:
             path = self._path(self._ctx.role + "-" + role)
-            if _guard_path(path, missing=True):
+            if routine_store.exists(path):
                 _require(_read_record(path) == self._intent(role))
                 claimed.add(role)
         return claimed
@@ -1268,7 +1264,7 @@ class _RoleSetTransfer:
             if source:
                 _require(not status["recipient_votes"] or len(prior) == len(_ROLES))
         else:
-            _require(not _guard_path(self._path("members"), missing=True), "missing V7 source intent")
+            _require(not routine_store.exists(self._path("members")), "missing V7 source intent")
         for role in _ROLES:
             if role in prior:
                 continue
@@ -1309,6 +1305,7 @@ class RoleSetSource(_RoleSetTransfer):
         self._transports = {}
         for role in _ROLES:
             identity = getattr(assignments, role)
+            project_storage.context(identity, error=RoutineError)
             if self._prior:
                 op = identity.previous.id
                 path = None if sys.platform == "darwin" else _role_path(identity.thread_id, op, role)
@@ -1402,25 +1399,6 @@ class RoleSetRecipient(_RoleSetTransfer):
         return dict(result, receipt_sha256=evidence["receipt_sha256"])
 
 
-# APP v4 named profiles. Server map: project_access.scopes(profile).
-_COORDINATOR_SCOPES = (
-    "records.read", "records.write", "records.archive", "records.restore", "responsibility.read",
-    "handoffs.read", "revisions.read", "comments.write", "attachments.read", "attachments.write",
-    "publication_evidence.write", "project_audit.read", "workflow.read", "workflow.write",
-    "coverage.close", "responsibility.assign", "handoffs.accept", "handoffs.stage", "handoffs.disposition",
-)
-_READER_SCOPES = ("records.read", "revisions.read", "attachments.read", "project_audit.read",
-                  "workflow.read", "responsibility.read", "handoffs.read")
-_CONTRIBUTOR_SCOPES = _READER_SCOPES + (
-    "own_records.write", "own_records.archive", "own_comments.write", "own_attachments.write",
-    "own_workflow.write", "assigned_records.write", "handoffs.ready", "handoffs.send",
-    "own_publication_request.register",
-)
-_NAMED_SCOPES = {"coordinator": _COORDINATOR_SCOPES, "author": _CONTRIBUTOR_SCOPES,
-                 "designer": _CONTRIBUTOR_SCOPES, "security": _CONTRIBUTOR_SCOPES,
-                 "reader": _READER_SCOPES}
-
-
 def _named_check(condition):
     if not condition:
         raise RoutineError("named recipient evidence does not match the authorized assignment")
@@ -1486,10 +1464,8 @@ def _named_evidence(ctx, identity, native, previous, staged, entry, pin, scopes)
         namespace_receipt_sha256=issued["namespace_receipt_sha256"],
         staged_attestation_id=uuid.UUID(op).hex, source_succession_id=previous["succession_id"],
         preserved_predecessor_token_id=previous["token_id"]))
-    path = ctx.root / "CREATION-RECEIPT.json"
-    _guard_path(path)
     fingerprint, staged_digest = staged.get("creation_receipt_sha256"), staged.get("handoff_sha256")
-    _named_check(creation.receipt_revision(local, path, fingerprint, staged_digest))
+    _named_check(creation.receipt_revision(local, routine_store.receipt_bytes(ctx), fingerprint, staged_digest))
     verifier = staged.get("project_token_hash")
     _named_check(_hex_id(verifier, 64))
     _named_equal(staged, dict(**shared, operation="issuer-staged-successor-v1", operation_id=op,
@@ -1540,15 +1516,15 @@ class NamedPreGrant(grant_flow.NamedTarget):
         if source is not None:
             _named_check(type(source) is dict and source.get("host_id") == "local"
                          and source.get("project_id") == self.native_project_id)
+        project_storage.context(self, actor=ctx.actor, error=RoutineError)
         path = None
         if sys.platform != "darwin":
             path = _recipient_path(ctx.actor, self.operation_id).with_suffix(".pregrant.dpapi")
         slot = ProtectedStorage(self, "named-pregrant", operation=self.operation_id, path=path)
-        receipt = ctx.root / "CREATION-RECEIPT.json"
-        _guard_path(receipt)
+        receipt = routine_store.receipt_bytes(ctx)
         prior = _named_path(ctx, "pregrant")
-        fingerprint = (_read_record(prior).get("creation_receipt_sha256") if _guard_path(prior, missing=True)
-                       else hashlib.sha256(receipt.read_bytes()).hexdigest())
+        fingerprint = (_read_record(prior).get("creation_receipt_sha256") if routine_store.exists(prior)
+                       else hashlib.sha256(receipt).hexdigest())
         _named_check(creation.known_fingerprint(local, receipt, fingerprint))
         pin = dict(identity_sha256=_document_hash(asdict(self)), native_sha256=_document_hash(native), creation_receipt_sha256=fingerprint)
         return slot, pin
@@ -1560,12 +1536,12 @@ class NamedPreGrant(grant_flow.NamedTarget):
         with _before_write(ctx):
             slot, pin = self._checked_slot(ctx, native)
             for event in ("binding", "bound", "intent", "denied", "verified"):
-                _named_check(not _guard_path(_named_path(ctx, event), missing=True))
+                _named_check(not routine_store.exists(_named_path(ctx, event)))
             _ensure_recipient_directory(slot._path)
             if slot._path is not None:
-                _named_check(not _guard_path(_recipient_path(ctx.actor, self.operation_id), missing=True))
+                project_storage.check_recipient_absent(ctx.actor, self.operation_id, sys.modules[__name__])
             path = _named_path(ctx, "pregrant")
-            if not _guard_path(path, missing=True):
+            if not routine_store.exists(path):
                 _named_check(not slot.exists())
                 candidate = secrets.token_urlsafe(32).encode("ascii")
                 verifier = hashlib.sha256(candidate).hexdigest()
@@ -1600,7 +1576,7 @@ class NamedRecipient(grant_flow.NamedGrants):
                                     canonical_direction, "successor")
         self._facts = deepcopy((identity, native, previous, staged, entry, issuer_receipt_sha256, scopes))
         self._intent = _named_evidence(self._ctx, *self._facts)
-        self._prepared = _guard_path(self._path("pregrant"), missing=True)
+        self._prepared = routine_store.exists(self._path("pregrant"))
         self._store = RecipientStore(self._ctx, identity, named_bound=self._prepared or identity.profile != "coordinator")
 
     def _path(self, event):
@@ -1610,11 +1586,11 @@ class NamedRecipient(grant_flow.NamedGrants):
         _revalidate(self._ctx)
         _named_check(handoff._current_thread_id() == self._ctx.actor)
         _named_equal(_named_evidence(self._ctx, *self._facts), self._intent)
-        _named_check(not _guard_path(self._path("denied"), missing=True))
-        _named_check(self._prepared == _guard_path(self._path("pregrant"), missing=True))
+        _named_check(not routine_store.exists(self._path("denied")))
+        _named_check(self._prepared == routine_store.exists(self._path("pregrant")))
         if not self._prepared:
             for event in ("binding", "bound"):
-                _named_check(not _guard_path(self._path(event), missing=True))
+                _named_check(not routine_store.exists(self._path(event)))
 
     def _binding(self):
         identity, native, previous, staged = self._facts[:4]
@@ -1632,12 +1608,13 @@ class NamedRecipient(grant_flow.NamedGrants):
             self._validate()
             _named_check(self._prepared)
             for event in ("intent", "verified"):
-                _named_check(not _guard_path(self._path(event), missing=True))
+                _named_check(not routine_store.exists(self._path(event)))
             slot, binding = self._binding()
+            project_storage.check_pregrant(slot)
             self._store._checked_path()
             final = self._store._storage
-            pending = _guard_path(self._path("binding"), missing=True)
-            done = _guard_path(self._path("bound"), missing=True)
+            pending = routine_store.exists(self._path("binding"))
+            done = routine_store.exists(self._path("bound"))
             if pending:
                 _named_equal(_read_record(self._path("binding")), binding)
             else:
@@ -1680,7 +1657,7 @@ class NamedRecipient(grant_flow.NamedGrants):
         """One explicit action. On an uncertain result use readback(), never repeat the POST."""
         with _before_write(self._ctx):
             transport = self._transport()
-            _named_check(not _guard_path(self._path("verified"), missing=True))
+            _named_check(not routine_store.exists(self._path("verified")))
             _write_record(self._path("intent"), self._intent)
             status, data = transport._request("named-confirm", body={})
             if status is None or status >= 500:

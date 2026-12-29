@@ -172,7 +172,25 @@ def _run_git(root: Path, *args: str, allow_failure: bool = False) -> str:
     return result.stdout.strip()
 
 
+def _is_service_path(relative: str) -> bool:
+    return any(part.casefold() == ".cux" for part in PurePosixPath(relative).parts)
+
+
+def _contains_service_path(root: Path) -> bool:
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    for current, dirnames, filenames in os.walk(root, followlinks=False, onerror=raise_walk_error):
+        if any(name.casefold() == ".cux" for name in (*dirnames, *filenames)):
+            return True
+        current_path = Path(current)
+        dirnames[:] = [name for name in dirnames if not (current_path / name).is_symlink()]
+    return False
+
+
 def _is_allowed_source_path(relative: str) -> bool:
+    if _is_service_path(relative):
+        return False
     if relative in ROOT_FILES or relative in {"cux-v3/registry.json", "docs/ARCHITECTURE_MAP.md"}:
         return True
     if relative.startswith("agents/"):
@@ -187,6 +205,8 @@ def _is_allowed_source_path(relative: str) -> bool:
 
 
 def _is_allowed_override_path(relative: str) -> bool:
+    if _is_service_path(relative):
+        return False
     if relative == MANIFEST_NAME:
         return True
     if relative == ".git" or relative.startswith(".git/"):
@@ -361,13 +381,19 @@ def _copy_overrides(output: Path, stage: Path) -> None:
             path = current_path / dirname
             if path.is_symlink():
                 raise BuildError("public-overrides contains a symlink")
+            if dirname.casefold() == ".cux":
+                dirnames.remove(dirname)
         for filename in filenames:
             source_file = current_path / filename
-            if source_file.is_symlink() or not source_file.is_file():
+            if source_file.is_symlink():
                 raise BuildError("public-overrides contains a non-file entry")
             relative = source_file.relative_to(overrides).as_posix()
             if not _is_allowed_override_path(relative):
+                if _is_service_path(relative):
+                    continue
                 raise BuildError("public-overrides contains a path outside the public allowlist")
+            if not source_file.is_file():
+                raise BuildError("public-overrides contains a non-file entry")
             preserved = stage / OVERRIDES_NAME / PurePosixPath(relative)
             preserved.parent.mkdir(parents=True, exist_ok=True)
             preserved.write_bytes(source_file.read_bytes())
@@ -564,7 +590,14 @@ def _scan_tree(root: Path) -> list[tuple[str, str, int | None]]:
     findings: list[tuple[str, str, int | None]] = []
     for current, dirnames, filenames in os.walk(root, followlinks=False):
         current_path = Path(current)
-        dirnames[:] = sorted(dirname for dirname in dirnames if dirname != ".git")
+        for dirname in list(dirnames):
+            path = current_path / dirname
+            if path.is_symlink():
+                findings.append((path.relative_to(root).as_posix(), "symlink", None))
+                dirnames.remove(dirname)
+        dirnames[:] = sorted(
+            dirname for dirname in dirnames if dirname != ".git" and dirname.casefold() != ".cux"
+        )
         for dirname in dirnames:
             relative = (current_path / dirname).relative_to(root).as_posix()
             for rule in sorted(_path_rules(relative)):
@@ -572,6 +605,11 @@ def _scan_tree(root: Path) -> list[tuple[str, str, int | None]]:
         for filename in sorted(filenames):
             path = current_path / filename
             relative = path.relative_to(root).as_posix()
+            if _is_service_path(relative):
+                continue
+            if path.is_symlink():
+                findings.append((relative, "symlink", None))
+                continue
             for rule in sorted(_path_rules(relative)):
                 findings.append((relative, rule, None))
             try:
@@ -605,16 +643,21 @@ def _release_files(root: Path) -> list[Path]:
     files: list[Path] = []
     for current, dirnames, filenames in os.walk(root, followlinks=False):
         current_path = Path(current)
+        for dirname in dirnames:
+            if (current_path / dirname).is_symlink():
+                raise BuildError("Public export contains a symlink")
         dirnames[:] = sorted(
             dirname
             for dirname in dirnames
-            if dirname not in {".git", OVERRIDES_NAME}
+            if dirname not in {".git", OVERRIDES_NAME} and dirname.casefold() != ".cux"
         )
         for filename in filenames:
             path = current_path / filename
             relative = path.relative_to(root).as_posix()
-            if relative == MANIFEST_NAME or ".git" in PurePosixPath(relative).parts:
+            if relative == MANIFEST_NAME or ".git" in PurePosixPath(relative).parts or _is_service_path(relative):
                 continue
+            if path.is_symlink():
+                raise BuildError("Public export contains a symlink")
             if not _is_allowed_override_path(relative):
                 continue
             files.append(path)
@@ -651,12 +694,16 @@ def _file_map(root: Path) -> dict[str, bytes]:
     result: dict[str, bytes] = {}
     for current, dirnames, filenames in os.walk(root, followlinks=False):
         current_path = Path(current)
-        dirnames[:] = [dirname for dirname in dirnames if dirname != ".git"]
+        dirnames[:] = [
+            dirname for dirname in dirnames if dirname != ".git" and dirname.casefold() != ".cux"
+        ]
         for filename in filenames:
             path = current_path / filename
             relative = path.relative_to(root).as_posix()
-            if ".git" in PurePosixPath(relative).parts:
+            if ".git" in PurePosixPath(relative).parts or _is_service_path(relative):
                 continue
+            if path.is_symlink():
+                raise BuildError("Release tree contains a symlink")
             result[relative] = path.read_bytes()
     return result
 
@@ -710,6 +757,8 @@ def _sync_stage(stage: Path, output: Path) -> None:
         backup.rmdir()
         os.replace(output, backup)
         try:
+            if _contains_service_path(backup):
+                raise BuildError("output contains a reserved .cux path")
             git_entry = backup / ".git"
             if git_entry.exists() or git_entry.is_symlink():
                 os.replace(git_entry, stage / ".git")
@@ -736,6 +785,8 @@ def build(args: argparse.Namespace) -> int:
         raise BuildError("source and output must be separate directory trees")
     if output.exists() and not output.is_dir():
         raise BuildError("output must be a directory")
+    if output.exists() and _contains_service_path(output):
+        raise BuildError("output contains a reserved .cux path")
 
     source_sha = _verify_source(source, args.source_revision)
     source_timestamp = _run_git(source, "show", "-s", "--format=%cI", source_sha)

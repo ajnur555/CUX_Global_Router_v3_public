@@ -407,13 +407,31 @@ def _validate_virtualized_artifact_path(
         raise ArtifactPathError("Windows virtualized CUX trust resolution failed") from exc
 
 
-def validate_artifact_path(path, *, local_app_data=None, require_child=True):
-    """Resolve and validate an artifact beneath ``%LOCALAPPDATA%\\CUX``.
+def validate_artifact_path(path, *, local_app_data=None, require_child=True, legacy_read=False):
+    """Validate a confirmed project artifact, or explicitly validate a legacy read.
 
-    ``local_app_data`` remains an injectable test value. On Windows, the narrowly
-    bounded MSIX fallback is used only if normal CUX containment fails and the
-    current process has the verified official Codex package in its ancestry.
+    ``legacy_read`` only checks an old path for reading; it does not authorize
+    migration, establish provenance, or permit writing at that location.
     """
+    if not legacy_read:
+        try:
+            import cux_artifacts_project as project
+            ctx = project.resolve_project_context()
+            root = ctx.project_root / ".cux"
+            candidate = Path(path)
+            if not candidate.is_absolute():
+                raise ValueError("artifact path must be absolute")
+            relative = candidate.relative_to(root).as_posix()
+            if relative == ".":
+                raise ValueError("artifact path must be below project .cux")
+            checked = project.project_artifact_path(ctx, relative)
+            parts = project._relative_parts(relative)
+            project._validate_scope(ctx, parts, writing=True)
+            project._require_shared_owner(ctx, relative, parts)
+            return checked
+        except Exception as exc:
+            raise ArtifactPathError("confirmed project artifact path required") from exc
+
     if local_app_data is None:
         local_app_data = os.environ.get("LOCALAPPDATA")
     if not isinstance(local_app_data, str) or not local_app_data.strip():

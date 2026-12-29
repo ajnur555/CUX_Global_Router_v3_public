@@ -4,6 +4,7 @@ This is a supported-wrapper gate, not an interception of Codex native tools.
 Human approval and complete dependency coverage must be verified by main.
 """
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -20,6 +21,8 @@ if sys.flags.isolated:
 
 from cux_artifacts import ArtifactPathError, validate_artifact_path
 import cux_artifacts_telemetry as telemetry
+import cux_artifacts_project as project
+import cux_packet_stage as stage
 
 
 class PacketError(ValueError):
@@ -189,7 +192,7 @@ def validate_reviewer_delta(packet, directory=None, verify_sources=False):
             report.get('reviewer_profile') != delta['reviewer_profile'] or
             report.get('revision') != delta['previous_revision'] or
             report.get('candidate_sha256') != delta['previous_candidate_sha256'] or
-            report.get('verdict') not in ('ARCH_APPROVED', 'ARCH_REJECTED')):
+            report.get('verdict') not in (('FAIL',) if delta['basis'] == 'audit_finding' else ('ARCH_APPROVED', 'ARCH_REJECTED'))):
         raise PacketError('reviewer revision delta report must bind the prior SHA, stage and Astra High verdict')
     if delta['basis'] == 'ARCH_REJECTED' and report['verdict'] != 'ARCH_REJECTED':
         raise PacketError('ARCH_REJECTED basis requires an actual ARCH_REJECTED report')
@@ -438,8 +441,40 @@ def validate_truncation_evidence(packet, directory):
         raise PacketError('compact read contains lines outside the missing ranges')
 
 
-def validate_packet(path):
-    if _is_windows():
+@contextmanager
+def _locked_stage(path):
+    try:
+        ctx, unit, name, checked = stage.stage_path(path)
+        with project.project_lock(ctx, unit + '/.packet-stage'):
+            files = stage.materialize(ctx, unit, name)
+            if files.get(name) is None:
+                raise PacketError('attested packet member is missing')
+            yield ctx, unit, name, checked, files
+    except PacketError:
+        raise
+    except (OSError, ValueError, KeyError) as exc:
+        raise PacketError(f'missing_context_request: stage unavailable or changed: {exc}') from exc
+
+
+def validate_packet(path, role=None):
+    if not stage.is_stage_path(path):
+        packet = _validate_packet(path, managed=False)
+        if role is not None and packet['role'] != role:
+            raise PacketError('packet role mismatch')
+        return packet
+    with _locked_stage(path) as (ctx, unit, name, checked, files):
+        packet = _validate_packet(checked, managed=True)
+        if role is not None and packet['role'] != role:
+            raise PacketError('packet role mismatch')
+        stage.ledger_member(unit, files, name, packet)
+        if (hashlib.sha256(files[name]).hexdigest() != packet['_packet_sha256'] or
+                stage.materialize(ctx, unit, name) != files):
+            raise PacketError('stage changed during packet validation')
+        return packet
+
+
+def _validate_packet(path, managed):
+    if _is_windows() and not managed:
         try:
             validate_artifact_path(path)
         except ArtifactPathError as exc:
@@ -457,6 +492,8 @@ def validate_packet(path):
     role = packet.get('role')
     if role not in ('reviewer', 'publisher', 'capability'):
         raise PacketError('unknown role')
+    if not managed and role != 'capability':
+        raise PacketError('reviewer and publisher packets require a confirmed project stage')
     for key in ('stage_id', 'goal', 'revision', 'environment_digest', 'conditions_digest'):
         if not isinstance(packet.get(key), str) or not packet[key].strip():
             raise PacketError('missing ' + key)
@@ -840,8 +877,26 @@ def record_reviewer_delta(packet, ledger, state, delta, budget, delivery):
 
 
 def reserve_read(packet, ledger_path):
-    if packet['role'] not in ('reviewer', 'publisher'):
+    if packet.get('role') not in ('reviewer', 'publisher'):
         raise PacketError('read budget is only for reviewer or publisher')
+    with _locked_stage(packet.get('_packet_path', '')) as (ctx, unit, packet_name, _, prior):
+        try:
+            ledger_ctx, ledger_unit, ledger_name, ledger = stage.stage_path(ledger_path)
+        except stage.StageMembershipError as exc:
+            raise PacketError(f'requested ledger is not the attested stage ledger: {exc}') from exc
+        if ledger_ctx != ctx or ledger_unit != unit:
+            raise PacketError('packet and ledger must belong to the same stage')
+        public_packet = {k: v for k, v in packet.items() if not k.startswith('_')}
+        if (hashlib.sha256(prior[packet_name]).hexdigest() != packet.get('_packet_sha256') or
+                json.loads(prior[packet_name].decode('utf-8-sig')) != public_packet):
+            raise PacketError('unchanged validated packet required')
+        bound_name, state = stage.ledger_member(unit, prior, packet_name, packet)
+        if ledger_name != bound_name:
+            raise PacketError('requested ledger is not the attested stage ledger')
+        return _reserve_read(packet, ledger, ctx, unit, ledger_name, prior, state)
+
+
+def _reserve_read(packet, ledger_path, ctx, unit, ledger_name, prior, state):
     default_budget = 25 if packet['role'] == 'publisher' else reviewer_default_cap(packet.get('reviewer_profile'))
     budget = packet.get('read_budget', default_budget)
     extension = None
@@ -855,11 +910,6 @@ def reserve_read(packet, ledger_path):
     else:
         continuity = None
         delta = None
-    if _is_windows():
-        try:
-            validate_artifact_path(ledger_path)
-        except ArtifactPathError as exc:
-            raise PacketError(str(exc)) from exc
     try:
         ledger = Path(ledger_path).resolve()
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
@@ -889,119 +939,96 @@ def reserve_read(packet, ledger_path):
         raise PacketError('reviewer revision delta requires the existing stage ledger')
     if delta is not None:
         bind_reviewer_delta_ledger(packet, ledger, delta)
-    if continuity is None and delta is None:
-        ledger.parent.mkdir(parents=True, exist_ok=True)
-    # Never create a fresh ledger to reset the budget on continuation/restart.
-    lock = ledger.with_name(ledger.name + '.lock')
-    try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError as exc:
-        raise PacketError('ledger busy; defer, do not poll or reset') from exc
-    try:
-        os.close(fd)
-        if continuity is not None and not ledger.is_file():
-            raise PacketError('reviewer rotation continuity requires the existing stage ledger')
-        ledger_exists = ledger.exists()
-        state = json.loads(ledger.read_text()) if ledger_exists else {
-            'stage_id': packet['stage_id'], 'role': packet['role'], 'reads': 0}
-        if state.get('stage_id') != packet['stage_id'] or type(state.get('reads')) is not int or state['reads'] < 0:
-            raise PacketError('stage ledger mismatch')
-        if (ledger_exists and packet['role'] == 'reviewer' and 'read_budget' not in state and
-                budget > 20 and not (extension is not None and extension.get('previous_cap') == 20)):
-            raise PacketError('missing_context_request: legacy ledger has no established reviewer cap')
-        # Existing reviewer ledgers predate the role field; accept them only as
-        # reviewer state, never as publisher budget or a cross-role reset.
-        ledger_role = state.get('role', 'reviewer')
-        if ledger_role != packet['role']:
-            raise PacketError('stage ledger role mismatch')
-        state['role'] = packet['role']
-        if extension is not None and delta is None:
-            truncation = packet.get('read_budget_truncation_extension')
-            base = extension['previous_cap']
-            prior_reads = base + (1 if truncation is not None else 0)
-            if state['reads'] != prior_reads:
-                raise PacketError(f'missing_context_request: extension requires exactly {prior_reads} prior reads; not PASS')
-            binding = truncation['ledger'] if truncation is not None else extension['ledger']
-            if digest(ledger) != binding['sha256_before']:
-                raise PacketError('extension ledger hash mismatch')
-            if truncation is None:
-                state['read_budget_extension'] = {
-                    'sha256': extension_hash(extension),
-                    'previous_reads': base,
-                    'new_total_cap': base + 1,
-                    'allowed_read': extension['allowed_read'],
-                    'human_message_ref': extension['human_approval']['message_ref'],
-                }
-            else:
-                prior = state.get('read_budget_extension')
-                if (not isinstance(prior, dict) or prior.get('sha256') != extension_hash(extension) or
-                        prior.get('new_total_cap') != base + 1 or prior.get('previous_reads') != base or
-                        prior.get('allowed_read') != extension['allowed_read'] or
-                        prior.get('human_message_ref') != extension['human_approval']['message_ref']):
-                    raise PacketError('truncation requires preserved extension ledger history')
-                if 'reported_by' in state and state['reported_by'] != packet['previous_reviewer_identity']:
-                    raise PacketError('truncation reviewer does not match the previous ledger report')
-                state['read_budget_truncation_extension'] = {
-                    'sha256': extension_hash(truncation), 'previous_reads': base + 1, 'new_total_cap': base + 2,
-                    'allowed_read': truncation['allowed_read'],
-                    'human_message_ref': truncation['human_approval']['message_ref'],
-                    'truncation_evidence': truncation['truncation_evidence'],
-                }
-        if state['reads'] >= budget:
-            label = 'publication' if packet['role'] == 'publisher' else 'review'
-            raise PacketError(f'missing_context_request: {label} read budget exhausted; not PASS')
-        if packet['role'] == 'reviewer':
-            previous_budget = state['read_budget'] if 'read_budget' in state else (
-                (truncation or extension)['previous_cap'] if extension is not None and delta is None else budget)
-            if delta is not None:
-                validate_reviewer_delta(packet, packet_path.parent, verify_sources=True)
-                initial_delivery = validate_reviewer_delivery(packet, packet_path.parent, required=True)
-                record_reviewer_delta(packet, ledger, state, delta, budget, initial_delivery)
-            record_reviewer_stage_contract(packet, state, budget)
-            if state.get('reviewer_delta') is not None and delta is None:
-                raise PacketError('reviewer revision delta is required to continue the existing stage')
-            if continuity is not None:
-                record_reviewer_rotation_continuity(packet, ledger, state, continuity, previous_budget)
-            elif ('reviewer_rotation_continuity' in state or
-                  'reviewer_rotation_continuity_history' in state):
-                raise PacketError('stage ledger reviewer rotation continuity is required')
-            # Check under the ledger lock immediately before debiting the read.
-            if delta is None:
-                previous_reads = state.get('reviewer_reads', [])
-                candidate_sha256 = reviewer_candidate_sha256(packet)
-                if ('reviewer_delta_history' in state or not isinstance(previous_reads, list) or
-                        len(previous_reads) > state['reads'] or
-                        any(not valid_reviewer_read_record(
-                            record, state['reads'] - len(previous_reads) + index + 1,
-                            packet['stage_id'], packet['revision'], packet.get('reviewer_profile'),
-                            packet['environment_digest'], packet['conditions_digest'], candidate_sha256)
-                            for index, record in enumerate(previous_reads))):
-                    raise PacketError(
-                        'reviewer revision or candidate changed without an approved revision delta')
-            delivery = validate_reviewer_delivery(packet, packet_path.parent, required=True)
-            records = state.setdefault('reviewer_reads', [])
-            if not isinstance(records, list):
-                raise PacketError('stage ledger reviewer history is invalid')
-            read_record = dict(delivery, read_number=state['reads'] + 1,
-                               stage_id=packet['stage_id'], revision=packet['revision'],
-                               reviewer_profile=packet.get('reviewer_profile'),
-                               environment_digest=packet['environment_digest'],
-                               conditions_digest=packet['conditions_digest'],
-                               candidate_sha256=reviewer_candidate_sha256(packet),
-                               packet_sha256=packet['_packet_sha256'])
-            if delta is not None:
-                read_record['reviewer_delta_sha256'] = extension_hash(delta)
-            records.append(read_record)
-        state['reads'] += 1
-        temp = ledger.with_name(ledger.name + '.tmp')
-        with temp.open('x', encoding='utf-8') as out:
-            json.dump(state, out)
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(temp, ledger)
-        return state['reads']
-    finally:
-        lock.unlink()
+    if continuity is not None and not ledger.is_file():
+        raise PacketError('reviewer rotation continuity requires the existing stage ledger')
+    if state is None:
+        state = {'stage_id': packet['stage_id'], 'reads': 0}
+    elif (packet['role'] == 'reviewer' and 'read_budget' not in state and
+            budget > 20 and not (extension is not None and extension.get('previous_cap') == 20)):
+        raise PacketError('missing_context_request: legacy ledger has no established reviewer cap')
+    state['role'] = packet['role']
+    if extension is not None and delta is None:
+        truncation = packet.get('read_budget_truncation_extension')
+        base = extension['previous_cap']
+        prior_reads = base + (1 if truncation is not None else 0)
+        if state['reads'] != prior_reads:
+            raise PacketError(f'missing_context_request: extension requires exactly {prior_reads} prior reads; not PASS')
+        binding = truncation['ledger'] if truncation is not None else extension['ledger']
+        if digest(ledger) != binding['sha256_before']:
+            raise PacketError('extension ledger hash mismatch')
+        if truncation is None:
+            state['read_budget_extension'] = {
+                'sha256': extension_hash(extension),
+                'previous_reads': base,
+                'new_total_cap': base + 1,
+                'allowed_read': extension['allowed_read'],
+                'human_message_ref': extension['human_approval']['message_ref'],
+            }
+        else:
+            previous = state.get('read_budget_extension')
+            if (not isinstance(previous, dict) or previous.get('sha256') != extension_hash(extension) or
+                    previous.get('new_total_cap') != base + 1 or previous.get('previous_reads') != base or
+                    previous.get('allowed_read') != extension['allowed_read'] or
+                    previous.get('human_message_ref') != extension['human_approval']['message_ref']):
+                raise PacketError('truncation requires preserved extension ledger history')
+            if 'reported_by' in state and state['reported_by'] != packet['previous_reviewer_identity']:
+                raise PacketError('truncation reviewer does not match the previous ledger report')
+            state['read_budget_truncation_extension'] = {
+                'sha256': extension_hash(truncation), 'previous_reads': base + 1, 'new_total_cap': base + 2,
+                'allowed_read': truncation['allowed_read'],
+                'human_message_ref': truncation['human_approval']['message_ref'],
+                'truncation_evidence': truncation['truncation_evidence'],
+            }
+    if state['reads'] >= budget:
+        label = 'publication' if packet['role'] == 'publisher' else 'review'
+        raise PacketError(f'missing_context_request: {label} read budget exhausted; not PASS')
+    if packet['role'] == 'reviewer':
+        previous_budget = state['read_budget'] if 'read_budget' in state else (
+            (truncation or extension)['previous_cap'] if extension is not None and delta is None else budget)
+        if delta is not None:
+            validate_reviewer_delta(packet, packet_path.parent, verify_sources=True)
+            initial_delivery = validate_reviewer_delivery(packet, packet_path.parent, required=True)
+            record_reviewer_delta(packet, ledger, state, delta, budget, initial_delivery)
+        record_reviewer_stage_contract(packet, state, budget)
+        if state.get('reviewer_delta') is not None and delta is None:
+            raise PacketError('reviewer revision delta is required to continue the existing stage')
+        if continuity is not None:
+            record_reviewer_rotation_continuity(packet, ledger, state, continuity, previous_budget)
+        elif ('reviewer_rotation_continuity' in state or
+              'reviewer_rotation_continuity_history' in state):
+            raise PacketError('stage ledger reviewer rotation continuity is required')
+        # Check under the ledger lock immediately before debiting the read.
+        if delta is None:
+            previous_reads = state.get('reviewer_reads', [])
+            candidate_sha256 = reviewer_candidate_sha256(packet)
+            if ('reviewer_delta_history' in state or not isinstance(previous_reads, list) or
+                    len(previous_reads) > state['reads'] or
+                    any(not valid_reviewer_read_record(
+                        record, state['reads'] - len(previous_reads) + index + 1,
+                        packet['stage_id'], packet['revision'], packet.get('reviewer_profile'),
+                        packet['environment_digest'], packet['conditions_digest'], candidate_sha256)
+                        for index, record in enumerate(previous_reads))):
+                raise PacketError(
+                    'reviewer revision or candidate changed without an approved revision delta')
+        delivery = validate_reviewer_delivery(packet, packet_path.parent, required=True)
+        records = state.setdefault('reviewer_reads', [])
+        if not isinstance(records, list):
+            raise PacketError('stage ledger reviewer history is invalid')
+        read_record = dict(delivery, read_number=state['reads'] + 1,
+                           stage_id=packet['stage_id'], revision=packet['revision'],
+                           reviewer_profile=packet.get('reviewer_profile'),
+                           environment_digest=packet['environment_digest'],
+                           conditions_digest=packet['conditions_digest'],
+                           candidate_sha256=reviewer_candidate_sha256(packet),
+                           packet_sha256=packet['_packet_sha256'])
+        if delta is not None:
+            read_record['reviewer_delta_sha256'] = extension_hash(delta)
+        records.append(read_record)
+    state['reads'] += 1
+    updated = dict(prior)
+    updated[ledger_name] = json.dumps(state).encode('utf-8')
+    stage.update(ctx, unit, updated, prior)
+    return state['reads']
 
 
 @telemetry.capture("cux_packet")
@@ -1010,10 +1037,11 @@ def main():
     parser.add_argument('action', choices=['validate', 'consume-read'])
     parser.add_argument('--packet', required=True)
     parser.add_argument('--ledger')
+    parser.add_argument('--role', choices=['capability'])
     args = parser.parse_args()
     telemetry.observe(stage=args.action)
     try:
-        packet = validate_packet(args.packet)
+        packet = validate_packet(args.packet, role=args.role)
         if args.action == 'consume-read' and not args.ledger:
             raise PacketError('stage ledger required')
         count = reserve_read(packet, args.ledger) if args.action == 'consume-read' else None

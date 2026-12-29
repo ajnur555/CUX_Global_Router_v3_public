@@ -239,12 +239,10 @@ else {
         $expectedConfig = Get-CuxPatchedConfig $configText (Get-CuxUtf8Text (Join-Path $projectRoot 'developer-instructions.txt'))
         if (-not [string]::Equals($configText, $expectedConfig, [StringComparison]::Ordinal)) { $errors.Add('Installed managed developer_instructions differs from portable candidate') }
     } catch { $errors.Add("Managed config validation failed: $($_.Exception.Message)") }
-    $latestJournal = Get-ChildItem -LiteralPath (Join-Path $codexHome 'cux-v3-backups') -Filter 'install-journal.json' -Recurse -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if ($latestJournal) {
-        $state = Get-CuxUtf8Text $latestJournal.FullName | ConvertFrom-Json
-        if ($state.status -ne 'complete') { $errors.Add('Latest install journal is not complete') }
-        elseif ((Get-CuxConfigUnmanagedSha $configText) -ne $state.config_unmanaged_sha256) { $errors.Add('Unmanaged config content changed from approved plan') }
-    }
+    try {
+        $state = Invoke-CuxInstallTransaction 'verify' $codexHome @{}
+        if ((Get-CuxConfigUnmanagedSha $configText) -ne $state.config_unmanaged_sha256) { $errors.Add('Unmanaged config content changed from approved plan') }
+    } catch { $errors.Add($_.Exception.Message) }
 }
 
 foreach ($source in Get-CuxTreeFiles (Join-Path $projectRoot 'cux-v3')) {

@@ -448,7 +448,7 @@ def security_issues(card, stage, files, before_zones, target_zones):
 
 
 @telemetry.capture("cux_zones", 1)
-def check_zones(card, stage, before, after, files, graph, cycles=None):
+def check_zones(card, stage, before, after, files, graph, cycles=None, service=None):
     """Use the base policy throughout a change, including policy deletion."""
     name = "cux-zones.json"
     raw = before.get(name)
@@ -472,6 +472,17 @@ def check_zones(card, stage, before, after, files, graph, cycles=None):
              "extra_allowed_paths": extra, "mode": mode}
     issues = security_issues(card, stage, files,
                              base_config["zones"] if base_config else {}, target_config["zones"])
+    if service is not None:
+        had_files = bool(files)
+        before = {path: data for path, data in before.items() if not service(path)}
+        after = {path: data for path, data in after.items() if not service(path)}
+        files = [dict(file,
+                      old=None if file["old"] and service(file["old"]) else file["old"],
+                      new=None if file["new"] and service(file["new"]) else file["new"])
+                 for file in files if ((file["old"] and not service(file["old"]))
+                                       or (file["new"] and not service(file["new"])))]
+        if had_files and not files:
+            return scope, issues
 
     def report(code, message):
         issues.append({"code": code, "message": message})

@@ -6,21 +6,20 @@ and model output are never copied into the checkpoint.
 from __future__ import annotations
 
 import codecs
+from contextlib import nullcontext
+from contextvars import ContextVar
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sys
-import tempfile
-import uuid
 
 if sys.flags.isolated:
     _tools_dir = str(Path(__file__).resolve().parent)
     if _tools_dir not in sys.path:
         sys.path.insert(0, _tools_dir)
 
-from cux_artifacts import ArtifactPathError, validate_artifact_path
 from cux_usage_json import USAGE_FIELDS as _USAGE_FIELDS, UsageJSON
 
 INPUT_LIMIT = 650_000
@@ -29,6 +28,7 @@ STEP_LIMIT = 585
 SCAN_BUDGET = 1024 * 1024
 LINE_LIMIT = 256 * 1024
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_store = ContextVar("cux_rotation_store", default=None)
 _OBSOLETE_ROTATION_REASONS = {
     "latest_step_input_tokens>=180000",
     "session_file_bytes>=50MiB",
@@ -58,35 +58,13 @@ def _nonnegative_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _state_dir(request):
-    explicit = request.get("rotation_state_dir")
-    if sys.platform == "darwin":
-        import cux_macos_fs as mac
-        return mac.root("rotation", create=True)
-    if os.name == "nt":
-        try:
-            if not isinstance(os.environ.get("LOCALAPPDATA"), str):
-                return None
-            base = Path(os.environ["LOCALAPPDATA"]) / "CUX" / "rotation"
-            return validate_artifact_path(str(base), require_child=False)
-        except (ArtifactPathError, OSError, ValueError):
-            return None
-    if sys.platform == "linux" and explicit is None:
-        import cux_linux_fs as linux
-        return linux.root("rotation", create=True)
-    # DEV state must live in the run's isolated temporary directory and is
-    # explicitly supplied by that run so its owner can remove it after testing.
-    if not isinstance(explicit, str) or not explicit:
-        return None
-    try:
-        temp_root = Path(tempfile.gettempdir()).resolve(strict=True)
-        candidate = Path(explicit).resolve(strict=False)
-        candidate.relative_to(temp_root)
-        if candidate == temp_root:
-            return None
-        return candidate
-    except (OSError, RuntimeError, ValueError):
-        return None
+def _state_dir(request, environ):
+    from cux_rotation_store import RotationStore
+    session = request.get("session") if isinstance(request.get("session"), dict) else {}
+    sid = environ.get("CODEX_THREAD_ID").casefold()
+    store = RotationStore(sid, session.get("file"), sid)
+    _store.set(store)
+    return store.ctx.project_root / ".cux" / store.unit
 
 
 def _state_path(state_dir, sid):
@@ -94,47 +72,14 @@ def _state_path(state_dir, sid):
 
 
 def _private_fs(path):
-    if path is None:
-        return None
-    if sys.platform == "darwin":
-        return __import__("cux_macos_fs")
-    if sys.platform == "linux":
-        import cux_linux_fs as linux
-        return linux if linux.managed(path) else None
-    return None
+    return _store.get() if path is not None else None
 
 
 def _load_state(path, sid):
     if path is None:
         return {}
-    mac = _private_fs(path)
-    if mac is not None:
-        def read_record(record_path):
-            # child validates the parent chain even when the final file is absent.
-            mac.child("rotation", record_path, file=True)
-            limit = 1024 * 1024
-            try:
-                raw = mac.read_file("rotation", record_path, limit)
-            except FileNotFoundError:
-                return None
-            if len(raw) > limit:
-                raise OSError("rotation state exceeds the size limit")
-            try:
-                record = json.loads(raw.decode("utf-8"))
-            except (UnicodeError, json.JSONDecodeError) as exc:
-                raise OSError("unsafe or corrupt rotation state") from exc
-            if (not isinstance(record, dict) or record.get("session_id") != sid
-                    or not isinstance(record.get("sticky_rotation_required"), bool)
-                    or not isinstance(record.get("sticky_reasons"), list)
-                    or any(not isinstance(reason, str) or not reason for reason in record["sticky_reasons"])):
-                raise OSError("invalid rotation state identity or sticky schema")
-            return record
-        data = read_record(path)
-        sticky = read_record(path.with_suffix(".sticky.json"))
-        if (data is None) != (sticky is None):
-            raise OSError("incomplete rotation state pair")
-        if data is None:
-            return {}
+    try:
+        data, sticky = _store.get().read()
         for key, value in sticky.items():
             if key not in {"session_id", "sticky_rotation_required", "sticky_reasons"}:
                 data.setdefault(key, value)
@@ -143,56 +88,17 @@ def _load_state(path, sid):
         if isinstance(data.get("last_usage_signature"), list):
             data["last_usage_signature"] = tuple(data["last_usage_signature"])
         return data
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        data = {}
-    if not isinstance(data, dict) or data.get("session_id") != sid:
-        data = {}
-    data = _normalize_sticky_state(data)
-    # Sticky threshold reasons have a separate tiny record, so a damaged or
-    # truncated scan checkpoint cannot clear an already-issued rotation flag.
-    try:
-        sticky = json.loads(path.with_suffix(".sticky.json").read_text(encoding="utf-8"))
-        if isinstance(sticky, dict) and sticky.get("session_id") == sid:
-            for key, value in sticky.items():
-                if key not in {"session_id", "sticky_rotation_required", "sticky_reasons"}:
-                    data.setdefault(key, value)
-            sticky = _normalize_sticky_state(sticky)
-            _merge_sticky(data, sticky)
-            signature = data.get("last_usage_signature")
-            if isinstance(signature, list):
-                data["last_usage_signature"] = tuple(signature)
-    except (OSError, json.JSONDecodeError):
-        pass
-    return _normalize_sticky_state(data)
+    except (OSError, ValueError, UnicodeError, TypeError) as exc:
+        raise OSError("rotation state unavailable or invalid") from exc
 
 
 def _atomic_state(path, data):
-    mac = _private_fs(path)
-    if mac is not None:
-        mac.child("rotation", path, file=True)
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
+    if path is None:
+        return
     try:
-        stream = (os.fdopen(mac.create_file(tmp), "w", encoding="utf-8") if mac is not None
-                  else tmp.open("x", encoding="utf-8"))
-        with stream:
-            if os.name != "nt" and mac is None:
-                os.chmod(tmp, 0o600)
-            json.dump(data, stream, separators=(",", ":"), sort_keys=True)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp, path)
-        if mac is not None:
-            mac.sync_dir(path.parent)
-    finally:
-        try:
-            tmp.unlink()
-        except FileNotFoundError:
-            pass
-
+        _store.get().write(path.name.endswith(".sticky.json"), data)
+    except (OSError, ValueError, UnicodeError, TypeError) as exc:
+        raise OSError("rotation state update unavailable") from exc
 
 def _metadata_id(path):
     try:
@@ -333,31 +239,11 @@ def _ends_with_newline(stream):
 
 def _try_lock(lock_path):
     try:
-        mac = _private_fs(lock_path)
-        if mac is not None:
-            mac.child("rotation", lock_path, file=True)
-            fd = mac.create_file(lock_path)
-        else:
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        try:
-            os.write(fd, str(os.getpid()).encode("ascii"))
-        except OSError:
-            os.close(fd)
-            try:
-                lock_path.unlink()
-            except OSError:
-                pass
-            return None
-        return fd
-    except FileExistsError:
-        # Never infer that another lock is stale from a PID check. On Windows,
-        # os.kill(pid, 0) can terminate the owner; PID reuse also makes that
-        # check unsafe on other platforms. A pre-existing lock means unknown.
+        lock = _store.get().lock()
+        lock.__enter__()
+        return lock
+    except (OSError, ValueError, RuntimeError):
         return None
-    except OSError:
-        return None
-
 
 def _merge_sticky(target, *sources):
     """Sticky rotation state is monotonic even when a caller holds a stale snapshot."""
@@ -419,10 +305,10 @@ def _scan_usage(path, sid, state_path, state):
     metrics = {"latest_step_input_tokens": None, "modelsteps": None}
     coverage = {"usage_scan": "unknown"}
     if state_path is None:
-        coverage["usage_scan"] = "state_unavailable"
-        return metrics, coverage, state
-    lock_path = state_path.with_suffix(".lock")
-    lock_fd = _try_lock(lock_path)
+        lock_fd = nullcontext()
+        lock_fd.__enter__()
+    else:
+        lock_fd = _try_lock(state_path.with_suffix(".lock"))
     if lock_fd is None:
         if _private_fs(state_path) is not None:
             coverage["state_error"] = "rotation state lock unavailable"
@@ -628,7 +514,7 @@ def _scan_usage(path, sid, state_path, state):
                          "resync_sequence": state.get("resync_sequence", []),
                          "resync_signature": False, "discard_partial_line": False,
                          "skipped_overlong": False}
-        _atomic_state(state_path.with_suffix(".sticky.json"), sticky_backup)
+        _atomic_state(state_path.with_suffix(".sticky.json") if state_path is not None else None, sticky_backup)
         coverage["usage_scan"] = "lower_bound" if incomplete or target or floor or tail_pending else "complete"
         coverage["count_definition"] = "distinct consecutive cumulative total_token_usage tuples"
         coverage["scanned_bytes"] = scan_bytes
@@ -645,11 +531,7 @@ def _scan_usage(path, sid, state_path, state):
         coverage["usage_scan"] = "read_or_state_error"
         return metrics, coverage, state
     finally:
-        os.close(lock_fd)
-        try:
-            lock_path.unlink()
-        except OSError:
-            pass
+        lock_fd.__exit__(None, None, None)
 
 
 def _latch_reasons(state_path, sid, state, reasons):
@@ -674,11 +556,7 @@ def _latch_reasons(state_path, sid, state, reasons):
             raise
         return state
     finally:
-        os.close(lock_fd)
-        try:
-            state_path.with_suffix(".lock").unlink()
-        except OSError:
-            pass
+        lock_fd.__exit__(None, None, None)
 
 
 def _inspect_rotation(request=None, environ=None):
@@ -710,9 +588,26 @@ def _inspect_rotation(request=None, environ=None):
 
     # Do not derive state paths or touch session files unless the current thread
     # ID comes from the runtime environment and agrees with the request.
-    state_dir = _state_dir(request) if sid is not None else None
+    state_dir = None
+    if sid is not None:
+        try:
+            state_dir = _state_dir(request, env)
+        except (OSError, ValueError, UnicodeError) as exc:
+            coverage["state_error"] = str(exc)
     state_path = _state_path(state_dir, sid) if sid is not None else None
-    state = _load_state(state_path, sid) if state_path is not None else {}
+    surviving_sticky = {}
+    try:
+        state = _load_state(state_path, sid) if state_path is not None else {}
+    except OSError as exc:
+        coverage["state_error"] = str(exc)
+        try:
+            surviving_sticky = _normalize_sticky_state(_store.get().read_surviving_sticky())
+        except (OSError, ValueError, UnicodeError, TypeError):
+            pass
+        # Never use the backup's progress or write a damaged unit. Independent
+        # transcript metrics can still be counted without a state path.
+        state_path = None
+        state = {}
     if sid is not None:
         session = dict(supplied)
         session["id"] = sid
@@ -760,6 +655,7 @@ def _inspect_rotation(request=None, environ=None):
             if _private_fs(state_path) is None:
                 raise
             coverage["state_error"] = str(exc)
+    _merge_sticky(state, surviving_sticky)
     sticky = state.get("sticky_rotation_required") is True
     saved_reasons = state.get("sticky_reasons", [])
     if sticky and isinstance(saved_reasons, list):
@@ -770,7 +666,7 @@ def _inspect_rotation(request=None, environ=None):
     coverage["overall"] = "partial" if known < 3 else "complete"
     result = {"rotation_required": bool(reasons) or sticky,
               "rotation": {"metrics": metrics, "reasons": reasons, "coverage": coverage}}
-    if "state_error" in coverage:
+    if "state_error" in coverage or state_path is None:
         result["rotation_pending"] = True
         if not result["rotation_required"]:
             result["rotation_required"] = None
@@ -778,11 +674,10 @@ def _inspect_rotation(request=None, environ=None):
 
 
 def inspect_rotation(request=None, environ=None):
+    token = _store.set(None)
     try:
         return _inspect_rotation(request, environ)
     except (OSError, UnicodeError, ValueError) as exc:
-        if sys.platform not in ("darwin", "linux"):
-            raise
         supplied = request.get("session", {}) if isinstance(request, dict) else {}
         supplied = supplied if isinstance(supplied, dict) else {}
         inputs = supplied.get("input_tokens")
@@ -798,3 +693,5 @@ def inspect_rotation(request=None, environ=None):
                 "rotation": {"metrics": {"latest_step_input_tokens": inputs,
                 "session_file_bytes": None, "modelsteps": steps}, "reasons": reasons,
                 "coverage": {"overall": "unknown", "state_error": str(exc)}}}
+    finally:
+        _store.reset(token)

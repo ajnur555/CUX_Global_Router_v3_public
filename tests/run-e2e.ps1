@@ -1,7 +1,11 @@
 . (Join-Path (Join-Path $PSScriptRoot '..\scripts') 'Cux.Common.ps1')
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$testBase = Join-Path ([IO.Path]::GetTempPath()) ('cux-v3-e2e-' + [Guid]::NewGuid().ToString('N'))
-$testHome = Join-Path $testBase 'home'
+$originalEnv = $env:CODEX_HOME; $originalThreadId = $env:CODEX_THREAD_ID; $originalProviderLegacyHomes = $env:CUX_PROVIDER_LEGACY_HOMES; $originalHome = $env:HOME; $originalUserProfile = $env:USERPROFILE
+$providerTestSetup = & (Join-Path $PSScriptRoot 'run-e2e-provider.ps1') -Action NewRoot | ConvertFrom-Json; $testBase = [IO.Path]::GetFullPath($providerTestSetup.test_root)
+try {
+$testHelpersRoot = if (Test-Path -LiteralPath (Join-Path $projectRoot 'tests/test_cux_artifacts_environment.py')) { $projectRoot } else { Split-Path -Parent $projectRoot }
+$testBinding = & (Get-CuxPromptHookPythonExecutable) -I -B -c 'import json,runpy,sys; from pathlib import Path; env,_=runpy.run_path(sys.argv[1])["project_environment"](Path(sys.argv[2])); print(json.dumps({k:env[k] for k in ("CODEX_HOME","CODEX_THREAD_ID")}))' (Join-Path $testHelpersRoot 'tests/test_cux_artifacts_environment.py') $testBase | ConvertFrom-Json; if ($LASTEXITCODE -ne 0 -or -not $testBinding.CODEX_THREAD_ID) { throw 'Test project binding failed' }
+$testHome = $testBinding.CODEX_HOME; $env:CODEX_HOME = $testHome; $env:CODEX_THREAD_ID = $testBinding.CODEX_THREAD_ID
 
 function Get-TestTree([string]$Root, [string[]]$ExcludedPrefixes = @()) {
     $lines = foreach ($file in Get-CuxTreeFiles $Root) {
@@ -12,14 +16,15 @@ function Get-TestTree([string]$Root, [string[]]$ExcludedPrefixes = @()) {
     return @($lines) -join "`n"
 }
 
-New-Item -ItemType Directory -Path $testHome | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $testHome 'agents') | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $testHome 'rules') | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $testHome 'orchestration-kit') | Out-Null
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures\AGENTS.md') -Destination (Join-Path $testHome 'AGENTS.md')
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures\config.toml') -Destination (Join-Path $testHome 'config.toml')
+$agentsFixture = (Get-CuxUtf8Text (Join-Path $PSScriptRoot 'fixtures\AGENTS.md')) -replace '(?s)<!-- BEGIN CUX_GLOBAL_POLICY_V2 -->.*?<!-- END CUX_GLOBAL_POLICY_V2 -->\r?\n?', ''; if ($agentsFixture -match 'CUX_GLOBAL_POLICY_V2' -or $agentsFixture -notmatch 'USER_SENTINEL_BEFORE' -or $agentsFixture -notmatch 'USER_SENTINEL_AFTER') { throw 'Test AGENTS fixture did not preserve user lines while removing V2 policy' }
+Write-CuxAtomicText (Join-Path $testHome 'AGENTS.md') $agentsFixture
+$configFixture = (Get-CuxUtf8Text (Join-Path $PSScriptRoot 'fixtures\config.toml')) -replace '(?m)^developer_instructions = "CUX_V2_DEVELOPER_BEGIN\\nlegacy\\nCUX_V2_DEVELOPER_END"\r?\n?', ''; if ($configFixture -match 'CUX_V2_DEVELOPER' -or $configFixture -notmatch 'sentinel = "preserve-me"') { throw 'Test config fixture did not preserve user lines while removing V2 policy' }
+Write-CuxAtomicText (Join-Path $testHome 'config.toml') $configFixture
 Write-CuxAtomicText (Join-Path $testHome 'agents\existing.toml') "name='sentinel'`n"
-Write-CuxAtomicText (Join-Path $testHome 'agents\cux_v3_terra_medium_browser_operator.toml') "name='retired-profile-sentinel'`n# restore byte exact`n"
+Write-CuxAtomicText (Join-Path $testHome 'agents\cux_v3_terra_medium_browser_operator.toml') "name='cux_v3_terra_medium_browser_operator'`n"
 Write-CuxAtomicText (Join-Path $testHome 'rules\existing.rules') "sentinel`n"
 Write-CuxAtomicText (Join-Path $testHome 'orchestration-kit\legacy.txt') "legacy`n"
 Write-CuxAtomicText (Join-Path $testBase 'outside-sentinel.txt') "outside-must-not-change`n"
@@ -359,6 +364,8 @@ $projectTreeBefore = Get-TestTree $projectRoot @('.git/')
 $null = Test-CuxPortableManifest $projectRoot
 $runtimeProjectRoot = Join-Path $testBase 'runtime-project'
 Copy-Item -LiteralPath $projectRoot -Destination $runtimeProjectRoot -Recurse
+$runtimeManifest = Get-CuxUtf8Text (Join-Path $runtimeProjectRoot 'manifest.json') | ConvertFrom-Json
+if ($runtimeManifest.schema_version -ne 1 -or $runtimeManifest.kit_version -ne '3.0.0') { throw 'Unexpected portable manifest version' }
 $runtimeRegistryPath = Join-Path $runtimeProjectRoot 'cux-v3\registry.json'
 $runtimeRegistry = Get-CuxUtf8Text $runtimeRegistryPath | ConvertFrom-Json
 if ([string]$runtimeRegistry.browser_execution.availability_scope -ne 'per_runtime_session') { throw 'Browser availability is not runtime-session scoped' }
@@ -398,9 +405,6 @@ $legacyHashes = [ordered]@{
     orchestration_kit = Get-CuxSha256 (Join-Path $testHome 'orchestration-kit\legacy.txt')
     retired_profile = Get-CuxSha256 (Join-Path $testHome 'agents\cux_v3_terra_medium_browser_operator.toml')
 }
-$originalEnv = $env:CODEX_HOME
-$env:CODEX_HOME = $testHome
-try {
     $treeBefore = Get-TestTree $testHome
     $planPath = Join-Path $testBase 'plan.json'
     $prepareOutput = & (Join-Path $runtimeProjectRoot 'scripts\prepare-install.ps1') -Output $planPath | ConvertFrom-Json
@@ -475,18 +479,19 @@ try {
 
     $journalPath = $installOutput.journal
     $journal = Get-CuxUtf8Text $journalPath | ConvertFrom-Json
+    if ($journal.schema_version -ne 2 -or $journal.status -ne 'complete' -or $journal.attempted -ne @($journal.changes).Count -or $journal.manifest_sha256 -ne (Get-CuxSha256 (Join-Path $runtimeProjectRoot 'manifest.json'))) { throw 'Install journal is incomplete or bound to another manifest' }
     $retiredChange = @($journal.changes | Where-Object { $_.operation -eq 'retire' -and $_.relative -eq 'agents/cux_v3_terra_medium_browser_operator.toml' })
-    if ($retiredChange.Count -ne 1 -or $retiredChange[0].status -ne 'written' -or $retiredChange[0].before_sha256 -ne $legacyHashes.retired_profile -or $null -ne $retiredChange[0].after_sha256) { throw 'Retired asset journal entry is incomplete' }
-    $journal.changes[-1].status = 'intent'
-    Write-CuxAtomicText $journalPath (($journal | ConvertTo-Json -Depth 10) + "`n")
+    if ($retiredChange.Count -ne 1 -or $retiredChange[0].before_sha256 -ne $legacyHashes.retired_profile -or $null -ne $retiredChange[0].after_sha256) { throw 'Retired asset journal entry is incomplete' }
+    $journal.status = 'installing'
+    $journal.sha256 = Get-CuxTextSha256 (($journal | Select-Object -Property * -ExcludeProperty sha256 | ConvertTo-Json -Depth 10 -Compress) + "`n")
+    Write-CuxAtomicText $journalPath (($journal | ConvertTo-Json -Depth 10 -Compress) + "`n")
 
     $tamperTarget = Join-Path $testHome 'agents\cux_v3_luna_medium_worker.toml'
     $tamperOriginal = [IO.File]::ReadAllBytes($tamperTarget)
     [IO.File]::AppendAllText($tamperTarget, "`n# tamper")
-    $tamperRefused = $false
-    try { & (Join-Path $runtimeProjectRoot 'scripts\rollback.ps1') -BackupPath $installOutput.backup -Preview | Out-Null } catch { $tamperRefused = $_.Exception.Message -match 'later edits' }
-    if (-not $tamperRefused) { throw 'Rollback did not refuse a tampered target with its original error' }
-    [IO.File]::WriteAllBytes($tamperTarget, $tamperOriginal)
+    try { & (Join-Path $runtimeProjectRoot 'scripts\rollback.ps1') -BackupPath $installOutput.backup -Preview | Out-Null; throw 'Rollback preview accepted a tampered target' }
+    catch { if ($_.Exception.Message -cne 'Installation transaction failed (preview): rollback refused because later edits exist') { throw } }
+    finally { [IO.File]::WriteAllBytes($tamperTarget, $tamperOriginal) }
 
     $rollbackPreview = & (Join-Path $runtimeProjectRoot 'scripts\rollback.ps1') -BackupPath $installOutput.backup -Preview | ConvertFrom-Json
     if ('agents/cux_v3_terra_medium_browser_operator.toml' -notin @($rollbackPreview.restore_or_remove)) { throw 'Rollback preview does not include retired profile restoration' }
@@ -514,12 +519,7 @@ try {
     try { & (Join-Path $runtimeProjectRoot 'scripts\prepare-install.ps1') -Output (Join-Path $testBase 'blocked-plan.json') | Out-Null } catch { $overrideRefused = $_.Exception.Message -match 'AGENTS.override' }
     if (-not $overrideRefused) { throw 'AGENTS.override fail-closed test failed' }
 
-    $routingRoot = Join-Path $testBase 'routing-project'
-    New-Item -ItemType Directory -Path $routingRoot | Out-Null
-    Copy-Item -LiteralPath (Join-Path $runtimeProjectRoot 'scripts') -Destination (Join-Path $routingRoot 'scripts') -Recurse
-    New-Item -ItemType Directory -Path (Join-Path $routingRoot 'cux-v3') | Out-Null
-    Copy-Item -LiteralPath (Join-Path $runtimeProjectRoot 'cux-v3\registry.json') -Destination (Join-Path $routingRoot 'cux-v3\registry.json')
-    New-Item -ItemType Directory -Path (Join-Path $routingRoot 'shared-state\routing-events') -Force | Out-Null
+    $routingRoot = $runtimeProjectRoot; $routingProject = Join-Path $testBase 'project'
     $routingScript = Join-Path $routingRoot 'scripts\record-routing.ps1'
     $invalidRouteRefused = $false
     try { & $routingScript -TaskSignature 'e2e.invalid' -BaseClass simple -CoordinatorProfile cux_v3_astra_max_coordinator -Outcome success -TestsPassed:$true | Out-Null } catch { $invalidRouteRefused = $_.Exception.Message -match 'not allowed' }
@@ -576,7 +576,7 @@ try {
     $dailyOutput = & (Join-Path $routingRoot 'scripts\daily-learning-review.ps1') -WriteReport | ConvertFrom-Json
     if ($dailyOutput.status -ne 'PROPOSALS_READY' -or $dailyOutput.rules_changed -ne $false -or $dailyOutput.schedule_created -ne $false) { throw 'Daily review proposal/no-mutation contract failed' }
     $dailyReport = Get-CuxUtf8Text $dailyOutput.report | ConvertFrom-Json
-    if (-not $dailyReport.proposals[0].exact_diff -or $dailyReport.proposals[0].objective_metrics -contains 'quality_score') { throw 'Daily proposal lacks exact objective-only diff evidence' }
+    if (-not $dailyReport.proposals[0].exact_diff -or $dailyReport.proposals[0].objective_metrics -contains 'quality_score' -or -not $firstRouting.log.StartsWith((Join-Path $routingProject '.cux'))) { throw 'Daily proposal or project routing evidence invalid' }
 
     $globalPolicy = Get-CuxUtf8Text (Join-Path $runtimeProjectRoot 'AGENTS.md')
     $developerPolicy = Get-CuxUtf8Text (Join-Path $runtimeProjectRoot 'developer-instructions.txt')
@@ -763,8 +763,9 @@ if ($prompt -notmatch 'Final-output repair' -or $prompt -notmatch 'Read-only acc
     $savedPath = $env:PATH
     $savedMockState = $env:CUX_TEST_AGY_STATE
     try {
-        $env:PATH = $mockAgyDirectory + [IO.Path]::PathSeparator + $savedPath
-        $env:CUX_TEST_AGY_STATE = $mockAgyState
+        $env:PATH = $mockAgyDirectory + [IO.Path]::PathSeparator + $savedPath; $env:CUX_TEST_AGY_STATE = $mockAgyState
+        $env:HOME = $providerTestSetup.home; if ($IsWindows) { $env:USERPROFILE = $providerTestSetup.home }
+        $providerContexts = & (Join-Path $PSScriptRoot 'run-e2e-provider.ps1') -Action Prepare -TestBase $testBase -TestHome $testHome -RuntimeProjectRoot $runtimeProjectRoot -TestHelpersRoot $testHelpersRoot -OriginalLegacyHomes $originalProviderLegacyHomes | ConvertFrom-Json; $env:CUX_PROVIDER_LEGACY_HOMES = $providerContexts.legacy_homes
         $repairResult = & (Join-Path $runtimeProjectRoot 'cux-v3\tools\invoke-antigravity.ps1') -Model 'gemini-3.8-flash-medium' -Effort 'medium' -Prompt 'Analyze the approved project.' -ApprovedWorkspace $runtimeProjectRoot -ProjectSourceAccessApproved -TimeoutSeconds 30 | ConvertFrom-Json
     } finally {
         $env:PATH = $savedPath
@@ -857,7 +858,7 @@ if ($prompt -notmatch 'Final-output repair' -or $prompt -notmatch 'Read-only acc
 
     # Regression tests: isolated execution workspace for create/edit/delete capture, hash verification, and rollback
     $execWorkspace = Join-Path $testBase 'isolated-exec-workspace'
-    New-Item -ItemType Directory -Path $execWorkspace | Out-Null
+    New-Item -ItemType Directory -Path $execWorkspace | Out-Null; $env:CODEX_HOME = $providerContexts.invalid_home; $env:CODEX_THREAD_ID = $providerContexts.invalid_thread
     $origContent = "original-bytes-baseline`n"
     $toDeleteContent = "bytes-to-be-deleted`n"
     $origFile = Join-Path $execWorkspace 'original.txt'
@@ -886,10 +887,10 @@ if ($prompt -notmatch 'Final-output repair' -or $prompt -notmatch 'Read-only acc
     }
     if ($null -eq $invalidContractDiagnostic -or $invalidContractDiagnostic.error_code -ne 'invalid_contract' -or @($invalidContractDiagnostic.missing_fields).Count -ne 5 -or [string]::IsNullOrWhiteSpace($invalidContractDiagnostic.backup_path)) { throw 'Progress-only SUCCESS was not rejected as an incomplete structured contract' }
     $invalidContractJournal = Get-CuxUtf8Text (Join-Path $invalidContractDiagnostic.backup_path 'journal.json') | ConvertFrom-Json
-    if ($invalidContractJournal.status -ne 'failed' -or $invalidContractJournal.failure_code -ne 'invalid_contract' -or @($invalidContractJournal.changes).Count -ne 0) { throw 'Invalid-contract execute did not finalize a clean failed journal' }
+    if ($invalidContractJournal.status -ne 'failed' -or $invalidContractJournal.failure_code -ne 'invalid_contract' -or @($invalidContractJournal.changes).Count -ne 0) { throw 'Invalid-contract execute did not finalize a clean failed journal' }; $retryRefused = $false; try { $env:PATH = $mockAgyDirectory + [IO.Path]::PathSeparator + $savedPath; & (Join-Path $runtimeProjectRoot 'cux-v3\tools\invoke-antigravity.ps1') -Model 'gemini-3.8-flash-medium' -Effort 'medium' -Prompt 'Repeat after unknown outcome.' -ApprovedWorkspace $execWorkspace -ProjectSourceAccessApproved -ExecuteChanges -TimeoutSeconds 30 | Out-Null } catch { $retryRefused = $_.Exception.Message -match 'execution history has an unresolved or unknown outcome' } finally { $env:PATH = $savedPath }; if (-not $retryRefused) { throw 'Unknown execution outcome did not refuse a repeat in the same context' }
 
     # Regression test: execute empty-response finalizes a failed journal, records partial changes, and restores protected files
-    $emptyResponseDiagnostic = $null
+    $emptyResponseDiagnostic = $null; $env:CODEX_HOME = $providerContexts.empty_home; $env:CODEX_THREAD_ID = $providerContexts.empty_thread
     try {
         $env:PATH = $mockAgyDirectory + [IO.Path]::PathSeparator + $savedPath
         $env:CUX_TEST_AGY_ACTION = 'MUTATE_EMPTY_RESPONSE'
@@ -922,7 +923,7 @@ if ($prompt -notmatch 'Final-output repair' -or $prompt -notmatch 'Read-only acc
     try {
         $env:PATH = $mockAgyDirectory + [IO.Path]::PathSeparator + $savedPath
         $env:CUX_TEST_AGY_ACTION = 'TAMPER_PROTECTED'
-        $protectedRefused = $false
+        $protectedRefused = $false; $env:CODEX_HOME = $providerContexts.protected_home; $env:CODEX_THREAD_ID = $providerContexts.protected_thread
         try {
             & (Join-Path $runtimeProjectRoot 'cux-v3\tools\invoke-antigravity.ps1') -Model 'gemini-3.8-flash-medium' -Effort 'medium' -Prompt 'Attempt tamper.' -ApprovedWorkspace $execWorkspace -ProjectSourceAccessApproved -ExecuteChanges -TimeoutSeconds 30 | Out-Null
         } catch {
@@ -940,7 +941,7 @@ if ($prompt -notmatch 'Final-output repair' -or $prompt -notmatch 'Read-only acc
         $env:PATH = $mockAgyDirectory + [IO.Path]::PathSeparator + $savedPath
         $env:CUX_TEST_AGY_ACTION = 'MUTATE_PROJECT'
         $env:CUX_TEST_AGY_RECORD_MODE = $recordModePath
-        $execResult = & (Join-Path $runtimeProjectRoot 'cux-v3\tools\invoke-antigravity.ps1') -Model 'gemini-3.8-flash-medium' -Effort 'medium' -Prompt 'Execute authorized project edits.' -ApprovedWorkspace $execWorkspace -ProjectSourceAccessApproved -ExecuteChanges -TimeoutSeconds 30 | ConvertFrom-Json
+        $env:CODEX_HOME = $providerContexts.exec_home; $env:CODEX_THREAD_ID = $providerContexts.exec_thread; $execResult = & (Join-Path $runtimeProjectRoot 'cux-v3\tools\invoke-antigravity.ps1') -Model 'gemini-3.8-flash-medium' -Effort 'medium' -Prompt 'Execute authorized project edits.' -ApprovedWorkspace $execWorkspace -ProjectSourceAccessApproved -ExecuteChanges -TimeoutSeconds 30 | ConvertFrom-Json
     } finally {
         $env:PATH = $savedPath
         $env:CUX_TEST_AGY_ACTION = $null
@@ -1094,7 +1095,7 @@ if ($prompt -notmatch 'Final-output repair' -or $prompt -notmatch 'Read-only acc
     }
 
     # Fake-CLI deterministic tests: unsuccessful status in plan and execute modes with secret-looking values
-    $unsuccessfulPlanRefused = $false
+    $env:CODEX_HOME = $testHome; $env:CODEX_THREAD_ID = $testBinding.CODEX_THREAD_ID; $unsuccessfulPlanRefused = $false
     $unsuccessfulPlanDiagnostic = $null
     $unsuccessfulPlanRawMsg = ''
     try {
@@ -1140,7 +1141,7 @@ if ($prompt -notmatch 'Final-output repair' -or $prompt -notmatch 'Read-only acc
     }
 
     # Execute mode with -ExecuteChanges: verify backup manifest and journal exist on unsuccessful status
-    $unsuccessfulExecRefused = $false
+    $env:CODEX_HOME = $providerContexts.exec_home; $env:CODEX_THREAD_ID = $providerContexts.exec_thread; $unsuccessfulExecRefused = $false
     $unsuccessfulExecDiagnostic = $null
     $unsuccessfulExecRawMsg = ''
     try {
@@ -1201,13 +1202,13 @@ if ($prompt -notmatch 'Final-output repair' -or $prompt -notmatch 'Read-only acc
     $savedCodexHome = $env:CODEX_HOME
     $savedCyrillicAction = $env:CUX_TEST_AGY_ACTION
     try {
-        $env:CODEX_HOME = $runtimeProjectRoot
+        $env:CODEX_HOME = $runtimeProjectRoot; $env:CODEX_THREAD_ID = $providerContexts.portable_thread
         $env:PATH = $mockAgyDirectory + [IO.Path]::PathSeparator + $savedPath
         $env:CUX_TEST_AGY_RECORD_MODE = $recordCyrillicModePath
         $env:CUX_TEST_AGY_ACTION = 'MUTATE_PROJECT'
         $portableResult = & $portableWrapperPath -Model 'gemini-3.8-flash-medium' -Effort 'medium' -Prompt 'Forwarding test.' -ApprovedWorkspace $cyrillicWorkspace -ExecuteChanges -TimeoutSeconds 30 | ConvertFrom-Json
     } finally {
-        $env:CODEX_HOME = $savedCodexHome
+        $env:CODEX_HOME = $savedCodexHome; $env:CODEX_THREAD_ID = $providerContexts.exec_thread
         $env:PATH = $savedPath
         $env:CUX_TEST_AGY_RECORD_MODE = $null
         $env:CUX_TEST_AGY_ACTION = $savedCyrillicAction
@@ -1233,18 +1234,16 @@ if ($prompt -notmatch 'Final-output repair' -or $prompt -notmatch 'Read-only acc
     if ((Get-CuxSha256 (Join-Path $testBase 'outside-sentinel.txt')) -ne $outsideSentinelBefore) { throw 'File outside test CODEX_HOME was modified' }
     if ((Get-TestTree $projectRoot @('.git/')) -ne $projectTreeBefore) { throw 'Portable project source was modified by E2E runtime' }
 
-    $supervisorResult = & (Join-Path $projectRoot 'tests\run-antigravity-supervisor-tests.ps1') -WrapperPath (Join-Path $projectRoot 'cux-v3\tools\invoke-antigravity.ps1') | ConvertFrom-Json
+    $supervisorResult = & (Join-Path $projectRoot 'tests\run-antigravity-supervisor-tests.ps1') -WrapperPath (Join-Path $projectRoot 'cux-v3\tools\invoke-antigravity.ps1') -SupervisorHome $providerContexts.supervisor_home -SupervisorThread $providerContexts.supervisor_thread -TimeoutThread $providerContexts.timeout_thread | ConvertFrom-Json
     if ($supervisorResult.status -ne 'PASS') { throw 'Antigravity managed-process supervisor regression failed' }
 
-    # Run process/queue tests in a fresh PowerShell host so Start-Job and module
-    # state are not inherited from the long E2E harness.
-    $schedulerPwsh = (Get-Process -Id $PID).Path
-    $schedulerResult = & $schedulerPwsh -NoProfile -NonInteractive -File (Join-Path $projectRoot 'tests\run-provider-scheduler-tests.ps1') | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0) { throw 'Provider scheduler regression process failed' }
+    & (Join-Path $PSScriptRoot 'run-e2e-provider.ps1') -Action Reset -TestBase $testBase -TestHome $testHome -RuntimeProjectRoot $runtimeProjectRoot | Out-Null
+    $env:CUX_PROVIDER_LEGACY_HOMES = $originalProviderLegacyHomes; $env:HOME = $originalHome; $env:USERPROFILE = $originalUserProfile
+    $schedulerResult = & (Join-Path $PSScriptRoot 'run-e2e-provider.ps1') -Action Scheduler -TestBase $testBase -TestHome $testHome -RuntimeProjectRoot $runtimeProjectRoot -TestHelpersRoot $testHelpersRoot -HomeRoot $providerTestSetup.home | ConvertFrom-Json
     if ($schedulerResult.status -ne 'PASS') { throw 'Provider scheduler regression failed' }
 
     [ordered]@{
-        status='PASS'; test_root=$testBase; temp_retained_for_review=$true; prepare_non_mutating=$true
+        status='PASS'; test_root=$testBase; temp_retained_for_review=$false; prepare_non_mutating=$true
         semantic_plan_tamper_refused=$true; install_verify=$true; unmanaged_agents_preserved=$true
         tamper_refused=$true; partial_intent_recovered=$true; rollback_full_tree_exact=$true
         retired_profile_hash_bound_removed_and_journaled=$true
@@ -1304,5 +1303,6 @@ if ($prompt -notmatch 'Final-output repair' -or $prompt -notmatch 'Read-only acc
         financial_advertising_audit_policy_verified=$true; external_first_sol_max_last_resort=$true; audit_packet_and_defect_contract_enforced=$true
     } | ConvertTo-Json
 } finally {
-    $env:CODEX_HOME = $originalEnv
+    $env:CODEX_HOME = $originalEnv; $env:CODEX_THREAD_ID = $originalThreadId; $env:CUX_PROVIDER_LEGACY_HOMES = $originalProviderLegacyHomes; $env:HOME = $originalHome; $env:USERPROFILE = $originalUserProfile
+    & (Join-Path $PSScriptRoot 'run-e2e-provider.ps1') -Action Cleanup -TestBase $testBase | Out-Null
 }

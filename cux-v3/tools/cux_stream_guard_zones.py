@@ -4,6 +4,7 @@
 import os
 import re
 import subprocess
+from pathlib import Path
 
 
 FULL_SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
@@ -105,15 +106,76 @@ def cyclic_edges(graph):
 
 
 def zone_git_inputs(zones, repo, target, base, stage, diff, parse_diff):
-    return zones.git_inputs(repo, target, base if valid_git_base(base) else None,
-                            stage, diff, git_read, git_tree, git_blobs, parse_diff)
+    data, actual = zones.git_inputs(repo, target, base if valid_git_base(base) else None,
+                                    stage, diff, git_read, git_tree, git_blobs, parse_diff)
+    if data is None or not valid_git_base(base):
+        return data, actual
+    try:
+        import cux_artifacts_project as project
+        ctx = project.resolve_project_context()
+        root = Path(git_read(repo or Path.cwd(), "rev-parse", "--show-toplevel").decode().strip()).resolve(strict=True)
+        if root != ctx.project_root:
+            return data, actual
+        links = set()
+        for revision in (base, target) if target else (base,):
+            for entry in git_read(root, "ls-tree", "-r", "-z", "--full-tree", revision).split(b"\0"):
+                if entry:
+                    meta, name = entry.split(b"\t", 1)
+                    if meta.split()[0] in (b"120000", b"160000"):
+                        links.add(name.decode("utf-8", "surrogateescape"))
+        return ZoneData(data, root, links), actual
+    except (OSError, ValueError, UnicodeError):
+        return data, actual
+
+
+class ZoneData(tuple):
+    def __new__(cls, data, root, links):
+        value = super().__new__(cls, data)
+        value.root, value.links = root, links
+        return value
+
+
+def service_path(path, data):
+    if not isinstance(data, ZoneData) or not isinstance(path, str):
+        return False
+    parts = path.split("/")
+    if len(parts) < 2 or parts[0] != ".cux" or any(p in ("", ".", "..") for p in parts):
+        return False
+    if any("/".join(parts[:i]) in data.links for i in range(1, len(parts) + 1)):
+        return False
+    candidate = data.root.joinpath(*parts)
+    try:
+        for parent in (candidate, *candidate.parents):
+            if parent == data.root:
+                break
+            if parent.name == ".git" or (parent / ".git").exists():
+                return False
+        return candidate.resolve(strict=False) == candidate
+    except (OSError, RuntimeError):
+        return False
+
+
+def product_paths(paths, data):
+    return {path for path in paths if not service_path(path, data)}
+
+
+def product_files(files, data):
+    result = []
+    for file in files:
+        old, new = file["old"], file["new"]
+        old = None if old and service_path(old, data) else old
+        new = None if new and service_path(new, data) else new
+        if old or new:
+            result.append(dict(file, old=old, new=new))
+    return result
 
 
 def apply_zones(result, card, stage, diff, zone_data, parse_diff, graph, cycles, check_zones, parsed_files=None):
     files = parsed_files
     if files is None:
         files = parse_diff(diff) if diff and stage in ("pre-install", "release") else []
-    scope, issues = check_zones(card, stage, *(zone_data or ({}, {})), files, graph, cycles)
+    scope, issues = check_zones(card, stage, *(zone_data or ({}, {})), files, graph, cycles,
+                                service=lambda path: service_path(path, zone_data))
     if scope is not None:
         result["zone_scope"] = scope
     hard_codes = {"FAKE_SOURCE_TEST", "SECURITY_GATE_REQUIRED", "SECURITY_RED_FLAG"}

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import secrets
 import sys
@@ -42,6 +41,7 @@ def _native(binding, native):
     """Match the two owner-verified local projections to this running thread."""
     _check(type(binding) is PrimaryPreGrantBinding)
     core._storage_account(binding, "primary-pregrant")
+    core.project_storage.context(binding, error=RoutineError)
     _check(binding.thread_id == core.handoff._current_thread_id()
            and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", binding.project_id)
            and binding.device_id == binding.device_id.strip()
@@ -59,15 +59,7 @@ def _native(binding, native):
 
 
 def _exists(path):
-    try:
-        if core.sys.platform.startswith("linux"):
-            return core.linux_credentials.exists(path)
-        if core.sys.platform == "darwin":
-            import cux_macos_fs as mac
-            mac.child("tasks", path, file=True)
-        return core._guard_path(path, missing=True)
-    except (OSError, ValueError):
-        raise RoutineError("primary record path is inaccessible") from None
+    return core.project_storage.read_record(path, missing=True) is not None
 
 
 def _save(path, record, *, idempotent=False):
@@ -78,18 +70,7 @@ def _save(path, record, *, idempotent=False):
     raw = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     _check(len(raw) <= 4096)
     try:
-        if core.sys.platform.startswith("linux"):
-            core.linux_credentials.create(path, raw)
-        elif core.sys.platform == "darwin":
-            import cux_macos_fs as mac
-            mac.child("tasks", path, file=True)
-            # Equivalent binary mode compatible with public export.
-            with os.fdopen(mac.create_file(path), "bw") as stream:
-                stream.write(raw)
-                stream.flush()
-                os.fsync(stream.fileno())
-        else:
-            core._write_record(path, record)
+        core.project_storage.create_record(path, raw, error=RoutineError)
     except (OSError, ValueError):
         raise RoutineError("primary record already exists or is inaccessible; read back the assignment") from None
     _exact(evidence.read_primary_record(path, core), record)
@@ -109,13 +90,9 @@ class _Local:
         _native(binding, native)
         self.binding, self.native = binding, native
         path = evidence.primary_pregrant_path(binding, core)
-        if path is None:
-            import cux_macos_fs as mac
-            self.root = mac.root("tasks", create=prepare)
-        else:
-            self.root = path.parent
-            if prepare:
-                core._ensure_recipient_directory(path)
+        self.root = core.project_storage.record_path(binding, "primary-anchor", create_parent=prepare, error=RoutineError).parent
+        if prepare:
+            core._ensure_recipient_directory(path)
         self.slot = core.ProtectedStorage(binding, "primary-pregrant", path=path)
         self.pin = dict(account=self.slot._account, native_sha256=core._document_hash(native))
 
@@ -138,7 +115,7 @@ class PrimaryPreGrant:
 
     def prepare_verifier(self, *, native):
         local = _Local(self.binding, deepcopy(native), prepare=True)
-        _check(not _exists(local.path("binding")))
+        _check(not any(_exists(local.path(event)) for event in ("binding", "intent", "denied")))
         path = local.path("local")
         if not _exists(path):
             _check(not local.slot.exists())
@@ -340,6 +317,7 @@ class PrimaryRecipient:
     def bind_pregrant(self):
         """Resume only the same local transfer if interrupted before confirmation."""
         local = self._local
+        core.project_storage.check_pregrant(local.slot)
         _check(local.verifier() == self._verifier and not _exists(local.path("intent"))
                and not _exists(self._proof_path))
         claim = local.path("binding")

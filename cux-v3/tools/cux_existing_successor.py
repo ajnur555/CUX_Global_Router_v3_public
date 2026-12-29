@@ -16,6 +16,7 @@ if sys.flags.isolated:
         sys.path.insert(0, _tools_dir)
 
 from cux_creation_recovery import require_fresh_inventory
+from cux_existing_successor_history import verify_receipts
 
 
 def confirmed(receipt):
@@ -34,7 +35,13 @@ def confirmed(receipt):
             and attempts[0].get("operation_id") == binding["operation_id"])
 
 
-def _other_bindings(root, target, read_receipt):
+def _other_bindings(root, target, read_receipt, *, root_override):
+    # This enumeration is confined to the explicitly supplied test tree.
+    if root_override is None:
+        raise ValueError("explicit existing successor test root is required")
+    test_root = Path(root_override).resolve(strict=True)
+    if root.parent != test_root or root.resolve(strict=True) != root:
+        raise ValueError("existing successor test root does not match root_override")
     for directory in root.parent.iterdir():
         if directory == root:
             continue
@@ -177,7 +184,7 @@ def _local_target(codex, receipt, target, created, prior, rollout_path, same_cwd
 
 
 def bind(data, receipt, *, runtime, root, codex, scan, rollout_path, read_receipt,
-         same_cwd, timestamp_ms, freshness_ms):
+         same_cwd, timestamp_ms, freshness_ms, root_override=None):
     """Run under the existing source and machine locks. No RPC is performed."""
     source, target = receipt["source_thread_id"], data["successor_thread_id"]
     confirming = data["action"] == "confirm_existing_successor"
@@ -206,7 +213,11 @@ def bind(data, receipt, *, runtime, root, codex, scan, rollout_path, read_receip
     now = time.time_ns() // 1_000_000
     start = require_fresh_inventory(receipt, data["native_list"], now_ms=now, freshness_ms=freshness_ms)
     created = _native_target(receipt, data, start, now, freshness_ms, prior)
-    _other_bindings(root, target, read_receipt)
+    if root_override is None:
+        import cux_artifacts_project as project
+        verify_receipts(project.resolve_project_context(), data["native_list"], link, confirming=confirming)
+    else:
+        _other_bindings(root, target, read_receipt, root_override=root_override)
     path = _local_target(codex, receipt, target, created, prior, rollout_path, same_cwd, timestamp_ms)
     local = scan(source_id=source, operation_ids=[receipt["operation_id"], *receipt["superseded_operation_ids"]],
                  identity=identity, successor_title=receipt["successor_title"], started_at_epoch_ms=start,

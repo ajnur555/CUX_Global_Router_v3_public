@@ -1,19 +1,25 @@
 import importlib.util
+import contextlib
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import tomllib
 import unittest
+import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'cux-v3/tools'))
 import cux_launch as launch
 import cux_packet
+import cux_artifacts_binding as zone_project_binding
+import cux_artifacts_migration as zone_migration
+import cux_zones_pretool_hook as zone_hook
 from cux_packet import PacketError
 
 
@@ -123,7 +129,7 @@ class LaunchTests(unittest.TestCase):
 
     def test_exhausted_ledger_blocks_before_process(self):
         packet = {'role': 'reviewer'}
-        with patch.object(launch, 'validate_packet', return_value=packet), patch.object(launch, 'bind_request'), patch.object(launch, '_preflight_transient_paths'), patch.object(launch, 'reserve_read', side_effect=PacketError('missing_context_request')) as reserve, patch.object(launch, 'run_request') as run:
+        with patch.object(launch, 'validate_packet', return_value=packet), patch.object(launch, 'bind_request'), patch.object(launch, 'validate_runner_storage_paths'), patch.object(launch, 'reserve_read', side_effect=PacketError('missing_context_request')) as reserve, patch.object(launch, 'run_request') as run:
             with self.assertRaisesRegex(PacketError, 'missing_context_request'):
                 launch.launch({'role': 'reviewer', 'packet': 'packet', 'ledger': 'ledger'})
             reserve.assert_called_once_with(packet, 'ledger')
@@ -131,7 +137,7 @@ class LaunchTests(unittest.TestCase):
 
     def test_publisher_additional_read_reserves_persistent_ledger(self):
         packet = {'role': 'publisher', '_packet_sha256': 'same-packet'}
-        with patch.object(launch, 'validate_packet', return_value=packet), patch.object(launch, 'bind_request'), patch.object(launch, '_preflight_transient_paths'), patch.object(launch, 'reserve_read', return_value=1) as reserve, patch.object(launch, 'run_request', return_value={'status': 'completed'}):
+        with patch.object(launch, 'validate_packet', return_value=packet), patch.object(launch, 'bind_request'), patch.object(launch, 'validate_runner_storage_paths'), patch.object(launch, 'reserve_read', return_value=1) as reserve, patch.object(launch, 'run_request', return_value={'status': 'completed'}):
             request = {'role': 'publisher', 'packet': 'packet', 'ledger': 'same-stage-ledger', 'additional_read': True}
             self.assertEqual(launch.launch(request)['status'], 'completed')
         reserve.assert_called_once_with(packet, 'same-stage-ledger')
@@ -147,7 +153,7 @@ class LaunchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             packet = Path(temporary) / 'packet.json'
             packet.write_text('{invalid json', encoding='utf-8')
-            with patch.object(launch, '_is_windows', return_value=False), patch.object(cux_packet, '_is_windows', return_value=False), patch.object(launch, 'run_request') as run:
+            with patch.object(cux_packet, '_is_windows', return_value=False), patch.object(launch, 'run_request') as run:
                 with self.assertRaisesRegex(PacketError, 'missing_context_request: publisher package is incomplete or stale'):
                     launch.launch({'role': 'publisher', 'packet': str(packet)})
                 run.assert_not_called()
@@ -156,7 +162,7 @@ class LaunchTests(unittest.TestCase):
         for missing in ('source', 'evidence'):
             with tempfile.TemporaryDirectory() as temporary:
                 packet = self._publisher_packet(Path(temporary), missing=missing)
-                with self.subTest(missing=missing), patch.object(launch, '_is_windows', return_value=False), patch.object(cux_packet, '_is_windows', return_value=False), patch.object(launch, 'run_request') as run:
+                with self.subTest(missing=missing), patch.object(cux_packet, '_is_windows', return_value=False), patch.object(launch, 'run_request') as run:
                     with self.assertRaisesRegex(PacketError, 'missing_context_request: publisher package is incomplete or stale'):
                         launch.launch({'role': 'publisher', 'packet': str(packet)})
                     run.assert_not_called()
@@ -184,7 +190,7 @@ class LaunchTests(unittest.TestCase):
                       execution_environment_digest=launch.canonical_digest(dict(os.environ)),
                       allowed_command_sha256=[launch.canonical_digest(
                           {'argv': argv, 'cwd': str(Path(root).resolve()), 'env': {}})])
-        with patch.object(launch.sys, 'stdin', io.StringIO(json.dumps(request))), patch.object(launch, '_is_windows', return_value=False), patch.object(launch, 'validate_packet', return_value=packet), patch.object(launch, 'reserve_read', return_value=1), patch.object(launch, 'run_request', return_value={'status': 'completed'}), redirect_stdout(io.StringIO()):
+        with patch.object(launch.sys, 'stdin', io.StringIO(json.dumps(request))), patch.object(launch, 'validate_packet', return_value=packet), patch.object(launch, 'validate_runner_storage_paths'), patch.object(launch, 'reserve_read', return_value=1), patch.object(launch, 'run_request', return_value={'status': 'completed'}), redirect_stdout(io.StringIO()):
             self.assertEqual(launch.main(['--final-release']), 0)
         self.assertEqual(conditions, {'criteria': 'v1'})
 
@@ -340,12 +346,15 @@ class ZoneBindingLaunchTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         base = Path(self.tmp.name).resolve()
         self.root = base / 'project'
-        self.worktree = self.root / 'worktree'
-        self.worktree.mkdir(parents=True)
+        self.root.mkdir(parents=True)
+        self.worktree = self.root
+        subprocess.run(['git', 'init', '-q', str(self.root)], check=True, capture_output=True)
         self.codex_home = base / 'codex-home'
         (self.codex_home / 'sessions').mkdir(parents=True)
-        self.card_path = base / 'card.json'
-        self.checkpoint = base / 'CHECKPOINT.md'
+        task = self.root / '.cux' / 'tasks' / 'task-1'
+        task.mkdir(parents=True)
+        self.card_path = task / 'card.json'
+        self.checkpoint = task / 'CHECKPOINT.md'
         self.card_path.write_text(json.dumps({
             'id': 'task-1', 'module': 'alpha', 'stream': 'B', 'status': 'WIP',
             'updated_at': '2026-01-01T00:00:00Z', 'approval_ref': '',
@@ -358,18 +367,32 @@ class ZoneBindingLaunchTests(unittest.TestCase):
             },
         }), encoding='utf-8')
         self.assignment = {
-            'project_id': 'project-1', 'owner_id': 'owner-1', 'root': str(self.root),
+            'project_id': str(uuid.uuid4()), 'owner_id': 'owner-1', 'root': str(self.root),
             'worktree': str(self.worktree), 'card_path': str(self.card_path),
             'role': 'worker', 'checkpoint': str(self.checkpoint),
             'approval_confirmed': False, 'legacy_confirmed': False,
         }
+        self.main_id = str(uuid.uuid4())
+        self._write_session_meta(self.main_id)
+        with self._runtime(self.main_id):
+            self.ctx = zone_project_binding.bind({
+                'thread': {'id': self.main_id, 'hostId': 'local', 'cwd': str(self.root)},
+                'project': {'projectId': self.assignment['project_id'], 'hostId': 'local',
+                            'path': str(self.root), 'rootPaths': [str(self.root)], 'catalog_complete': True},
+                'membership': {'id': self.main_id, 'projectId': self.assignment['project_id'],
+                               'hostId': 'local', 'cwd': str(self.root), 'history_complete': True},
+                'native_ref': 'test', 'connection': 'not_connected', 'device_id': None,
+                'device_ref': None, 'owners': [], 'registration_operator': None})
+            zone_project_binding.assign_owner({'object': 'tasks/task-1', 'host_id': self.ctx.host_id,
+                                                'exclusive': True, 'basis': 'test', 'evidence_ref': 'test'})
 
     def _write_session_meta(self, current_id, *, session_id=None, agent_role=None,
                             payload_id=None, thread_source=None):
         session_id = session_id or current_id
-        payload = {'id': payload_id or current_id, 'session_id': session_id}
+        payload = {'id': payload_id or current_id, 'session_id': session_id,
+                   'cwd': str(self.root), 'runtime_workspace_roots': [str(self.root)]}
         if agent_role is None:
-            payload.update(thread_source=thread_source or 'agent_created_thread', source='vscode')
+            payload.update(thread_source=thread_source or 'agent_created_thread', source={})
         else:
             payload.update(
                 thread_source=thread_source or 'subagent', agent_role=agent_role,
@@ -386,41 +409,54 @@ class ZoneBindingLaunchTests(unittest.TestCase):
             'CODEX_HOME': str(self.codex_home), 'CODEX_THREAD_ID': current_id,
         })
 
-    def test_subagent_identity_and_real_binding_create_then_refresh(self):
-        root_id = '00000000-0000-0000-0000-000000000101'
+    def _issue(self, agent_id, assignment):
+        with self._runtime(self.main_id):
+            unit = zone_hook._unit(self.ctx, self.main_id, agent_id)
+            zone_migration.attest_unit(self.ctx, unit, {'kind': 'new', 'evidence_ref': 'test',
+                                                       'revision': 'test', 'members': {'.': None}})
+            zone_hook.binding_action('issue', dict(assignment, session_id=self.main_id, agent_id=agent_id))
+
+    def test_subagent_reads_main_issued_binding_and_refresh(self):
+        root_id = self.main_id
         agent_id = '00000000-0000-0000-0000-000000000102'
         profile = 'cux_v3_luna_max_code_worker'
         self._write_session_meta(agent_id, session_id=root_id, agent_role=profile)
         request = {'zone_assignment': dict(self.assignment), 'profile': profile}
-        binding_path = (self.codex_home / 'cux-zone-bindings' /
-                        (root_id.encode().hex() + '-' + agent_id.encode().hex() + '.json'))
-        with self._runtime(agent_id), patch.object(Path, 'cwd', return_value=self.worktree), \
+        self._issue(agent_id, self.assignment)
+        with self._runtime(agent_id), contextlib.chdir(self.worktree), \
                 patch.object(launch, 'run_request', return_value={'status': 'completed'}), \
                 patch.object(launch, 'attach_rotation', side_effect=lambda result, request: result):
             self.assertEqual(launch.launch(request)['status'], 'completed')
-            created = json.loads(binding_path.read_text(encoding='utf-8'))
-            self.assertEqual((created['session_id'], created['agent_id'], created['role']),
-                             (root_id, agent_id, 'worker'))
             request['zone_assignment']['legacy_confirmed'] = True
+            with self.assertRaises(launch.RequestError):
+                launch.launch(request)
+        with self._runtime(self.main_id):
+            zone_hook.binding_action('refresh', dict(request['zone_assignment'], session_id=root_id, agent_id=agent_id))
+        with self._runtime(agent_id), contextlib.chdir(self.worktree), \
+                patch.object(launch, 'run_request', return_value={'status': 'completed'}), \
+                patch.object(launch, 'attach_rotation', side_effect=lambda result, request: result):
             self.assertEqual(launch.launch(request)['status'], 'completed')
-            refreshed = json.loads(binding_path.read_text(encoding='utf-8'))
-        self.assertTrue(refreshed['legacy_confirmed'])
-        self.assertEqual(refreshed['role'], 'worker')
+        self.assertFalse((self.codex_home / 'cux-zone-bindings').exists())
 
     def test_main_solo_identity_comes_from_current_session_meta(self):
-        session_id = '00000000-0000-0000-0000-000000000103'
-        self._write_session_meta(session_id)
+        session_id = self.main_id
         assignment = dict(self.assignment, role='architect')
         request = {'zone_assignment': assignment, 'caller_role': 'architect'}
-        binding_path = (self.codex_home / 'cux-zone-bindings' /
-                        (session_id.encode().hex() + '-main.json'))
-        with self._runtime(session_id), patch.object(Path, 'cwd', return_value=self.worktree), \
+        self._issue(None, assignment)
+        with self._runtime(session_id), contextlib.chdir(self.worktree), \
                 patch.object(launch, 'run_request', return_value={'status': 'completed'}), \
                 patch.object(launch, 'attach_rotation', side_effect=lambda result, request: result):
             self.assertEqual(launch.launch(request)['status'], 'completed')
-        record = json.loads(binding_path.read_text(encoding='utf-8'))
-        self.assertEqual((record['session_id'], record['agent_id'], record['role']),
-                         (session_id, None, 'architect'))
+
+    def test_worker_launch_does_not_issue_its_own_binding(self):
+        agent_id = str(uuid.uuid4())
+        profile = 'cux_v3_luna_max_code_worker'
+        self._write_session_meta(agent_id, session_id=self.main_id, agent_role=profile)
+        request = {'zone_assignment': dict(self.assignment), 'profile': profile}
+        with self._runtime(agent_id), contextlib.chdir(self.worktree):
+            with self.assertRaisesRegex(launch.RequestError, 'zone binding refresh failed'):
+                launch.launch(request)
+        self.assertFalse((self.codex_home / 'cux-zone-bindings').exists())
 
     def test_session_meta_identity_mismatch_blocks_before_runner(self):
         current_id = '00000000-0000-0000-0000-000000000104'
@@ -466,7 +502,7 @@ class ZoneBindingLaunchTests(unittest.TestCase):
         assignment = dict(self.assignment, role='worker')
         with self._runtime(agent_id), patch.object(Path, 'cwd', return_value=self.worktree), \
                 patch.object(launch, 'validate_packet', return_value={'role': 'reviewer'}), \
-                patch.object(launch, 'bind_request'), patch.object(launch, '_preflight_transient_paths'), \
+                patch.object(launch, 'bind_request'), patch.object(launch, 'validate_runner_storage_paths'), \
                 patch.object(launch, 'reserve_read') as reserve, patch.object(launch, 'run_request') as run:
             with self.assertRaisesRegex(launch.RequestError, 'role does not match'):
                 launch.launch({'role': 'reviewer', 'packet': 'packet', 'ledger': 'ledger',
@@ -476,10 +512,36 @@ class ZoneBindingLaunchTests(unittest.TestCase):
 
 
 class LaunchTelemetryTests(unittest.TestCase):
+    @staticmethod
+    def _telemetry_environment(root):
+        project = root / 'project'
+        project.mkdir()
+        home = root / 'codex'
+        sessions = home / 'sessions'
+        sessions.mkdir(parents=True)
+        sid = '12345678-1234-1234-1234-123456789abc'
+        pid = '12345678-1234-1234-1234-123456789abd'
+        (sessions / ('rollout-' + sid + '.jsonl')).write_text(json.dumps({
+            'type': 'session_meta', 'payload': {'id': sid, 'session_id': sid, 'cwd': str(project),
+                                               'runtime_workspace_roots': [str(project)]}}) + '\n', encoding='utf-8')
+        env = dict(os.environ, LOCALAPPDATA=str(root), XDG_DATA_HOME=str(root), HOME=str(root),
+                   CODEX_HOME=str(home), CODEX_THREAD_ID=sid)
+        with patch.dict(os.environ, env, clear=True):
+            ctx = zone_project_binding.bind({
+                'thread': {'id': sid, 'hostId': 'local', 'cwd': str(project)},
+                'project': {'projectId': pid, 'hostId': 'local', 'path': str(project),
+                            'rootPaths': [str(project)], 'catalog_complete': True},
+                'membership': {'id': sid, 'projectId': pid, 'hostId': 'local',
+                               'cwd': str(project), 'history_complete': True},
+                'native_ref': 'test:project', 'connection': 'not_connected', 'device_id': None,
+                'device_ref': None, 'owners': [], 'registration_operator': None})
+        return env, project / '.cux' / 'telemetry' / ctx.host_id / 'events.jsonl'
+
     def test_python_launch_records_specific_refusal_once(self):
         with tempfile.TemporaryDirectory() as directory:
-            events_path = Path(directory) / 'events.jsonl'
-            with patch.object(launch.telemetry, 'event_path', return_value=events_path):
+            root = Path(directory).resolve()
+            env, events_path = self._telemetry_environment(root)
+            with patch.dict(os.environ, env, clear=True):
                 with self.assertRaisesRegex(launch.RequestError, 'solo_role_subagents_forbidden'):
                     launch.launch({'task': 'code', 'caller_role': 'coordinator'})
             rows = events_path.read_text(encoding='utf-8').splitlines()
@@ -491,11 +553,12 @@ class LaunchTelemetryTests(unittest.TestCase):
 
     def test_remote_gate_codes_survive_truncated_runner_json(self):
         with tempfile.TemporaryDirectory() as directory:
-            events_path = Path(directory) / 'events.jsonl'
+            root = Path(directory).resolve()
+            env, events_path = self._telemetry_environment(root)
             remote = {'status': 'failed',
                       'stdout': '{"errors":[{"code":"SECURITY_GATE_REQUIRED","path":"raw-path"}',
                       'stderr': ''}
-            with patch.object(launch.telemetry, 'event_path', return_value=events_path), \
+            with patch.dict(os.environ, env, clear=True), \
                     patch.object(launch, 'run_request', return_value=remote), \
                     patch.object(launch, 'attach_rotation', side_effect=lambda result, request: result):
                 result = launch.launch({'argv': ['remote-command']})
@@ -508,8 +571,9 @@ class LaunchTelemetryTests(unittest.TestCase):
 
     def test_argparse_failure_keeps_exit_code_and_records_launch_block(self):
         with tempfile.TemporaryDirectory() as directory:
-            events_path = Path(directory) / 'events.jsonl'
-            with patch.object(launch.telemetry, 'event_path', return_value=events_path), \
+            root = Path(directory).resolve()
+            env, events_path = self._telemetry_environment(root)
+            with patch.dict(os.environ, env, clear=True), \
                     redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
                 launch.main(['--unknown-option'])
             self.assertEqual(raised.exception.code, 2)

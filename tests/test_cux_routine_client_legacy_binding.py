@@ -1,6 +1,7 @@
 """Owner-bound legacy materialization and native protected-store readback."""
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cux-v3" / "tools"))
 import cux_routine_client as core
 import cux_routine_evidence as evidence
+from test_cux_routine_client_device_grants import bind_actor
 
 
 def identity():
@@ -29,6 +31,15 @@ class LinuxLegacyBindingTests(unittest.TestCase):
         self.tmp = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.stack.enter_context(patch.dict(os.environ, {"XDG_DATA_HOME": str(self.tmp)}))
         self.item = identity()
+        previous_cwd = Path.cwd()
+        self.addCleanup(os.chdir, previous_cwd)
+        self.stack.enter_context(patch.dict(os.environ, CODEX_HOME=str(self.tmp / "codex"),
+                                            CODEX_THREAD_ID=self.item.thread_id))
+        ctx = bind_actor(self.tmp, self.item.native_project_id, self.item.thread_id, self.item.thread_id,
+                         self.item.device_id)
+        os.chdir(ctx.project_root)
+        self.item = replace(self.item, native_project_id=ctx.project_id,
+                            thread_id=ctx.thread_id, device_id=ctx.device_id)
         self.operation = str(uuid.uuid4())
         self.digest = "a" * 64
         self.account = core._storage_account(self.item, "source")
@@ -50,8 +61,6 @@ class LinuxLegacyBindingTests(unittest.TestCase):
         self.receipt = dict(checkpoint_revisions=[], creation_attempts=[], creation_reconciliations=[],
                             orphan_duplicates=[], succession_readback_confirmed=False)
         self.stack.enter_context(patch.object(core.handoff, "_current_thread_id", return_value=self.item.thread_id))
-        self.stack.enter_context(patch.object(core.handoff, "_test_root", return_value=self.tmp))
-        self.stack.enter_context(patch.object(core.handoff, "_safe_root", return_value=self.tmp))
         self.stack.enter_context(patch.object(core.handoff, "_create_lock_path", return_value=self.tmp / "create.lock"))
         self.stack.enter_context(patch.object(core.handoff, "_open_create_lock_file", return_value=None))
         self.stack.enter_context(patch.object(core, "prepared_source", return_value={
@@ -284,7 +293,6 @@ class WindowsLegacyBindingTests(unittest.TestCase):
             root = Path(directory)
             target = root / "historical.dpapi"
             target.write_bytes(core._dpapi(b"a" * 43, protect=True))
-            binding = root / "CUX" / "RoutineCredentials" / item.thread_id / "legacy-author-binding.dpapi"
             operation, digest = str(uuid.uuid4()), "a" * 64
             owner = {key: getattr(item, key) for key in core.grant_flow.wire._B}
             row = dict(token_id=item.token_id, profile="author", scope=["read"], restrictions=dict(
@@ -298,10 +306,27 @@ class WindowsLegacyBindingTests(unittest.TestCase):
                            orphan_duplicates=[], succession_readback_confirmed=False)
             response = dict(owner, grant_id="grant", bindings=[row], current=True, confirmed=True)
             with ExitStack() as stack:
+                project_path = str(root / "project")
+                long_project_path = ("\\\\?\\UNC\\" + project_path[2:] if project_path.startswith("\\\\")
+                                     else "\\\\?\\" + project_path)
+
+                def cleanup_project():
+                    shutil.rmtree(long_project_path)
+                    with self.assertRaises(FileNotFoundError):
+                        os.stat(long_project_path)
+
+                stack.callback(cleanup_project)
                 stack.enter_context(patch.object(core.handoff, "_current_thread_id", return_value=item.thread_id))
-                stack.enter_context(patch.object(core.windows_dpapi, "local_appdata", return_value=str(root)))
-                stack.enter_context(patch.object(core.handoff, "_test_root", return_value=root))
-                stack.enter_context(patch.object(core.handoff, "_safe_root", return_value=root))
+                stack.enter_context(patch.dict(os.environ, CODEX_HOME=str(root / "codex"), CODEX_THREAD_ID=item.thread_id))
+                previous_cwd = Path.cwd()
+                stack.callback(os.chdir, previous_cwd)
+                ctx = bind_actor(root, item.native_project_id, item.thread_id, item.thread_id, item.device_id)
+                os.chdir(ctx.project_root)
+                binding = core.project_storage.credential_path(
+                    item.thread_id, "legacy-author-binding.dpapi", identity=item, error=core.RoutineError)
+                unit = f"credentials/{ctx.device_id}/{ctx.thread_id}/{binding.name}"
+                core.project_storage.attest_unit(ctx, unit, dict(
+                    kind="new", evidence_ref="isolated-test", revision="initial", members={".": None}))
                 stack.enter_context(patch.object(core.handoff, "_create_lock_path", return_value=root / "create.lock"))
                 stack.enter_context(patch.object(core.handoff, "_open_create_lock_file", return_value=None))
                 stack.enter_context(patch.object(core, "prepared_source", return_value={

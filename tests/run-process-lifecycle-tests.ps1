@@ -38,7 +38,7 @@ try {
         $projectHash = if ($projectExisted) { (Get-FileHash -LiteralPath $projectOverride -Algorithm SHA256).Hash } else { $null }
         $rejected = $false
         try { $null = & $scriptPath -TargetCodexHome $testRoot } catch {
-            if ($_.Exception.Message -cne 'Invalid skills root') { throw }
+            if ($_.Exception.Message -cne 'Manual mode is Windows-only') { throw }
             $rejected = $true
         }
         if (-not $rejected -or [Convert]::ToBase64String([IO.File]::ReadAllBytes($target)) -cne $legacyBytes) { throw 'POSIX refusal changed legacy override' }
@@ -53,17 +53,17 @@ try {
     $cleanupV1 = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\manual-cleanup-v1.md')).Replace('{{CUX_KIT_ROOT}}', $kitRoot)
     [IO.File]::WriteAllText($target, $cleanupV1, $utf8)
     $upgraded = & $scriptPath -TargetCodexHome $testRoot
-    if ([IO.File]::ReadAllText($target) -cne $expected -or [IO.File]::ReadAllText((Join-Path $upgraded.backup 'override-1.before.md')) -cne $cleanupV1) { throw 'Cleanup v1 migration or backup failed' }
+    if ([IO.File]::ReadAllText($target) -cne $expected) { throw 'Cleanup v1 migration failed' }
     [IO.File]::WriteAllText($target, $legacy, $utf8)
     $result = & $scriptPath -TargetCodexHome $testRoot
     if ($result.status -ne 'manual_only' -or [IO.File]::ReadAllText($target) -cne $expected) { throw 'Legacy neutral override upgrade failed' }
-    if ([IO.File]::ReadAllText((Join-Path $result.backup 'override-1.before.md')) -cne $legacy) { throw 'Legacy backup readback failed' }
     $repeat = & $scriptPath -TargetCodexHome $testRoot
     if ($repeat.override_sha256 -ne $result.override_sha256) { throw 'Manual installer is not idempotent' }
     Remove-Item -LiteralPath $target
     $fresh = & $scriptPath -TargetCodexHome $testRoot
     if ($fresh.status -ne 'manual_only' -or [IO.File]::ReadAllText($target) -cne $expected) { throw 'Fresh neutral override install failed' }
-    [pscustomobject]@{status='PASS'; checks=@('lifecycle_invariants','agents_size','custom_override_preserved','cleanup_v1_upgrade_backup','legacy_upgrade_backup','idempotent','fresh_install')}
+    if ((Test-Path -LiteralPath (Join-Path $testRoot 'backups')) -or @(Get-ChildItem -LiteralPath $testRoot -Recurse -Filter 'override-*.before.md' -File).Count) { throw 'Manual mode retained an override copy' }
+    [pscustomobject]@{status='PASS'; checks=@('lifecycle_invariants','agents_size','custom_override_preserved','cleanup_v1_upgrade','legacy_upgrade','idempotent','fresh_install','no_override_backup')}
 } finally {
     $resolved = [IO.Path]::GetFullPath($testRoot)
     if (-not $resolved.StartsWith($tempParent + $separator + 'cux-lifecycle-test-', [StringComparison]::OrdinalIgnoreCase)) { throw 'Unsafe test cleanup path' }

@@ -20,7 +20,7 @@ if (sys.flags.isolated or __name__ != "__main__") and str(Path(__file__).resolve
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cux_artifacts_telemetry as telemetry
 from cux_stream_guard_zones import (
-    FULL_SHA, apply_zones, cyclic_edges, git_blobs, git_read, git_tree, valid_git_base, zone_git_inputs,
+    FULL_SHA, apply_zones, cyclic_edges, git_blobs, git_read, git_tree, valid_git_base, zone_git_inputs, product_paths, product_files,
 )
 
 
@@ -102,8 +102,6 @@ def parse_diff(data):
             if current is not None and not current["change"]:
                 raise ValueError("diff file has no change")
             header = line[len("diff --git "):]
-            # Git leaves spaces unquoted in many headers. Prefer the ---/+++ or
-            # rename headers when present; this also handles mode-only changes.
             if header.startswith('"'):
                 match = re.fullmatch(r'("(?:\\.|[^"\\])*") (.+)', header)
                 if not match:
@@ -400,13 +398,13 @@ def check(card, tasks_dir, stage, diff=None, now=None, *, inventory_verification
                 overrides = card.get("paths", {})
                 if not isinstance(overrides, dict):
                     raise ValueError("paths must be an object")
-                kinds = {classify(p, overrides) for p in changed}
+                changed = product_paths(changed, zone_data); kinds = {classify(p, overrides) for p in changed}
                 if stream in ("B", "C", "D", "E") and "deploy" in kinds:
                     deny("SCOPE", "deploy or infrastructure changes require stream A")
                 if stream == "A" and "deploy" in kinds and len(kinds) > 1:
                     deny("SCOPE", "stream A cannot mix application and deploy changes")
                 overlays, file_overlays = {}, set()
-                for f in files:
+                for f in product_files(files, zone_data):
                     path = f["new"] or f["old"]
                     kind = classify(path, overrides)
                     added = "\n".join(f["added"])

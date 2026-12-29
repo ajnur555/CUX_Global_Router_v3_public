@@ -13,6 +13,7 @@ SPEC = importlib.util.spec_from_file_location(
 )
 guard = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(guard)
+import cux_stream_guard_zones as zone_guard
 
 
 class ZoneTests(unittest.TestCase):
@@ -40,6 +41,36 @@ class ZoneTests(unittest.TestCase):
 
     def codes(self, result, field="errors"):
         return {entry["code"] for entry in result[field]}
+
+    def test_confirmed_service_paths_and_both_move_sides(self):
+        data = zone_guard.ZoneData((self.base, self.base), self.root.resolve(), set())
+        paths = {".cux/tasks/t/CHECKPOINT.md", "foo/.cux/data", ".cux-other/a"}
+        self.assertEqual(zone_guard.product_paths(paths, data), {"foo/.cux/data", ".cux-other/a"})
+        self.assertEqual(zone_guard.product_paths(paths, (self.base, self.base)), paths)
+        linked = zone_guard.ZoneData((self.base, self.base), self.root.resolve(), {".cux/tasks"})
+        self.assertEqual(zone_guard.product_paths(paths, linked), paths)
+        for old, new, product in (
+            ("billing/b.py", ".cux/tasks/t/b.py", "billing/b.py"),
+            (".cux/tasks/t/b.py", "billing/b.py", "billing/b.py"),
+        ):
+            files = [{"old": old, "new": new, "added": [], "change": True}]
+            filtered = zone_guard.product_files(files, data)
+            self.assertEqual({p for f in filtered for p in (f["old"], f["new"]) if p}, {product})
+            _, issues = self.zones.check_zones(self.card, "release", self.base, self.base, files,
+                                               guard.dependency_graph,
+                                               service=lambda p: zone_guard.service_path(p, data))
+            self.assertIn("ZONE_BOUNDARY", {issue["code"] for issue in issues})
+
+    def test_service_and_product_diff_keeps_full_declaration(self):
+        target = {**self.base, ".cux/tasks/t/CHECKPOINT.md": b"state\n", "billing/new.py": b"pass\n"}
+        diff = self.inventory.full_diff(self.base, target)
+        data = zone_guard.ZoneData((self.base, target), self.root.resolve(), set())
+        changed = [".cux/tasks/t/CHECKPOINT.md", "billing/new.py"]
+        result = guard.check({**self.card, "changed_files": changed}, self.root, "release", diff, zone_data=data)
+        self.assertNotIn("DIFF", self.codes(result))
+        self.assertIn("ZONE_BOUNDARY", self.codes(result))
+        result = guard.check({**self.card, "changed_files": changed[1:]}, self.root, "release", diff, zone_data=data)
+        self.assertIn("DIFF", self.codes(result))
 
     def test_absent_and_plan(self):
         self.assertNotIn("zone_scope", guard.check(self.card, self.root, "plan", zone_data=({}, {})))

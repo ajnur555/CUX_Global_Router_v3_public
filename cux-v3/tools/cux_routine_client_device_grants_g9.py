@@ -64,9 +64,100 @@ def _unprotect(core, data, entropy=b""):
     return core.windows_dpapi.dpapi(data, protect=False, error=core.RoutineError, entropy=entropy)
 
 
-def is_prepared(context):
-    """A prior issuer preparation must never be replaced by an ordinary new key."""
-    return any(context.root.glob("ISSUER-V*-TARGET-VERIFIER-READY-*.json"))
+def _legacy_roots(core, receipt):
+    """Only the edition's allowlisted handoff roots and the matching MSIX root."""
+    import cux_artifacts as artifacts
+
+    try:
+        keys = [key for key, parts in artifacts._PRIVATE_ARTIFACT_ROOTS.items()
+                if parts and parts[-1].casefold() == "handoffs"]
+        if len(keys) != 1:
+            raise ValueError("ambiguous handoff root")
+        kind = keys[0]
+        local_app_data = core.windows_dpapi.local_appdata(error=core.RoutineError)
+        nominal, _, family, api = artifacts._allowlisted_root_context(
+            kind, local_app_data=local_app_data)
+        source = core._uuid(receipt["source_thread_id"])
+        roots = [nominal / source]
+        if family == artifacts._CODEX_PACKAGE_FAMILY_NAME:
+            if api is None:
+                raise ValueError("Codex package root context is unavailable")
+            private = (Path(api.known_local_app_data()) / "Packages" / family
+                       / "LocalCache" / "Local").joinpath(*artifacts._PRIVATE_ARTIFACT_ROOTS[kind])
+            roots.append(private / source)
+        return tuple(roots)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        raise wire.RoutineError("G9 legacy root is unavailable or ambiguous") from None
+
+
+def _existing_directory(core, path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise wire.RoutineError("G9 preparation is inaccessible") from None
+    core._guard_path(path, directory=True)
+    return True
+
+
+def _existing_file(core, path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise wire.RoutineError("G9 preparation is inaccessible") from None
+    core._guard_path(path)
+    return True
+
+
+def _ready_for_operation(core, path, source, operation):
+    ready = _decode(_read(core, path))
+    _require(type(ready) is dict)
+    _require(core._uuid(ready.get("source_thread_id")) == source)
+    return core._uuid(ready.get("operation_id")) == operation
+
+
+def _prepared_root(core, receipt, ready_name):
+    roots = []
+    source = core._uuid(receipt["source_thread_id"])
+    operation = core._uuid(receipt["operation_id"])
+    for root in _legacy_roots(core, receipt):
+        ready_path = root / ready_name
+        if (_existing_directory(core, root) and _existing_file(core, ready_path)
+                and _ready_for_operation(core, ready_path, source, operation)):
+            try:
+                duplicate = any(os.path.samefile(root, item) for item in roots)
+            except OSError:
+                raise wire.RoutineError("G9 preparation is inaccessible") from None
+            if not duplicate:
+                roots.append(root)
+    if len(roots) != 1:
+        raise wire.RoutineError("G9 preparation is missing or ambiguous")
+    return roots[0]
+
+
+def is_prepared(core, context):
+    """Refuse a new key if either exact legacy location has a preparation."""
+    if os.name != "nt":
+        return False
+    operation = core._uuid(context.receipt["operation_id"])
+    source = core._uuid(context.receipt["source_thread_id"])
+    try:
+        for root in _legacy_roots(core, context.receipt):
+            parent = root.parent.parent / "IssuerRecipient"
+            if _existing_directory(core, root):
+                for path in root.iterdir():
+                    if (path.match("ISSUER-V*-TARGET-VERIFIER-READY-*.json")
+                            and _existing_file(core, path)
+                            and _ready_for_operation(core, path, source, operation)):
+                        return True
+            if _existing_directory(core, parent / operation):
+                return True
+        return False
+    except OSError:
+        raise wire.RoutineError("G9 preparation is inaccessible") from None
 
 
 def check_migration(context, source, document, evidence, *, source_slot_validated=False):
@@ -135,14 +226,14 @@ def read_existing(core, context, source, plan_bytes, plan_sha, ready_sha, *, sou
              and len(source["bindings"]) == 1 and source["bindings"][0]["profile"] == "issuer")
     plan = _validated_plan(plan_bytes, plan_sha, ready_sha)
     _require(core.creation.receipt_revision(
-        receipt, context.root / "CREATION-RECEIPT.json",
+        receipt, core.routine_store.receipt_bytes(context),
         plan["creation_receipt_sha256"], plan["handoff_sha256"]))
     expected_device_id = source["device_id"]
     token = _read_prepared(core, context, plan, plan_sha, ready_sha,
                            expected_device_id=expected_device_id)
     core._revalidate(context)
     if not core.creation.receipt_revision(
-            context.receipt, context.root / "CREATION-RECEIPT.json",
+            context.receipt, core.routine_store.receipt_bytes(context),
             plan["creation_receipt_sha256"], plan["handoff_sha256"]):
         raise wire.RoutineError("G9 creation receipt revision changed during prepared-key read")
     if source_projection is None:
@@ -153,7 +244,7 @@ def read_existing(core, context, source, plan_bytes, plan_sha, ready_sha, *, sou
     core._revalidate(context)
     if (verifier_hash != _digest(token.encode("ascii")).encode("ascii") or plan_after != plan
             or not core.creation.receipt_revision(
-                context.receipt, context.root / "CREATION-RECEIPT.json",
+                context.receipt, core.routine_store.receipt_bytes(context),
                 plan["creation_receipt_sha256"], plan["handoff_sha256"])):
         raise wire.RoutineError("G9 preparation or receipt revision changed during key read")
     return token
@@ -165,8 +256,8 @@ def _read_prepared(core, context, plan, plan_sha, ready_sha, *, expected_device_
         core, context, plan, plan_sha, ready_sha, expected_device_id=expected_device_id,
         role="successor")
     receipt = context.receipt
-    root = Path(core.windows_dpapi.local_appdata(error=core.RoutineError)) / "<PROJECT>ProjectPanel"
-    parent = root / "IssuerRecipient"
+    root = _prepared_root(core, receipt, plan["receipt_name"])
+    parent = root.parent.parent / "IssuerRecipient"
     recipient_dpapi_path = parent / receipt["operation_id"] / "recipient.dpapi"
     recipient_dpapi_blob = _read(core, recipient_dpapi_path)
     token = _unprotect(core, recipient_dpapi_blob, custody_entropy(plan_sha, plan))
@@ -202,16 +293,16 @@ def _read_prepared_verifier(core, context, plan, plan_sha, ready_sha, *, expecte
              and type(plan["cwd"]) is str and ntpath.isabs(plan["cwd"])
              and type(plan["receipt_name"]) is str
              and re.fullmatch(r"ISSUER-V[0-9]+-TARGET-VERIFIER-READY-[0-9]{8}\.json", plan["receipt_name"]))
-    root = Path(core.windows_dpapi.local_appdata(error=core.RoutineError)) / "<PROJECT>ProjectPanel"
-    parent = root / "IssuerRecipient"
-    _require(context.root == root / "Handoffs" / receipt["source_thread_id"])
+    root = _prepared_root(core, receipt, plan["receipt_name"])
+    parent = root.parent.parent / "IssuerRecipient"
+    prepared_root = root
     reservation = _digest((json.dumps([receipt["source_thread_id"], plan["receipt_name"]], separators=(",", ":")) + "\n").encode())
     _require(_decode(_read(core, parent / (reservation + ".reservation.json"))) ==
              {"operation_id": receipt["operation_id"], "plan_sha256": plan_sha})
-    ready_raw = _read(core, context.root / plan["receipt_name"])
+    ready_raw = _read(core, prepared_root / plan["receipt_name"])
     _require(hmac.compare_digest(_digest(ready_raw), ready_sha))
     ready = _decode(ready_raw)
-    verifier_path = context.root / (plan["receipt_name"][:-5] + ".dpapi")
+    verifier_path = prepared_root / (plan["receipt_name"][:-5] + ".dpapi")
     verifier_blob = _read(core, verifier_path)
     expected = dict(state="verifier_ready", source_thread_id=receipt["source_thread_id"], successor_thread_id=receipt["successor_thread_id"],
                     project_id=receipt["project_id"], device_id=plan["device_id"], host_id="local",
@@ -252,7 +343,7 @@ def read_prepared_hash(core, context, source, plan_bytes, plan_sha, ready_sha):
     snapshot = json.loads(json.dumps(source, ensure_ascii=False, sort_keys=True))
     core._revalidate(context)
     if not core.creation.receipt_revision(
-            context.receipt, context.root / "CREATION-RECEIPT.json",
+            context.receipt, core.routine_store.receipt_bytes(context),
             plan["creation_receipt_sha256"], plan["handoff_sha256"]):
         raise wire.RoutineError("G8→G9 creation receipt revision is not proven")
     verifier_hash, validated_plan = _read_prepared_verifier(
@@ -260,7 +351,7 @@ def read_prepared_hash(core, context, source, plan_bytes, plan_sha, ready_sha):
         role="source")
     core._revalidate(context)
     if not core.creation.receipt_revision(
-            context.receipt, context.root / "CREATION-RECEIPT.json",
+            context.receipt, core.routine_store.receipt_bytes(context),
             plan["creation_receipt_sha256"], plan["handoff_sha256"]):
         raise wire.RoutineError("G8→G9 creation receipt revision changed during verifier read")
     if (not wire._same(source, snapshot) or validated_plan != plan
@@ -276,7 +367,7 @@ def read_prepared_hash(core, context, source, plan_bytes, plan_sha, ready_sha):
             or context.actor != source["thread_id"]
             or core.handoff._current_thread_id() != source["thread_id"]
             or not core.creation.receipt_revision(
-                context.receipt, context.root / "CREATION-RECEIPT.json",
+                context.receipt, core.routine_store.receipt_bytes(context),
                 plan["creation_receipt_sha256"], plan["handoff_sha256"])):
         raise wire.RoutineError("G8→G9 verifier or plan changed during read")
     return verifier_hash.decode("ascii")

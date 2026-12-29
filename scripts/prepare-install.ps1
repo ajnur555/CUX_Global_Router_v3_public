@@ -19,6 +19,7 @@ $currentHooks = if (Test-Path -LiteralPath $hooksTarget -PathType Leaf) { Get-Cu
 $pythonExecutable = Get-CuxPromptHookPythonExecutable
 $afterAgents = Get-CuxPatchedAgents $currentAgents (Get-CuxUtf8Text (Join-Path $projectRoot 'AGENTS.md'))
 $afterConfig = Get-CuxPatchedConfig $currentConfig (Get-CuxUtf8Text (Join-Path $projectRoot 'developer-instructions.txt'))
+$afterConfigSha256 = Get-CuxConfigOutputHash $configTarget $currentConfig $afterConfig
 $afterHooks = Get-CuxPatchedHooks $currentHooks $codexHome $pythonExecutable
 if ((Get-CuxConfigUnmanagedSha $currentConfig) -ne (Get-CuxConfigUnmanagedSha $afterConfig)) { throw 'Unmanaged config bytes would change' }
 
@@ -65,14 +66,17 @@ $plan = [ordered]@{
     machine_id=$machineId
     bootstrap=@(
         [ordered]@{kind='agents'; target=$agentsTarget; before_sha256=(Get-CuxSha256 $agentsTarget); after_sha256=(Get-CuxTextSha256 $afterAgents)},
-        [ordered]@{kind='config'; target=$configTarget; before_sha256=(Get-CuxSha256 $configTarget); after_sha256=(Get-CuxTextSha256 $afterConfig); unmanaged_before_sha256=(Get-CuxConfigUnmanagedSha $currentConfig); unmanaged_after_sha256=(Get-CuxConfigUnmanagedSha $afterConfig)},
+        [ordered]@{kind='config'; target=$configTarget; before_sha256=(Get-CuxSha256 $configTarget); after_sha256=$afterConfigSha256; unmanaged_before_sha256=(Get-CuxConfigUnmanagedSha $currentConfig); unmanaged_after_sha256=(Get-CuxConfigUnmanagedSha $afterConfig)},
         [ordered]@{kind='hooks'; target=$hooksTarget; before_sha256=(Get-CuxSha256 $hooksTarget); after_sha256=(Get-CuxTextSha256 $afterHooks); python_executable=$pythonExecutable}
     )
     assets=@($assets)
     retired_assets=@($retiredAssets)
-    backup_scope=@('AGENTS.md','AGENTS.override.md','config.toml','hooks.json','agents/**','rules/**','orchestration-kit/**','cux-v3/**','skills/antigravity-route/**','skills/gemini-routing/**')
+    backup_scope='verified_changed_cux_assets_and_managed_policy_or_hooks_only'
     excluded=@('auth.json','credentials/**','.sandbox-secrets/**','sessions/**','thread_history*.sqlite*','state*.sqlite*','logs*.sqlite*')
     new_session_required=$true
+}
+$plan.transaction = Invoke-CuxInstallTransaction 'prepare' $codexHome @{
+    plan=$plan; registry=$projectedRegistry; 'AGENTS.md'=$afterAgents; 'hooks.json'=$afterHooks
 }
 $json = ($plan | ConvertTo-Json -Depth 8) + "`n"
 Write-CuxAtomicText -Path ([IO.Path]::GetFullPath($Output)) -Text $json

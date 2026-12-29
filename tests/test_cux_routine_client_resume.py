@@ -2,15 +2,19 @@
 import copy
 import json
 import os
+import secrets
+import sys
+import time
 import unittest
 import uuid
 from contextlib import ExitStack
 from dataclasses import replace
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import test_cux_handoff as handoff_tests
 import test_cux_routine_client as routine_tests
+import test_cux_routine_client_device_grants as projects
+import test_cux_routine_client_storage as storage_tests
 import cux_routine_client as routine
 import cux_routine_client_device_grants_origin as origin
 import cux_creation_recovery as recovery
@@ -26,43 +30,62 @@ class ResumeTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.stack = stack
-        self.handoff = fixture = handoff_tests.HandoffTests()
+        fixture = handoff_tests.HandoffTests()
         stack.enter_context(patch.object(handoff_tests, "PROJECT", PROJECT))
-        stack.enter_context(patch.dict(handoff_tests.NATIVE_IDENTITY, project_id=PROJECT))
         fixture.setUp()
         stack.callback(fixture.doCleanups)
         stack.callback(fixture.tearDown)
-        self.root = fixture.base / SOURCE
-        self.path = self.root / "CREATION-RECEIPT.json"
-        stack.enter_context(patch.dict(os.environ, {"CODEX_THREAD_ID": SOURCE,
-                                                    "LOCALAPPDATA": str(fixture.base)}))
-        stack.enter_context(patch.object(routine.handoff, "_test_root",
-            side_effect=lambda override, source, **kw: fixture.base / source))
+        base = fixture.base.resolve()
+        stack.enter_context(patch.dict(os.environ, CODEX_THREAD_ID=SOURCE,
+                                       CODEX_HOME=str(base / "codex"), XDG_DATA_HOME=str(base / "xdg"),
+                                       XDG_STATE_HOME=str(base / "state")))
+        projects.machine_root(stack, base)
+        ctx = projects.begin_pair(base, PROJECT, SOURCE, SUCCESSOR)
+        storage_tests.attest_primary(routine, SOURCE)
+        projects.machine.confirm_transition()
+        stack.enter_context(patch.dict(handoff_tests.NATIVE_IDENTITY, project_id=PROJECT, cwd=str(ctx.project_root)))
+        self.root = ctx.project_root / ".cux" / projects.store._unit(SOURCE)
+        self.path = self.root / projects.store.RECEIPT
         stack.enter_context(patch.object(routine, "_native_epoch", return_value=123))
-        stack.enter_context(patch.object(routine, "sys", SimpleNamespace(platform="win32", modules=routine.sys.modules)))
-        stack.enter_context(patch.object(routine, "_dpapi", side_effect=lambda data, protect: data[::-1]))
         self.config = dict(project_connection="connected", canonical_direction=DIRECTION,
                            project_readback_confirmed=True, project_readback_ref="source-readback")
 
+    def call(self, request):
+        actor = SUCCESSOR if request["action"] in {"accept_ownership", "bootstrap_status"} else SOURCE
+        with patch.dict(os.environ, CODEX_THREAD_ID=actor):
+            return routine.handoff.handle(request)
+
     def prepare(self):
-        return self.handoff.call(handoff_tests.prepare_request(**self.config))["receipt"]
+        return self.call(handoff_tests.prepare_request(**self.config))["receipt"]
 
     def refresh(self, status):
         request = handoff_tests.prepare_request(action="refresh_checkpoint", status=status, **self.config)
-        return self.handoff.call(request)["receipt"]
+        return self.call(request)["receipt"]
 
-    def create(self, attempt, *, direct_second=False):
+    def create(self, attempt, *, direct_second=False, new_journal=True):
         begin = handoff_tests.drained_transition("mark_pending_creation",
             successor_access_preflight=handoff_tests.successor_access_preflight(self.config["canonical_direction"]))
-        pending = self.handoff.call(begin)["receipt"]
+        pending = self.call(begin)["receipt"]
         fields = dict(successor_thread_id=SUCCESSOR, successor_id_kind="thread_id",
                       project_id=PROJECT, tool_ref="created-readback")
         if attempt == 2:
             self.unknown(pending)
-            self.handoff.legacy_prepared_retry()
             with patch.object(routine.handoff, "_scan_local_creation_evidence",
                               return_value=handoff_tests.local_evidence()):
-                pending = self.handoff.call(begin)["receipt"]
+                result = self.call(handoff_tests.transition("reconcile_creation", native_list=handoff_tests.native_list([])))
+            self.assertEqual(result["status"], "creation_unknown")
+            retry = result["receipt"]
+            proof = retry["creation_reconciliations"][-1]
+            self.assertEqual(proof["result"], "no_successor_found")
+            proof["record_no_creation_ref"] = proof["reconciliation_id"]
+            retry["creation_attempts"][-1]["result"] = "no_successor_found"
+            retry.update(state="prepared", superseded_operation_ids=[retry["operation_id"]])
+            retry.pop("prepared_at_epoch_ms", None)
+            projects.save_receipt(SOURCE, retry)
+            self.assertTrue(routine.handoff._release_create_lock(SOURCE, retry["operation_id"], None))
+            with patch.object(routine.handoff, "_scan_local_creation_evidence",
+                              return_value=handoff_tests.local_evidence()):
+                pending = self.call(begin)["receipt"]
             op = pending["operation_id"]
             started = pending["creation_attempts"][-1]["started_at_epoch_ms"]
             candidate = handoff_tests.native_thread(
@@ -74,33 +97,48 @@ class ResumeTests(unittest.TestCase):
             else:
                 self.unknown(pending)
                 with patch.object(routine.handoff, "_scan_local_creation_evidence", return_value=self.local):
-                    result = self.handoff.call(handoff_tests.transition("reconcile_creation", native_list=self.native))
+                    result = self.call(handoff_tests.transition("reconcile_creation", native_list=self.native))
                 self.assertEqual(result["status"], "record_created_ready", result.get("reason"))
                 self.assertEqual(result["successor_thread_id"], SUCCESSOR)
                 self.assertIn("reconciliation_ref", result)
                 fields.update(operation_id=op, reconciliation_ref=result["reconciliation_ref"],
                               tool_ref=self.native["tool_ref"])
-        return self.handoff.call(handoff_tests.transition("record_created", **fields))["receipt"]
+        created = self.call(handoff_tests.transition("record_created", **fields))["receipt"]
+        if new_journal:
+            projects.attest_journal(SOURCE, created["operation_id"])
+        return created
 
     def unknown(self, receipt):
-        self.handoff.call(handoff_tests.transition("mark_creation_unknown", operation_id=receipt["operation_id"]))
-        self.handoff.expire_unknown()
+        result = self.call(handoff_tests.transition("mark_creation_unknown", operation_id=receipt["operation_id"]))
+        unknown = result["receipt"]
+        unknown["creation_attempts"][-1]["unknown_at_epoch_ms"] = time.time_ns() // 1_000_000 - 20_000
+        projects.save_receipt(SOURCE, unknown)
 
     def context(self, role):
         os.environ["CODEX_THREAD_ID"] = SOURCE if role == "source" else SUCCESSOR
         return routine.created_context(SOURCE, PROJECT, self.config["canonical_direction"], role)
 
+    def release(self):
+        receipt = json.loads(projects.store.read_pair(SOURCE)[projects.store.RECEIPT])
+        return self.call(handoff_tests.drained_transition("release_ownership",
+            checkpoint_sha256=receipt["handoff_sha256"], successor_thread_id=SUCCESSOR, project_id=PROJECT))
+
     def complete(self, attempt, operation):
         if attempt == 2:
             with patch.object(routine.handoff, "_scan_local_creation_evidence", return_value=self.local):
-                post = self.handoff.call(handoff_tests.transition("record_post_dedup",
+                post = self.call(handoff_tests.transition("record_post_dedup",
                     native_list=handoff_tests.fresh_native_list(self.native), archived_orphans=[]))
             self.assertEqual(post["status"], "post_dedup_recorded")
-        self.handoff.call(handoff_tests.transition("mark_project_connected",
+        self.call(handoff_tests.transition("mark_project_connected",
             successor_thread_id=SUCCESSOR, project_id=PROJECT, project_readback_confirmed=True,
             canonical_direction=self.config["canonical_direction"], tool_ref="successor-readback"))
-        self.assertTrue(self.handoff.release()["ownership_released"])
-        self.assertTrue(self.handoff.accept(operation_id=operation)["ownership_accepted"])
+        result = self.release()
+        self.assertTrue(result["ownership_released"])
+        receipt = json.loads(projects.store.read_pair(SOURCE)[projects.store.RECEIPT])
+        accepted = self.call(handoff_tests.transition("accept_ownership", operation_id=operation,
+            successor_thread_id=SUCCESSOR, project_id=PROJECT, release_id=result["release_id"],
+            handoff_sha256=receipt["handoff_sha256"]))
+        self.assertTrue(accepted["ownership_accepted"])
 
     def exercise_routine(self, attempt, pause):
         self.prepare()
@@ -108,12 +146,17 @@ class ResumeTests(unittest.TestCase):
         expected.update(native_project_id=PROJECT, predecessor_thread_id=SOURCE,
                         successor_thread_id=SUCCESSOR, direction_id=DIRECTION)
         identity = routine_tests.identity_for(base, expected)
-        self.stack.enter_context(patch.object(routine.source_evidence, "read_legacy_windows",
-                                              return_value=b"simulated-secret"))
         self.stack.enter_context(patch.object(routine, "_project_check"))
         transport = Mock()
         self.stack.enter_context(patch.object(routine, "_Transport", return_value=transport))
-        args = (SOURCE, PROJECT, DIRECTION, identity, self.root / "source.dpapi")
+        secret = secrets.token_urlsafe(32).encode("ascii")
+        if routine.sys.platform.startswith("linux"):
+            source_path = storage_tests.create_linux_source(routine, identity, secret)
+        else:
+            self.stack.enter_context(patch.object(routine.source_evidence, "read_legacy_windows",
+                                                  return_value=secret))
+            source_path = self.root / "source.dpapi"
+        args = (SOURCE, PROJECT, DIRECTION, identity, source_path)
         source = routine.SourceClient(*args)
         if pause == "prepared":
             self.refresh("Before creation")
@@ -122,6 +165,8 @@ class ResumeTests(unittest.TestCase):
             self.refresh("Before staging")
         ctx = self.context("successor")
         recipient = routine_tests.identity_for(ctx, expected, successor=True)
+        storage_tests.attest_slot(routine, recipient, "recipient", operation=ctx.receipt["operation_id"],
+                                  path=routine._recipient_path(ctx.actor, ctx.receipt["operation_id"]))
         verifier = routine.RecipientStore(ctx, recipient).prepare_verifier()
         if pause == "verifier":
             self.refresh("After preparation")
@@ -183,7 +228,7 @@ class ResumeTests(unittest.TestCase):
         self.assertIsNone(created["creation_attempts"][-1].get("reconciliation_ref"))
         self.assertEqual(self.context("source").receipt, created)
         with self.assertRaisesRegex(routine.handoff.HandoffError, "post-dedup"):
-            self.handoff.release()
+            self.release()
         operation = created["operation_id"]
         started = created["creation_attempts"][-1]["started_at_epoch_ms"]
         candidate = handoff_tests.native_thread(
@@ -196,7 +241,8 @@ class ResumeTests(unittest.TestCase):
         actual_create = routine.created_context
         actual_actor = routine.handoff._current_thread_id
         named = routine_tests.NamedRecipientTests()
-        named.setUp()
+        with patch.dict(os.environ):
+            named.setUp()
         self.stack.callback(named.doCleanups)
         named.created.side_effect = actual_create
         named.actor.side_effect = actual_actor
@@ -227,7 +273,7 @@ class ResumeTests(unittest.TestCase):
             receipt = self.refresh("After preparation")
             receipt.pop("routine_creation_checkpoint")
             receipt.pop("routine_receipt_revisions")
-            self.path.write_text(json.dumps(receipt), encoding="utf-8")
+            projects.save_receipt(SOURCE, receipt)
             with self.assertRaises(routine.RoutineError):
                 named.client()
             named.net.assert_not_called()
@@ -274,7 +320,7 @@ class ResumeTests(unittest.TestCase):
                     prepared = case.refresh("Before creation")
                     old = case.create(attempt)
                     old.pop("routine_creation_checkpoint")
-                    case.path.write_text(json.dumps(old), encoding="utf-8")
+                    projects.save_receipt(SOURCE, old)
                     self.assertEqual(old["creation_attempts"][0]["operation_id"], prepared["operation_id"])
                     for role in ("source", "successor"):
                         self.assertEqual(case.context(role).receipt, old)
@@ -285,15 +331,45 @@ class ResumeTests(unittest.TestCase):
                     self.assertTrue(routine.creation.known_binding_digest(refreshed, prepared["handoff_sha256"]))
                     for history in ([initial, "0" * 64], [prepared["handoff_sha256"]] * 2):
                         invalid = dict(refreshed, checkpoint_revisions=history)
-                        case.path.write_text(json.dumps(invalid), encoding="utf-8")
+                        projects.save_receipt(SOURCE, invalid)
                         with self.assertRaises(routine.RoutineError):
                             case.context("source")
                     refreshed["creation_attempts"][0]["operation_id"] = str(uuid.uuid4())
-                    case.path.write_text(json.dumps(refreshed), encoding="utf-8")
+                    projects.save_receipt(SOURCE, refreshed)
                     with self.assertRaises(routine.RoutineError):
                         case.context("source")
                 finally:
                     case.doCleanups()
+
+    @unittest.skipUnless(sys.platform == "linux", "native Linux legacy root")
+    def test_attested_journal_migrates_separately_and_never_revives_old_intent(self):
+        import cux_linux_fs as fs
+        self.prepare()
+        operation = self.create(1, new_journal=False)["operation_id"]
+        ctx = self.context("source")
+        pair = projects.store.read_pair(SOURCE)
+        name = f"routine-{operation}-source.json"
+        folder = fs.root("handoffs", create=True) / SOURCE
+        folder.mkdir(mode=0o700)
+        old = folder / name
+        _, expected = routine_tests.local_context(self.root)
+        expected.update(operation_id=operation, predecessor_thread_id=SOURCE, successor_thread_id=SUCCESSOR,
+                        native_project_id=PROJECT, successor_title=ctx.receipt["successor_title"],
+                        handoff_sha256=ctx.receipt["handoff_sha256"], direction_id=DIRECTION)
+        intent = dict(role="source", actor=SOURCE, binding=expected)
+        with os.fdopen(fs.create_file(old), "wb") as stream:
+            stream.write(json.dumps(intent).encode())
+        with self.assertRaises(routine.RoutineError):
+            routine.Journal(ctx).status()
+        projects.attest_journal(SOURCE, operation, legacy={name: old})
+        self.assertEqual(routine.Journal(ctx).status()["binding"], expected)
+        routine.Journal(ctx).record_readback(200, routine_tests.proof(expected, "pending"))
+        self.assertEqual(projects.store.read_pair(SOURCE), pair)
+        self.assertEqual((ctx.root / name).read_bytes(), old.read_bytes())
+        self.assertEqual(list(folder.iterdir()), [old])
+        (ctx.root / name).unlink()
+        with self.assertRaises(routine.RoutineError):
+            routine.Journal(ctx).status()
 
     def test_legacy_first_origin_and_invalid_history(self):
         self.prepare()
@@ -302,22 +378,22 @@ class ResumeTests(unittest.TestCase):
         old = copy.deepcopy(original)
         old.pop("routine_creation_checkpoint")
         old.pop("routine_receipt_revisions")
-        self.path.write_text(json.dumps(old), encoding="utf-8")
+        projects.save_receipt(SOURCE, old)
         self.assertEqual(self.context("source").receipt, old)
         for invalid in (None, {}, [False], ["A" * 64], ["0" * 64], ["a" * 64] * 41):
             with self.subTest(history=invalid):
-                self.path.write_text(json.dumps(dict(old, checkpoint_revisions=invalid)), encoding="utf-8")
+                projects.save_receipt(SOURCE, dict(old, checkpoint_revisions=invalid))
                 with self.assertRaises(routine.RoutineError):
                     self.context("source")
-        self.path.write_text(json.dumps(original), encoding="utf-8")
+        projects.save_receipt(SOURCE, original)
         with self.assertRaises(routine.RoutineError):
             routine.created_context(SOURCE, PROJECT, DIRECTION, "successor")
         for field in ("project_id", "canonical_direction", "successor_title", "successor_thread_id",
                       "source_thread_id", "operation_id"):
-            self.path.write_text(json.dumps(dict(original, **{field: handoff_tests.OTHER})), encoding="utf-8")
+            projects.save_receipt(SOURCE, dict(original, **{field: handoff_tests.OTHER}))
             with self.subTest(field=field), self.assertRaises(ValueError):
                 self.context("source")
-        self.path.write_text(json.dumps(original), encoding="utf-8")
+        projects.save_receipt(SOURCE, original)
         (self.root / "HANDOFF.md").write_bytes(b"changed")
         with self.assertRaises(routine.handoff.HandoffError):
             self.context("source")
@@ -365,7 +441,7 @@ class ResumeTests(unittest.TestCase):
     def test_legacy_prepared_source_accepts_missing_creation_attempts_only(self):
         receipt = self.prepare()
         receipt.pop("creation_attempts")
-        self.path.write_text(json.dumps(receipt), encoding="utf-8")
+        projects.save_receipt(SOURCE, receipt)
         expected = {"operation_id": receipt["operation_id"],
                     "handoff_sha256": receipt["handoff_sha256"]}
         self.assertEqual(routine.prepared_source(SOURCE, PROJECT, DIRECTION), expected)
@@ -383,7 +459,7 @@ class ResumeTests(unittest.TestCase):
         for invalid in invalid_receipts:
             with self.subTest(creation_attempts=invalid.get("creation_attempts"),
                               creation_attempt=invalid.get("creation_attempt"), state=invalid.get("state")):
-                self.path.write_text(json.dumps(invalid), encoding="utf-8")
+                projects.save_receipt(SOURCE, invalid)
                 with self.assertRaises(routine.RoutineError):
                     routine.prepared_source(SOURCE, PROJECT, DIRECTION)
 
@@ -444,6 +520,6 @@ class ResumeTests(unittest.TestCase):
                            local=proof["local"], marker=receipt["routine_creation_checkpoint"],
                            revision=receipt["routine_receipt_revisions"][0])
             entries[target][key] = bad
-            self.path.write_text(json.dumps(receipt), encoding="utf-8")
+            projects.save_receipt(SOURCE, receipt)
             with self.subTest(target=target, key=key), self.assertRaises(routine.RoutineError):
                 self.context("source")

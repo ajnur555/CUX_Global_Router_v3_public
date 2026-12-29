@@ -1,14 +1,20 @@
 """Rotation sensor and named-agent validation tests; execute on DEV."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'cux-v3' / 'tools'))
+import cux_artifacts_binding as binding
+import cux_artifacts_migration as migration
 import cux_rotation
+from cux_rotation_store import RotationStore
 import cux_launch
 
 
@@ -16,35 +22,189 @@ class RotationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
+        self.project_root = self.root / 'project'
+        self.project_root.mkdir()
+        self.project_id = str(uuid.uuid4())
+        self.host_id = 'local'
         self.home = self.root / 'codex'
         self.sessions = self.home / 'sessions' / '2026' / '10'
         self.sessions.mkdir(parents=True)
-        self.sid = '01234567-89ab-cdef-0123-456789abcdef'
+        env = patch.dict(os.environ, {
+            'CODEX_HOME': str(self.home),
+            'XDG_DATA_HOME': str(self.root / 'xdg'),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        self.configure_session('01234567-89ab-cdef-0123-456789abcdef')
+
+    def configure_session(self, sid=None):
+        self.sid = sid or str(uuid.uuid4())
+        os.environ['CODEX_THREAD_ID'] = self.sid
         self.session_file = self.sessions / f'rollout-{self.sid}.jsonl'
-        self.state = self.root / 'rotation-state'
+        self.session_file.write_text(json.dumps(self.session_header()) + '\n', encoding='utf-8')
+        self.ctx = None
+        self.unit = None
+        self.names = (self.sid + '.json', self.sid + '.sticky.json')
+        self.state_path = None
+
+    def session_header(self, **payload):
+        return {'type': 'session_meta', 'payload': {
+            'id': self.sid,
+            'session_id': self.sid,
+            'cwd': str(self.project_root),
+            'runtime_workspace_roots': [str(self.project_root)],
+            **payload,
+        }}
+
+    def bind_project(self, legacy_pair=None):
+        if self.ctx is not None:
+            return self.ctx
+        request = {
+            'thread': {'id': self.sid, 'hostId': self.host_id, 'cwd': str(self.project_root)},
+            'project': {'projectId': self.project_id, 'hostId': self.host_id,
+                        'path': str(self.project_root), 'rootPaths': [str(self.project_root)],
+                        'catalog_complete': True},
+            'membership': {'id': self.sid, 'projectId': self.project_id,
+                           'hostId': self.host_id, 'cwd': str(self.project_root),
+                           'history_complete': True},
+            'native_ref': 'test-project-readback', 'connection': 'not_connected',
+            'device_id': None, 'device_ref': None, 'owners': [],
+            'registration_operator': None,
+        }
+        self.ctx = binding.bind(request)
+        self.unit = f'rotation/{self.ctx.host_id}/{self.sid}'
+        self.state_path = Path(self.unit) / (self.sid + '.json')
+        if legacy_pair is None:
+            evidence = {'kind': 'new', 'evidence_ref': 'test:new-rotation-pair',
+                        'revision': 'new', 'members': dict.fromkeys(self.names)}
+        else:
+            old = self.root / 'xdg' / 'cux' / 'rotation'
+            old.mkdir(parents=True, exist_ok=True, mode=0o700)
+            for directory in (old, old.parent, old.parent.parent):
+                directory.chmod(0o700)
+            regular, sticky = legacy_pair
+            members = {}
+            contents = []
+            for name, state in zip(self.names, (regular, sticky)):
+                if state is None:
+                    members[name] = None
+                    continue
+                raw = state if isinstance(state, bytes) else json.dumps(
+                    state, separators=(',', ':'), sort_keys=True).encode('utf-8')
+                source = old / name
+                source.write_bytes(raw)
+                source.chmod(0o600)
+                members[name] = {'paths': [str(source)],
+                                 'sha256': hashlib.sha256(raw).hexdigest()}
+                contents.append(name.encode() + b'\0' + raw)
+            revision = hashlib.sha256(b'\0'.join(contents)).hexdigest()
+            evidence = {'kind': 'legacy', 'evidence_ref': 'test:confirmed-A-rotation-pair',
+                        'revision': revision, 'members': members}
+        migration.attest_unit(self.ctx, self.unit, evidence)
+        return self.ctx
+
+    def ensure_project_binding(self):
+        if self.ctx is None:
+            self.bind_project()
+
+    def state_pair(self):
+        self.ensure_project_binding()
+        return migration.read_unit(self.ctx, self.unit, allow_new=True)
+
+    @staticmethod
+    def encode_state(state):
+        if state is None or isinstance(state, bytes):
+            return state
+        return json.dumps(state, separators=(',', ':'), sort_keys=True).encode('utf-8')
+
+    def write_pair(self, regular, sticky):
+        self.ensure_project_binding()
+        previous = migration.read_unit(self.ctx, self.unit, allow_new=True)
+        files = dict.fromkeys(self.names) if previous is None else dict(previous)
+        files[self.names[0]] = self.encode_state(regular)
+        files[self.names[1]] = self.encode_state(sticky)
+        migration.write_unit(self.ctx, self.unit, files, expected=previous)
+
+    def write_state(self, state, *, sticky=False):
+        previous = self.state_pair()
+        regular, sticky_state = self.state_from_pair(previous, self.names)
+        if sticky:
+            sticky_state = state
+        else:
+            regular = state
+        self.write_pair(regular, sticky_state)
+
+    @staticmethod
+    def state_from_pair(files, names):
+        values = []
+        for name in names:
+            raw = files.get(name) if files else None
+            values.append(json.loads(raw.decode('utf-8')) if isinstance(raw, bytes) else None)
+        return tuple(values)
+
+    def read_state(self, *, sticky=False):
+        pair = self.state_pair()
+        states = self.state_from_pair(pair, self.names)
+        return states[1 if sticky else 0]
+
+    def load_state(self):
+        self.ensure_project_binding()
+        store = RotationStore(self.sid, str(self.session_file), self.sid)
+        token = cux_rotation._store.set(store)
+        try:
+            return cux_rotation._load_state(self.state_path, self.sid)
+        finally:
+            cux_rotation._store.reset(token)
+
+    def bound_store(self):
+        self.ensure_project_binding()
+        return RotationStore(self.sid, str(self.session_file), self.sid)
+
+    @contextmanager
+    def rotation_store_context(self):
+        token = cux_rotation._store.set(self.bound_store())
+        try:
+            yield
+        finally:
+            cux_rotation._store.reset(token)
 
     def session_request(self, **metrics):
         return {'session': {'id': self.sid, 'file': str(self.session_file),
-                            'codex_home': str(self.home), **metrics},
-                'rotation_state_dir': str(self.state)}
+                            'codex_home': str(self.home), **metrics}}
 
     def inspect(self, request):
+        self.ensure_project_binding()
+        return cux_rotation.inspect_rotation(
+            request, environ={'CODEX_THREAD_ID': self.sid, 'CODEX_HOME': str(self.home)})
+
+    def inspect_unbound(self, request):
         return cux_rotation.inspect_rotation(
             request, environ={'CODEX_THREAD_ID': self.sid, 'CODEX_HOME': str(self.home)})
 
     def write_records(self, records):
+        records = list(records)
+        if records and isinstance(records[0], dict) and records[0].get('type') == 'session_meta':
+            payload = records[0].get('payload')
+            if isinstance(payload, dict) and self.sid in (payload.get('id'), payload.get('session_id')):
+                records[0] = dict(records[0], payload={
+                    **payload,
+                    'session_id': payload.get('session_id', self.sid),
+                    'cwd': payload.get('cwd', str(self.project_root)),
+                    'runtime_workspace_roots': payload.get(
+                        'runtime_workspace_roots', [str(self.project_root)]),
+                })
         self.session_file.write_text(''.join(json.dumps(record) + '\n' for record in records), encoding='utf-8')
 
     def test_explicit_thresholds_are_independent_and_inclusive(self):
-        result = cux_rotation.inspect_rotation({'session': {'input_tokens': 650000}})
+        result = cux_rotation.inspect_rotation({'session': {'input_tokens': 650000}}, environ={})
         self.assertTrue(result['rotation_required'])
         self.assertEqual(result['rotation']['reasons'], ['latest_step_input_tokens>=650000'])
         self.assertIsNone(result['rotation']['metrics']['modelsteps'])
-        below = cux_rotation.inspect_rotation({'session': {'input_tokens': 649999}})
+        below = cux_rotation.inspect_rotation({'session': {'input_tokens': 649999}}, environ={})
         self.assertFalse(below['rotation_required'])
         self.assertEqual(below['rotation']['reasons'], [])
-        steps = cux_rotation.inspect_rotation({'session': {'modelsteps': 585}})
+        steps = cux_rotation.inspect_rotation({'session': {'modelsteps': 585}}, environ={})
         self.assertEqual(steps['rotation']['reasons'], ['modelsteps>=585'])
 
     def test_verified_file_metadata_counts_distinct_progress_and_latest_input(self):
@@ -64,13 +224,17 @@ class RotationTests(unittest.TestCase):
                     'reasoning_output_tokens': 3, 'total_tokens': 45}}}},
         ])
         request = self.session_request()
-        del request['session']['file']
         result = self.inspect(request)
         metrics = result['rotation']['metrics']
         self.assertEqual(metrics['latest_step_input_tokens'], 37)
         self.assertEqual(metrics['modelsteps'], 2)
         self.assertEqual(result['rotation']['coverage']['usage_scan'], 'complete')
-        with patch.object(Path, 'rglob', side_effect=AssertionError('repeat filename walk')):
+        del request['session']['file']
+        path_type = type(Path())
+        class NoSensorFilenameWalk(path_type):
+            def rglob(self, *args, **kwargs):
+                raise AssertionError('repeat filename walk')
+        with patch.object(cux_rotation, 'Path', NoSensorFilenameWalk):
             cached = self.inspect(request)
         self.assertEqual(cached['rotation']['metrics']['modelsteps'], 2)
 
@@ -78,7 +242,7 @@ class RotationTests(unittest.TestCase):
         self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}}])
         first = self.inspect(self.session_request(input_tokens=650000))
         self.assertTrue(first['rotation_required'])
-        (self.state / f'{self.sid}.json').write_text('{broken', encoding='utf-8')
+        self.write_state(b'{broken')
         later = self.inspect(self.session_request(input_tokens=12))
         self.assertTrue(later['rotation_required'])
         self.assertIn('latest_step_input_tokens>=650000', later['rotation']['reasons'])
@@ -112,16 +276,18 @@ class RotationTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.write_records([{'type': 'session_meta', 'payload': {
                     'id': self.sid, 'source': source, 'padding': padding}}])
-                result = self.inspect(self.session_request())['rotation']['coverage']
+                result = self.inspect_unbound(self.session_request())
+                coverage = result['rotation']['coverage']
                 expected = 'verified' if source == 'cli' else 'session_file_identity_mismatch'
-                self.assertEqual(result['session_identity'], expected)
+                self.assertEqual(coverage['session_identity'], expected)
+                self.assertTrue(result['rotation_pending'])
         self.write_records([{'type': 'session_meta', 'payload': {
             'id': 'fedcba98-7654-3210-fedc-ba9876543210', 'padding': padding}}])
-        self.assertEqual(self.inspect(self.session_request())['rotation']['coverage']['session_identity'],
+        self.assertEqual(self.inspect_unbound(self.session_request())['rotation']['coverage']['session_identity'],
                          'session_file_identity_mismatch')
         self.write_records([{'type': 'session_meta', 'payload': {
             'id': self.sid, 'thread_source': 'subagent', 'padding': padding}}])
-        self.assertEqual(self.inspect(self.session_request())['rotation']['coverage']['session_identity'],
+        self.assertEqual(self.inspect_unbound(self.session_request())['rotation']['coverage']['session_identity'],
                          'session_file_identity_mismatch')
 
     def test_long_header_at_file_limit_does_not_scan_body(self):
@@ -136,7 +302,7 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(result['rotation']['coverage']['usage_scan'], 'skipped_file_threshold')
 
     def test_invalid_long_line_keeps_coverage_incomplete(self):
-        header = json.dumps({'type': 'session_meta', 'payload': {'id': self.sid}}) + '\n'
+        header = json.dumps(self.session_header()) + '\n'
         record = {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {
             'last_token_usage': {'input_tokens': 4}, 'total_token_usage': {
                 'input_tokens': 4, 'cached_input_tokens': 0, 'output_tokens': 1,
@@ -160,7 +326,7 @@ class RotationTests(unittest.TestCase):
                     'total_tokens': n * 11}}}}
 
     def test_long_records_legacy_recovery_and_consecutive_duplicates(self):
-        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
+        header = self.session_header()
         records = [header]
         for n in range(1, 344):
             padding = ('Ж\\\"' * 100000) if n in (278, 290, 310, 330, 342) else ''
@@ -168,12 +334,11 @@ class RotationTests(unittest.TestCase):
         records[-1]['payload']['info']['last_token_usage']['input_tokens'] = 123446
         self.write_records(records)
         # Older versions could checkpoint inside a discarded record.
-        self.state.mkdir(parents=True)
         legacy = {'session_id': self.sid, 'device': self.session_file.stat().st_dev,
                   'inode': self.session_file.stat().st_ino, 'offset': 300000,
                   'steps': 277, 'skipped_overlong': True, 'discard_partial_line': True,
                   'last_usage_signature': [2770, 0, 277, 0, 3047]}
-        (self.state / (self.sid + '.json')).write_text(json.dumps(legacy), encoding='utf-8')
+        self.bind_project(legacy_pair=(legacy, None))
         expected = 0
         previous = None
         for record in records:
@@ -213,11 +378,10 @@ class RotationTests(unittest.TestCase):
         line = (json.dumps(self.usage_record(2, 'x' * (cux_rotation.LINE_LIMIT + 10))) + '\n').encode()
         with self.session_file.open('ab') as stream:
             stream.write(line[:-12])
-        state_file = self.state / (self.sid + '.json')
-        saved = json.loads(state_file.read_text(encoding='utf-8'))
+        saved = self.read_state()
         saved.update(offset=self.session_file.stat().st_size, discard_partial_line=True,
                      skipped_overlong=True, checkpoint_hash=hashlib.sha256(line[-76:-12]).hexdigest())
-        state_file.write_text(json.dumps(saved), encoding='utf-8')
+        self.write_state(saved)
         first = self.inspect(self.session_request())['rotation']
         self.assertEqual(first['metrics']['modelsteps'], 1)
         self.assertEqual(first['coverage']['usage_scan'], 'lower_bound')
@@ -261,16 +425,15 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(truncated['rotation']['coverage']['usage_scan'], 'lower_bound')
 
     def test_exact_copy_recounts_repeated_signature_and_584_boundary(self):
-        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
         for values in ([1, 2, 1], list(range(1, 583)) + [1, 2]):
             with self.subTest(count=len(values)):
-                # Each case owns a separate state so threshold latches do not leak.
-                self.state = self.root / ('state-' + str(len(values)))
-                self.assertFalse(self.state.exists())
+                # Each case uses a separate session unit so prior state is preserved.
+                self.configure_session()
+                header = self.session_header()
                 self.write_records([header] + [self.usage_record(n) for n in values])
                 before = self.inspect(self.session_request())['rotation']
                 self.assertEqual(before['metrics']['modelsteps'], len(values))
-                saved = json.loads((self.state / (self.sid + '.json')).read_text(encoding='utf-8'))
+                saved = self.read_state()
                 self.assertNotIn('prefix_hash', saved)
                 copy = self.session_file.with_suffix('.copy')
                 copy.write_bytes(self.session_file.read_bytes())
@@ -295,13 +458,17 @@ class RotationTests(unittest.TestCase):
         header = {'type': 'session_meta', 'payload': {'id': self.sid}}
         self.write_records([header, self.usage_record(1), self.usage_record(2), self.usage_record(1)])
         self.inspect(self.session_request())
-        for suffix in ('.json', '.sticky.json'):
-            state_file = self.state / (self.sid + suffix)
-            state = json.loads(state_file.read_text(encoding='utf-8'))
+        regular = self.read_state()
+        sticky = self.read_state(sticky=True)
+        if sticky is None and regular is not None:
+            sticky = dict(regular)
+        for state in (regular, sticky):
+            if state is None:
+                continue
             state.pop('scan_version', None)
             state.pop('prefix_hash', None)
             state.update(steps=2, skipped_overlong=True)
-            state_file.write_text(json.dumps(state), encoding='utf-8')
+        self.write_pair(regular, sticky)
         copy = self.session_file.with_suffix('.copy')
         copy.write_bytes(self.session_file.read_bytes())
         copy.replace(self.session_file)
@@ -352,11 +519,11 @@ class RotationTests(unittest.TestCase):
         self.assertTrue(result['rotation_required'])
 
     def test_replay_repeated_anchor_across_read_boundaries(self):
-        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
         old = list(range(1, 582)) + [1, 2, 1]
         for split in (2, 3, 100, 581, 583):
             with self.subTest(split=split):
-                self.state = self.root / ('replay-repeat-' + str(split))
+                self.configure_session()
+                header = self.session_header()
                 self.write_records([header] + [self.usage_record(n) for n in old])
                 self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 584)
                 self.write_records([header] + [self.usage_record(n) for n in old[:2]])
@@ -371,11 +538,11 @@ class RotationTests(unittest.TestCase):
                     self.assertEqual(result['rotation']['coverage']['usage_scan'], 'lower_bound')
 
     def test_replay_file_count_reaches_threshold_without_old_last_tuple(self):
-        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
         restored = list(range(2, 584)) + [585, 586]
         for split in (0, 1, 200, 582, len(restored)):
             with self.subTest(split=split):
-                self.state = self.root / ('replay-file-' + str(split))
+                self.configure_session()
+                header = self.session_header()
                 self.write_records([header] + [self.usage_record(n) for n in range(1, 585)])
                 self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 584)
                 self.write_records([header, self.usage_record(1)])
@@ -390,10 +557,10 @@ class RotationTests(unittest.TestCase):
                 self.assertTrue(result['rotation_required'])
 
     def test_replay_new_step_before_repeated_last_anchor_at_read_boundaries(self):
-        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
         for split in (0, 1, 2):
             with self.subTest(split=split):
-                self.state = self.root / ('replay-last-again-' + str(split))
+                self.configure_session()
+                header = self.session_header()
                 self.write_records([header] + [self.usage_record(n) for n in range(1, 585)])
                 self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 584)
                 self.write_records([header, self.usage_record(583), self.usage_record(584)])
@@ -412,11 +579,11 @@ class RotationTests(unittest.TestCase):
                 self.assertTrue(self.inspect(self.session_request())['rotation_required'])
 
     def test_partial_total_usage_never_reports_complete(self):
-        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
         for padding in ('', 'x' * (cux_rotation.LINE_LIMIT + 10)):
             for newline in (True, False):
                 with self.subTest(padding=len(padding), newline=newline):
-                    self.state = self.root / ('partial-%s-%s' % (len(padding), newline))
+                    self.configure_session()
+                    header = self.session_header()
                     partial = self.usage_record(2, padding)
                     del partial['payload']['info']['total_token_usage']['total_tokens']
                     self.write_records([header, self.usage_record(1)])
@@ -475,7 +642,7 @@ class RotationTests(unittest.TestCase):
         self.assertTrue(result['rotation_required'])
 
     def test_usage_scan_catches_up_to_snapshot_eof_in_one_call(self):
-        header = json.dumps({'type': 'session_meta', 'payload': {'id': self.sid}}) + '\n'
+        header = json.dumps(self.session_header()) + '\n'
         filler = json.dumps({'type': 'other', 'padding': 'x' * 32000}) + '\n'
         record = {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {
             'last_token_usage': {'input_tokens': 19}, 'total_token_usage': {
@@ -488,47 +655,48 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(result['rotation']['metrics']['modelsteps'], 1)
         self.assertEqual(result['rotation']['metrics']['latest_step_input_tokens'], 19)
         self.assertEqual(result['rotation']['coverage']['usage_scan'], 'complete')
-        state = cux_rotation._load_state(self.state / f'{self.sid}.json', self.sid)
+        state = self.load_state()
         self.assertEqual(state['offset'], self.session_file.stat().st_size)
 
-    def test_existing_rotation_lock_is_never_probed_or_removed(self):
-        lock = self.state / f'{self.sid}.lock'
-        lock.parent.mkdir(parents=True)
+    def test_rotation_lock_uses_project_store_without_process_probe(self):
+        lock = self.root / 'legacy-rotation.lock'
         lock.write_text('owner-pid', encoding='ascii')
         with patch.object(cux_rotation.os, 'kill', side_effect=AssertionError('process probe')) as kill:
-            self.assertIsNone(cux_rotation._try_lock(lock))
+            with self.rotation_store_context():
+                acquired = cux_rotation._try_lock(lock)
+                self.assertIsNotNone(acquired)
+                acquired.__exit__(None, None, None)
         kill.assert_not_called()
         self.assertEqual(lock.read_text(encoding='ascii'), 'owner-pid')
 
     def test_stale_scan_snapshot_cannot_clear_concurrent_rotation_latch(self):
         self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}}])
-        self.state.mkdir(parents=True)
-        state_path = self.state / f'{self.sid}.json'
         stale = {'session_id': self.sid, 'sticky_rotation_required': False,
                  'sticky_reasons': [], 'offset': 0, 'steps': 0}
-        state_path.write_text(json.dumps(stale), encoding='utf-8')
-        latched = cux_rotation._latch_reasons(
-            state_path, self.sid, dict(stale), ['latest_step_input_tokens>=650000'])
-        self.assertTrue(latched['sticky_rotation_required'])
-        # Simulate a scan that captured state before the latch, then writes after it.
-        cux_rotation._scan_usage(self.session_file, self.sid, state_path, dict(stale))
-        final_state = cux_rotation._load_state(state_path, self.sid)
+        self.write_pair(stale, None)
+        with self.rotation_store_context():
+            state_path = self.state_path
+            latched = cux_rotation._latch_reasons(
+                state_path, self.sid, dict(stale), ['latest_step_input_tokens>=650000'])
+            self.assertTrue(latched['sticky_rotation_required'])
+            # Simulate a scan that captured state before the latch, then writes after it.
+            cux_rotation._scan_usage(self.session_file, self.sid, state_path, dict(stale))
+        final_state = self.load_state()
         self.assertTrue(final_state['sticky_rotation_required'])
         self.assertIn('latest_step_input_tokens>=650000', final_state['sticky_reasons'])
 
     def test_stale_latch_merges_existing_and_new_reasons(self):
-        self.state.mkdir(parents=True)
-        state_path = self.state / f'{self.sid}.json'
         existing_reason = 'latest_step_input_tokens>=650000'
         new_reason = 'modelsteps>=585'
         persisted = {'session_id': self.sid, 'sticky_rotation_required': True,
                      'sticky_reasons': [existing_reason]}
-        state_path.write_text(json.dumps(persisted), encoding='utf-8')
-        (self.state / f'{self.sid}.sticky.json').write_text(json.dumps(persisted), encoding='utf-8')
+        self.write_pair(persisted, persisted)
         stale = {'session_id': self.sid, 'sticky_rotation_required': False,
                  'sticky_reasons': []}
-        cux_rotation._latch_reasons(state_path, self.sid, stale, [new_reason])
-        final_state = cux_rotation._load_state(state_path, self.sid)
+        with self.rotation_store_context():
+            cux_rotation._latch_reasons(
+                self.state_path, self.sid, stale, [new_reason])
+        final_state = self.load_state()
         self.assertTrue(final_state['sticky_rotation_required'])
         self.assertEqual(set(final_state['sticky_reasons']), {existing_reason, new_reason})
 
@@ -550,8 +718,6 @@ class RotationTests(unittest.TestCase):
         self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}}])
         with self.session_file.open('ab') as stream:
             stream.truncate(cux_rotation.FILE_LIMIT)
-        self.state.mkdir(parents=True)
-        state_path = self.state / f'{self.sid}.json'
         old_reason = 'latest_step_input_tokens>=180000'
         new_reason = 'latest_step_input_tokens>=650000'
         file_reason = 'session_file_bytes>=650MiB'
@@ -559,89 +725,78 @@ class RotationTests(unittest.TestCase):
         saved = {'session_id': self.sid, 'sticky_rotation_required': True,
                  'sticky_reasons': [old_reason, file_reason, steps_reason],
                  'steps': 432, 'offset': 123, 'checkpoint_hash': 'keep'}
-        state_path.write_text(json.dumps(saved), encoding='utf-8')
-        (self.state / f'{self.sid}.sticky.json').write_text(json.dumps(saved), encoding='utf-8')
+        self.bind_project(legacy_pair=(saved, saved))
 
         below = self.inspect(self.session_request(input_tokens=649999, modelsteps=0))
         self.assertTrue(below['rotation_required'])
         self.assertEqual(set(below['rotation']['reasons']), {file_reason, steps_reason})
-        migrated = cux_rotation._load_state(state_path, self.sid)
+        migrated = self.load_state()
         self.assertEqual(set(migrated['sticky_reasons']), {file_reason, steps_reason})
         self.assertTrue(migrated['sticky_rotation_required'])
         self.assertEqual((migrated['steps'], migrated['offset'], migrated['checkpoint_hash']), (432, 123, 'keep'))
 
         saved.update(sticky_rotation_required=True,
                      sticky_reasons=[old_reason, file_reason, steps_reason])
-        state_path.write_text(json.dumps(saved), encoding='utf-8')
-        (self.state / f'{self.sid}.sticky.json').write_text(json.dumps(saved), encoding='utf-8')
+        self.write_pair(saved, saved)
         at_threshold = self.inspect(self.session_request(input_tokens=650000, modelsteps=0))
         self.assertTrue(at_threshold['rotation_required'])
         self.assertEqual(set(at_threshold['rotation']['reasons']), {new_reason, file_reason, steps_reason})
-        migrated = cux_rotation._load_state(state_path, self.sid)
+        migrated = self.load_state()
         self.assertEqual(set(migrated['sticky_reasons']), {new_reason, file_reason, steps_reason})
         self.assertEqual((migrated['steps'], migrated['offset'], migrated['checkpoint_hash']), (432, 123, 'keep'))
 
     def test_legacy_50mib_reason_migrates_without_clearing_other_reasons_or_progress(self):
-        self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}}])
+        self.write_records([self.session_header()] +
+                           [self.usage_record(n) for n in range(1, 433)])
+        metrics, coverage, saved = cux_rotation._scan_usage(self.session_file, self.sid, None, {})
+        self.assertEqual(metrics['modelsteps'], 432)
+        progress = {key: saved[key] for key in ('steps', 'offset', 'checkpoint_hash')}
         previous_size = 301_624_750
         with self.session_file.open('ab') as stream:
             stream.truncate(previous_size)
-        self.state.mkdir(parents=True)
-        state_path = self.state / f'{self.sid}.json'
         old_reason = 'session_file_bytes>=50MiB'
         input_reason = 'latest_step_input_tokens>=650000'
-        saved = {'session_id': self.sid, 'sticky_rotation_required': True,
-                 'sticky_reasons': [old_reason], 'steps': 432, 'offset': 123}
-        state_path.write_text(json.dumps(saved), encoding='utf-8')
-        (self.state / f'{self.sid}.sticky.json').write_text(json.dumps(saved), encoding='utf-8')
-        with patch.object(cux_rotation, '_scan_usage', return_value=(
-                {'latest_step_input_tokens': None, 'modelsteps': None},
-                {'usage_scan': 'lower_bound'}, cux_rotation._load_state(state_path, self.sid))):
-            result = self.inspect(self.session_request())
-        migrated = cux_rotation._load_state(state_path, self.sid)
+        saved.update(sticky_rotation_required=True, sticky_reasons=[old_reason])
+        self.bind_project(legacy_pair=(saved, saved))
+        result = self.inspect(self.session_request())
+        migrated = self.load_state()
         self.assertLess(previous_size, 500 * 1024 * 1024)
         self.assertFalse(result['rotation_required'])
         self.assertFalse(migrated['sticky_rotation_required'])
         self.assertEqual(migrated['sticky_reasons'], [])
-        self.assertEqual(migrated['steps'], 432)
-        self.assertEqual(migrated['offset'], 123)
+        self.assertEqual({key: migrated[key] for key in progress}, progress)
 
         saved.update(sticky_rotation_required=True,
                      sticky_reasons=[old_reason, input_reason])
-        state_path.write_text(json.dumps(saved), encoding='utf-8')
-        (self.state / f'{self.sid}.sticky.json').write_text(json.dumps(saved), encoding='utf-8')
-        with patch.object(cux_rotation, '_scan_usage', return_value=(
-                {'latest_step_input_tokens': None, 'modelsteps': None},
-                {'usage_scan': 'lower_bound'}, cux_rotation._load_state(state_path, self.sid))):
-            result = self.inspect(self.session_request(input_tokens=2))
+        self.write_pair(saved, saved)
+        result = self.inspect(self.session_request(input_tokens=2))
         self.assertTrue(result['rotation_required'])
         self.assertEqual(result['rotation']['reasons'], [input_reason])
 
     def test_previous_260k_and_300mib_reasons_recalculate_at_650k_and_650mib(self):
-        self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}}])
+        self.write_records([self.session_header()] +
+                           [self.usage_record(n) for n in range(1, 433)])
+        metrics, coverage, saved = cux_rotation._scan_usage(self.session_file, self.sid, None, {})
+        self.assertEqual(metrics['modelsteps'], 432)
+        progress = {key: saved[key] for key in ('steps', 'offset', 'checkpoint_hash')}
         with self.session_file.open('ab') as stream:
             stream.truncate(cux_rotation.FILE_LIMIT - 1)
-        self.state.mkdir(parents=True)
-        state_path = self.state / f'{self.sid}.json'
         old_input_reason = 'latest_step_input_tokens>=260000'
         old_file_reason = 'session_file_bytes>=300MiB'
         new_input_reason = 'latest_step_input_tokens>=650000'
         new_file_reason = 'session_file_bytes>=650MiB'
         steps_reason = 'modelsteps>=585'
-        progress = {'steps': 432, 'offset': 123, 'checkpoint_hash': 'keep'}
-        saved = {'session_id': self.sid, 'sticky_rotation_required': True,
-                 'sticky_reasons': [old_input_reason, old_file_reason, steps_reason], **progress}
-        state_path.write_text(json.dumps(saved), encoding='utf-8')
-        sticky_path = self.state / f'{self.sid}.sticky.json'
-        sticky_path.write_text(json.dumps(saved), encoding='utf-8')
-        lock = state_path.with_suffix('.lock')
+        saved.update(sticky_rotation_required=True,
+                     sticky_reasons=[old_input_reason, old_file_reason, steps_reason])
+        self.bind_project(legacy_pair=(saved, saved))
+        lock = self.root / (self.sid + '.lock')
         lock.write_text('owned-by-another-scan', encoding='ascii')
 
         below = self.inspect(self.session_request(input_tokens=649999, modelsteps=0))
         self.assertTrue(below['rotation_required'])
         self.assertEqual(below['rotation']['metrics']['session_file_bytes'], cux_rotation.FILE_LIMIT - 1)
         self.assertEqual(set(below['rotation']['reasons']), {steps_reason})
-        migrated = cux_rotation._load_state(state_path, self.sid)
+        migrated = self.load_state()
         self.assertEqual(migrated['sticky_reasons'], [steps_reason])
         self.assertTrue(migrated['sticky_rotation_required'])
         self.assertEqual({key: migrated[key] for key in progress}, progress)
@@ -656,7 +811,7 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(set(at_threshold['rotation']['reasons']), {
             new_input_reason, new_file_reason, steps_reason,
         })
-        migrated = cux_rotation._load_state(state_path, self.sid)
+        migrated = self.load_state()
         self.assertEqual(set(migrated['sticky_reasons']), {
             new_input_reason, new_file_reason, steps_reason,
         })
@@ -664,45 +819,53 @@ class RotationTests(unittest.TestCase):
         self.assertFalse(lock.exists())
 
     def test_old_sticky_thresholds_recalculate_from_current_metrics(self):
-        self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}}])
-        self.state.mkdir(parents=True)
-        state_path = self.state / f'{self.sid}.json'
         old = ['latest_step_input_tokens>=500000', 'session_file_bytes>=500MiB', 'modelsteps>=450']
-        saved = {'session_id': self.sid, 'sticky_rotation_required': True,
-                 'sticky_reasons': old, 'steps': 450, 'offset': 123, 'checkpoint_hash': 'keep'}
-        for path in (state_path, state_path.with_suffix('.sticky.json')):
-            path.write_text(json.dumps(saved), encoding='utf-8')
+        partial = self.usage_record(1)
+        del partial['payload']['info']['total_token_usage']['total_tokens']
+        self.write_records([self.session_header()] +
+                           [self.usage_record(n) for n in range(1, 451)] + [partial])
+        metrics, coverage, saved = cux_rotation._scan_usage(self.session_file, self.sid, None, {})
+        self.assertEqual(metrics['modelsteps'], 450)
+        self.assertEqual(coverage['usage_scan'], 'lower_bound')
+        saved.update(sticky_rotation_required=True, sticky_reasons=old)
+        self.bind_project(legacy_pair=(saved, saved))
         # A partial scan must not turn old reasons into a new rotation.
-        with patch.object(cux_rotation, '_scan_usage', return_value=(
-                {'latest_step_input_tokens': None, 'modelsteps': None},
-                {'usage_scan': 'lower_bound'}, cux_rotation._load_state(state_path, self.sid))):
-            below = self.inspect(self.session_request(input_tokens=649999, modelsteps=584))
+        below = self.inspect(self.session_request(input_tokens=649999, modelsteps=584))
         self.assertFalse(below['rotation_required'])
         self.assertEqual(below['rotation']['reasons'], [])
-        self.assertEqual(cux_rotation._load_state(state_path, self.sid)['steps'], 450)
+        self.assertEqual(self.load_state()['steps'], 450)
+        with self.session_file.open('ab') as stream:
+            stream.write((json.dumps(self.usage_record(451)) + '\n').encode())
+        continued = self.inspect(self.session_request(input_tokens=649999, modelsteps=584))
+        self.assertFalse(continued['rotation_required'])
+        self.assertEqual(self.load_state()['steps'], 451)
         with self.session_file.open('ab') as stream:
             stream.truncate(cux_rotation.FILE_LIMIT)
         at = self.inspect(self.session_request(input_tokens=650000, modelsteps=585))
         self.assertEqual(set(at['rotation']['reasons']), {
             'latest_step_input_tokens>=650000', 'session_file_bytes>=650MiB', 'modelsteps>=585'})
         self.assertTrue(at['rotation_required'])
-        migrated = cux_rotation._load_state(state_path, self.sid)
-        self.assertEqual(migrated['steps'], 450)
+        migrated = self.load_state()
+        self.assertEqual(migrated['steps'], 451)
         self.assertFalse(set(old).intersection(migrated['sticky_reasons']))
 
     def save_old_step_cap(self, last_input=None, **state_fields):
-        self.write_records([{'type': 'session_meta', 'payload': {'id': self.sid}}] +
+        self.write_records([self.session_header()] +
                            [self.usage_record(n) for n in range(1, 500)] +
                            [self.usage_record(500, input_tokens=last_input)])
         self.assertEqual(self.inspect(self.session_request())['rotation']['metrics']['modelsteps'], 500)
-        state_path = self.state / f'{self.sid}.json'
-        for path in (state_path, state_path.with_suffix('.sticky.json')):
-            saved = json.loads(path.read_text(encoding='utf-8'))
+        regular = self.read_state()
+        sticky = self.read_state(sticky=True)
+        if sticky is None and regular is not None:
+            sticky = dict(regular)
+        for saved in (regular, sticky):
+            if saved is None:
+                continue
             saved['usage_sequence'] = saved['usage_sequence'][:450]
             saved.update(sticky_rotation_required=True, sticky_reasons=['modelsteps>=450'])
             saved.update(state_fields)
-            path.write_text(json.dumps(saved), encoding='utf-8')
-        return state_path
+        self.write_pair(regular, sticky)
+        return self.state_path
 
     def test_old_step_cap_preserves_cached_progress_and_replay(self):
         self.save_old_step_cap()
@@ -722,15 +885,14 @@ class RotationTests(unittest.TestCase):
             self.assertEqual(result['rotation']['reasons'], ['modelsteps>=585'] if stop == 586 else [])
 
     def test_old_cap_rebuild_uses_final_input_before_latching(self):
-        header = {'type': 'session_meta', 'payload': {'id': self.sid}}
         old = ['modelsteps>=450', 'latest_step_input_tokens>=500000']
         current = 'latest_step_input_tokens>=650000'
         for ending, final_input, latched in (('\n', 100000, []), ('', 100000, []),
                                              ('\n', 650000, []), ('\n', 100000, [current])):
             with self.subTest(ending=ending, final_input=final_input, latched=latched):
-                self.state = self.root / str((bool(ending), final_input, bool(latched)))
+                self.configure_session()
                 operation = {'operation_id': 'confirmed-operation'} if latched else {}
-                state_path = self.save_old_step_cap(650000, sticky_reasons=old + latched, **operation)
+                self.save_old_step_cap(650000, sticky_reasons=old + latched, **operation)
                 with self.session_file.open('ab') as stream:
                     stream.write((json.dumps(self.usage_record(501, input_tokens=final_input)) + ending).encode())
                 expected = [current] if latched or final_input == 650000 else []
@@ -741,10 +903,11 @@ class RotationTests(unittest.TestCase):
                     self.assertEqual(result['rotation']['coverage']['usage_scan'], 'complete')
                     self.assertEqual(result['rotation_required'], bool(expected))
                     self.assertEqual(result['rotation']['reasons'], expected)
-        saved = json.loads(state_path.read_text(encoding='utf-8'))
+        saved = self.read_state()
         self.assertEqual(len(saved['usage_sequence']), 501)
         self.assertEqual(saved['operation_id'], 'confirmed-operation')
-        self.write_records([header, self.usage_record(500), self.usage_record(501), self.usage_record(502)])
+        self.write_records([self.session_header(), self.usage_record(500),
+                            self.usage_record(501), self.usage_record(502)])
         result = self.inspect(self.session_request())['rotation']
         self.assertEqual(result['metrics']['modelsteps'], 502)
         self.assertEqual(result['coverage']['usage_scan'], 'lower_bound')
@@ -761,12 +924,15 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(result['reasons'], ['latest_step_input_tokens>=650000'])
 
     def test_partial_tail_is_not_appended_across_sequence_gap(self):
-        state_path = self.save_old_step_cap()
-        for path in (state_path, state_path.with_suffix('.sticky.json')):
-            saved = json.loads(path.read_text(encoding='utf-8'))
+        self.save_old_step_cap()
+        regular = self.read_state()
+        sticky = self.read_state(sticky=True)
+        for saved in (regular, sticky):
+            if saved is None:
+                continue
             saved['resync_sequence'] = saved['usage_sequence'][:]
             saved['resync_floor'] = 584
-            path.write_text(json.dumps(saved), encoding='utf-8')
+        self.write_pair(regular, sticky)
         with self.session_file.open('ab') as stream:
             stream.write(json.dumps(self.usage_record(501)).encode())
         for _ in range(2):

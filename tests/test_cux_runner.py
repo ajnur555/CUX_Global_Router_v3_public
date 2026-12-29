@@ -10,17 +10,53 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cux-v3" / "tools"))
+import cux_artifacts_binding as binding
+import cux_artifacts_migration as migration
+import cux_artifacts_project as project_artifacts
 import cux_runner
+import cux_runner_storage
 
 
 class CuxRunnerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.logs = self.root / "private-runs"
+        self.root = Path(self.temp.name).resolve()
+        self.thread_id = str(uuid.uuid4())
+        self.project_id = str(uuid.uuid4())
+        self.task_id = "runner-test"
+        self.home = self.root / "codex-home"
+        session_dir = self.home / "sessions" / "2026" / "01" / "01"
+        session_dir.mkdir(parents=True)
+        transcript = session_dir / ("rollout-test-" + self.thread_id + ".jsonl")
+        transcript.write_text(json.dumps({"type": "session_meta", "payload": {
+            "id": self.thread_id, "session_id": self.thread_id, "cwd": str(self.root),
+            "runtime_workspace_roots": [str(self.root)],
+        }}) + "\n", encoding="utf-8")
+        self.runtime = patch.dict(os.environ, {
+            "CODEX_THREAD_ID": self.thread_id, "CODEX_HOME": str(self.home),
+        })
+        self.runtime.start()
+        self.addCleanup(self.runtime.stop)
+        self.ctx = binding.bind({
+            "thread": {"id": self.thread_id, "hostId": "native-host", "cwd": str(self.root)},
+            "project": {"projectId": self.project_id, "hostId": "native-host", "path": str(self.root),
+                        "rootPaths": [str(self.root)], "catalog_complete": True},
+            "membership": {"id": self.thread_id, "projectId": self.project_id,
+                           "hostId": "native-host", "cwd": str(self.root), "history_complete": True},
+            "native_ref": "test:native-readback", "connection": "not_connected",
+            "device_id": None, "device_ref": None,
+            "owners": [{"object": f"tasks/{self.task_id}", "host_id": binding._machine_id(),
+                        "exclusive": True, "basis": "test owner input", "evidence_ref": "test:owner"}],
+            "registration_operator": None,
+        })
+        self.task_root = project_artifacts.project_artifact_path(
+            self.ctx, f"tasks/{self.task_id}", create_parent=True)
+        self.task_root.mkdir(mode=0o700)
+        self.logs = self.task_root / "private-runs"
         self.logs.mkdir()
         self.source_root = self.root / "src"
         self.source_root.mkdir()
@@ -68,6 +104,7 @@ class CuxRunnerTests(unittest.TestCase):
         self.assertNotIn("stdout", result)
         self.assertNotIn("stderr", result)
         receipt = result["receipt"]
+        self.assertTrue(Path(receipt["run_dir"]).is_relative_to(self.task_root))
         self.assertEqual(Path(receipt["stdout"]["file"]).name, "stdout.log")
         raw_out = Path(receipt["run_dir"]) / "stdout.log"
         raw_err = Path(receipt["run_dir"]) / "stderr.log"
@@ -94,7 +131,7 @@ class CuxRunnerTests(unittest.TestCase):
         self.assertTrue(persisted["cleanup_verified"])
 
     def test_long_log_root_uses_relative_receipt_reference_through_omission(self):
-        long_root = self.root
+        long_root = self.logs
         for index in range(4):
             long_root = long_root / (f"segment{index}-" + "x" * 170)
             long_root.mkdir()
@@ -266,12 +303,23 @@ class CuxRunnerTests(unittest.TestCase):
 
     def test_publisher_and_capability_roles_never_use_implicit_reuse(self):
         for role in ("publisher", "capability"):
-            request = self.reusable(role=role)
             with self.subTest(role=role):
+                with self.assertRaisesRegex(cux_runner.RequestError, "requires a packet"):
+                    cux_runner.run_request(self.reusable(role=role))
+                unit = f"tasks/{self.task_id}/{role}"
+                packet = self.task_root / role / "packet.json"
+                migration.attest_unit(self.ctx, unit, {
+                    "kind": "new", "evidence_ref": "test", "revision": "v1",
+                    "members": {"packet.json": None}})
+                migration.write_unit(self.ctx, unit, {"packet.json": b"{}"})
+                request = self.reusable(role=role, packet=str(packet))
                 result = cux_runner.run_request(request)
                 self.assertEqual(result["status"], "completed")
                 self.assertIsNone(result.get("cache"))
                 self.assertFalse(self.cache.exists())
+                self.assertTrue(Path(result["receipt"]["run_dir"]).is_relative_to(self.logs))
+                with self.assertRaisesRegex(cux_runner.RequestError, "role execution cannot be reused"):
+                    cux_runner.run_request(dict(request, reuse=True))
         with self.assertRaisesRegex(cux_runner.RequestError, "role execution cannot be reused"):
             cux_runner.run_request(self.reusable(role="publisher", reuse=True))
 
@@ -406,13 +454,106 @@ class CuxRunnerTests(unittest.TestCase):
         with self.assertRaises(cux_runner.RequestError):
             cux_runner.run_request(self.request("print('x')", wait_seconds=float("nan")))
 
-    def test_log_directory_creation_failure_returns_no_invalid_receipt(self):
-        blocked_path = self.root / "not-a-directory"
+    def test_log_directory_path_failure_is_rejected_before_command(self):
+        marker = self.root / "command-ran"
+        blocked_path = self.task_root / "not-a-directory"
         blocked_path.write_text("file", encoding="utf-8")
-        result = cux_runner.run_request(self.request("print('must not run')", log_root=str(blocked_path)))
+        with self.assertRaises(cux_runner.RequestError):
+            cux_runner.run_request(self.request(
+                f"from pathlib import Path; Path({str(marker)!r}).touch()",
+                log_root=str(blocked_path / "logs")))
+        self.assertFalse(marker.exists())
+
+    def test_unowned_task_path_is_rejected_without_creating_task_context(self):
+        marker = self.root / "command-ran"
+        unowned_root = self.root / ".cux" / "tasks" / "unowned" / "logs"
+        with self.assertRaisesRegex(cux_runner.RequestError, "confirmed task root is unavailable"):
+            cux_runner.run_request(self.request(
+                f"from pathlib import Path; Path({str(marker)!r}).touch()",
+                log_root=str(unowned_root)))
+        self.assertFalse(marker.exists())
+        self.assertFalse(unowned_root.parent.exists())
+
+    def test_existing_cache_hardlink_is_rejected_before_command(self):
+        marker = self.root / "command-ran"
+        linked_source = self.task_root / "linked-source"
+        linked_source.write_text("cache input", encoding="utf-8")
+        os.link(linked_source, self.cache)
+        with self.assertRaisesRegex(cux_runner.RequestError, "hard links"):
+            cux_runner.run_request(self.reusable(
+                f"from pathlib import Path; Path({str(marker)!r}).touch()", reuse=True))
+        self.assertFalse(marker.exists())
+
+    def test_packet_task_root_and_stage_paths_validate_same_task(self):
+        for unit in (f"tasks/{self.task_id}", f"tasks/{self.task_id}/stage"):
+            migration.attest_unit(self.ctx, unit, {"kind": "new", "evidence_ref": "test",
+                                                "revision": "1", "members": {"packet.json": None}})
+            migration.write_unit(self.ctx, unit, {"packet.json": b"{}"})
+            packet = self.root / ".cux" / unit / "packet.json"
+            with self.subTest(packet=packet):
+                storage = cux_runner.validate_runner_storage_paths(
+                    self.request("print('x')", role="capability", packet=str(packet)))
+                self.assertEqual(storage.task_id, self.task_id)
+                self.assertEqual(storage.log_root, self.logs)
+
+    def test_storage_rejects_outside_or_relative_paths(self):
+        for request in (self.request("print('x')", log_root="relative/logs"),
+                        self.request("print('x')", log_root=str(self.root / "outside")),
+                        self.reusable(reuse=True, cache_file=str(self.root / "outside-cache.json"))):
+            with self.subTest(request=request), self.assertRaises(cux_runner.RequestError):
+                cux_runner.validate_runner_storage_paths(request)
+
+    def test_storage_rechecks_owner_before_artifact_write(self):
+        storage = cux_runner.validate_runner_storage_paths(self.reusable(reuse=True))
+        with patch.object(binding, "shared_owner_for", return_value=None):
+            with self.assertRaisesRegex(cux_runner_storage.RunnerStorageError, "owner"):
+                cux_runner_storage.write_runner_artifact(storage, storage.cache_relative, b"{}")
+            with self.assertRaisesRegex(cux_runner_storage.RunnerStorageError, "owner"):
+                cux_runner_storage.runner_run_dir(storage, "run-test")
+        self.assertFalse(self.cache.exists())
+        self.assertFalse((self.logs / "run-test").exists())
+
+    def test_owner_loss_during_log_open_is_a_diagnostic_failure(self):
+        marker = self.root / "command-ran"
+        def recheck(storage, name):
+            raise cux_runner_storage.RunnerStorageError("confirmed task owner is unavailable on this host")
+        with patch.object(cux_runner_storage, "runner_run_dir", side_effect=recheck):
+            result = cux_runner.run_request(self.request(
+                f"from pathlib import Path; Path({str(marker)!r}).touch()"))
         self.assertEqual(result["status"], "failed")
-        self.assertIsNone(result.get("receipt"))
-        self.assertIn("log_creation_error", result["error"])
+        self.assertIn("owner", result["error"])
+        self.assertFalse(marker.exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX directory descriptor test")
+    def test_log_directory_replaced_during_open_does_not_run_command(self):
+        marker = self.root / "command-ran"
+        outside = self.root / "outside-logs"
+        outside.mkdir()
+        real_open = cux_runner_storage.os.open
+        replaced = False
+
+        def swap_after_directory_open(path, flags, *args, **kwargs):
+            nonlocal replaced
+            fd = real_open(path, flags, *args, **kwargs)
+            if not replaced and flags & os.O_DIRECTORY and Path(path).parent == self.logs:
+                replaced = True
+                original = Path(path)
+                original.rename(original.with_name(original.name + "-moved"))
+                original.symlink_to(outside, target_is_directory=True)
+            return fd
+
+        with patch.object(cux_runner_storage.os, "open", side_effect=swap_after_directory_open):
+            result = cux_runner.run_request(self.request(
+                f"from pathlib import Path; Path({str(marker)!r}).touch()"))
+        self.assertTrue(replaced)
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(marker.exists())
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_final_release_ignores_an_unused_cache_path(self):
+        request = self.reusable(final_release=True, cache_file=str(self.root / "outside-cache.json"))
+        storage = cux_runner.validate_runner_storage_paths(request)
+        self.assertIsNone(storage.cache_file)
 
     def test_cache_refuses_missing_invalid_or_mutating_reuse_metadata(self):
         base = self.reusable()
@@ -485,7 +626,8 @@ class CuxRunnerTests(unittest.TestCase):
 
         self.cache.write_text(json.dumps({"version": 1, "entries": {"cache-key": valid_entry}}),
                               encoding="utf-8")
-        self.assertEqual(cux_runner._load_cache(self.cache)["entries"], {})
+        storage = cux_runner.validate_runner_storage_paths(self.reusable(reuse=True))
+        self.assertEqual(cux_runner._load_cache(storage)["entries"], {})
 
     def test_run_directory_is_exclusive_and_private_on_posix(self):
         one = cux_runner.run_request(self.request("print('one')"))

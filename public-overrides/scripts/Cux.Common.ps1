@@ -483,12 +483,28 @@ function Assert-CuxPromptHookInstalled([string]$HooksPath, [string]$CodexHome) {
     return $true
 }
 
-function Copy-CuxAtomicFile([string]$Source, [string]$Destination) {
-    $parent = Split-Path -Parent $Destination
-    if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent | Out-Null }
-    $temp = Join-Path $parent ('.cux-' + [Guid]::NewGuid().ToString('N') + '.tmp')
-    Copy-Item -LiteralPath $Source -Destination $temp
-    Move-Item -LiteralPath $temp -Destination $Destination -Force
+function Get-CuxConfigOutputHash([string]$Path, [string]$Current, [string]$After) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ([string]::Equals($Current, $After, [StringComparison]::Ordinal)) { return Get-CuxBytesSha256 $bytes }
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191) {
+        $After = [char]0xfeff + $After
+    }
+    return Get-CuxTextSha256 $After
+}
+
+function Invoke-CuxInstallTransaction([string]$Action, [string]$HomePath, [Collections.IDictionary]$Request) {
+    $python = Get-CuxPromptHookPythonExecutable
+    $bridge = Join-Path (Split-Path -Parent $PSScriptRoot) 'cux-v3/tools/cux_artifacts_install.py'
+    $Request.action = $Action
+    $Request.home = $HomePath
+    $Request.retired = @(Get-CuxRetiredAssetRelativePaths)
+    $OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $response = (ConvertTo-Json -InputObject $Request -Depth 20 -Compress) | & $python -I -B $bridge
+    $code = $LASTEXITCODE
+    if (-not $response) { throw "Installation transaction failed ($Action)" }
+    $result = $response | ConvertFrom-Json
+    if ($code -ne 0) { throw "Installation transaction failed ($Action): $($result.error)" }
+    return $result
 }
 
 function Assert-CuxTargetUnderHome([string]$Target, [string]$CodexHome) {
@@ -550,6 +566,15 @@ function Get-CuxMachineId([string]$CodexHome) {
     return (Get-CuxTextSha256 $seed).Substring(0, 24)
 }
 
+function Invoke-CuxRoutingStore([ValidateSet('read','record','review')][string]$Operation, [object]$Request) {
+    $python = Get-CuxPromptHookPythonExecutable
+    $bridge = Join-Path (Split-Path -Parent $PSScriptRoot) 'cux-v3/tools/cux_artifacts_routing.py'
+    $inputJson = $Request | ConvertTo-Json -Compress -Depth 20
+    $response = $inputJson | & $python -I -B $bridge $Operation
+    if ($LASTEXITCODE -ne 0) { throw "Project routing storage failed: $Operation" }
+    return ($response | ConvertFrom-Json)
+}
+
 function Get-CuxMachineRegistryProjectionText([string]$RegistryText, [string]$MachineId) {
     if ($MachineId -notmatch '^[a-f0-9]{24}$') { throw 'Invalid machine ID for registry projection' }
     try { $registry = $RegistryText | ConvertFrom-Json } catch { throw 'Registry projection source is invalid JSON' }
@@ -578,6 +603,7 @@ function Test-CuxPortableManifest([string]$ProjectRoot) {
     foreach ($entry in $entries) {
         $relative = [string]$entry.path
         if ($relative.Contains('\')) { throw "Non-portable manifest path: $relative" }
+        if ($relative -match '(^|/)(\.cux|\.git)(/|$)') { throw "Service path is not a portable manifest entry: $relative" }
         $target = Resolve-CuxSafeRelativePath -Root $ProjectRoot -Relative $relative
         if (-not $seen.Add($relative)) { throw "Duplicate manifest entry: $relative" }
         if ([string]$entry.sha256 -notmatch '^[a-f0-9]{64}$') { throw "Invalid manifest SHA256: $relative" }
@@ -596,7 +622,25 @@ function Test-CuxPortableManifest([string]$ProjectRoot) {
 }
 
 function Get-CuxPortableSourceFiles([string]$ProjectRoot) {
-    foreach ($item in Get-ChildItem -LiteralPath $ProjectRoot -Recurse -File -Force | Sort-Object FullName) {
+    $pending = [Collections.Generic.Stack[string]]::new()
+    $pending.Push([IO.Path]::GetFullPath($ProjectRoot))
+    $files = @()
+    while ($pending.Count -gt 0) {
+        $directory = $pending.Pop()
+        Assert-CuxNoReparse $directory
+        foreach ($item in Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop) {
+            Assert-CuxNoReparse $item.FullName
+            if ($item.Name -eq '.git') { continue }
+            if ($item.Name -eq '.cux') {
+                if (-not $item.PSIsContainer) { throw "Service path is not a directory: $($item.FullName)" }
+                continue
+            }
+            if ($item.PSIsContainer) {
+                $pending.Push($item.FullName)
+            } else { $files += $item }
+        }
+    }
+    foreach ($item in $files | Sort-Object FullName) {
         $relative = (Get-CuxRelativePath $ProjectRoot $item.FullName).Replace('\', '/')
         if ($relative -in @('manifest.json', 'AGENTS.before.md', 'AGENTS.override.md', 'config.before.toml')) { continue }
         if ($relative -match '(^|/)__pycache__(/|$)|\.(pyc|pyo)$') { continue }

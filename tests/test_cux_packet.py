@@ -3,9 +3,10 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
-import tempfile
+import subprocess
 import unittest
 from unittest import mock
+from test_cux_packet_stage import ProjectStage
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'cux-v3' / 'tools'))
 spec = importlib.util.spec_from_file_location('cux_packet', Path(__file__).resolve().parents[1] / 'cux-v3/tools/cux_packet.py')
@@ -13,16 +14,13 @@ p = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(p)
 
 
-class PacketTests(unittest.TestCase):
+class PacketTests(ProjectStage):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        super().setUp()
         self.source = self.root / 'source.txt'
         self.source.write_text('source')
         self.proof = self.root / 'proof.txt'
         self.proof.write_text('receipt')
-        self.path = self.root / 'packet.json'
         self.data = dict(schema_version=1, role='reviewer', stage_id='stage-1', goal='review', revision='v1',
                          environment_digest='env-v1', conditions_digest='criteria-v1', source_root=str(self.root),
                          invariants=['preserve'], criteria=['check'], non_goals=['publish'], read_budget=2,
@@ -32,7 +30,7 @@ class PacketTests(unittest.TestCase):
                          evidence=[dict(path='proof.txt', sha256=p.digest(self.proof), scope='test', status='pass')])
 
     def save(self):
-        self.path.write_text(json.dumps(self.data))
+        self.save_revision()
         return p.validate_packet(self.path)
 
     def test_sol_reviewer_budget_is_twelve(self):
@@ -53,7 +51,7 @@ class PacketTests(unittest.TestCase):
 
     def test_delivery_byte_boundary_and_rejection_preserves_ledger(self):
         self.data.update(reviewer_profile='cux_v3_astra_high_release_review', read_budget=30)
-        ledger = self.root / 'ledger.json'
+        ledger = self.new_stage()
         for size in (18432, 18433):
             self.proof.write_bytes(b'a' * size)
             ref = dict(path=self.proof.name, sha256=p.digest(self.proof))
@@ -68,8 +66,7 @@ class PacketTests(unittest.TestCase):
                 self.assertEqual(ledger.read_bytes(), before)
 
     def test_legacy_missing_cap_never_becomes_new_cap(self):
-        ledger = self.root / 'ledger.json'
-        ledger.write_text(json.dumps({'stage_id': 'stage-1', 'reads': 1}))
+        ledger = self.new_stage(state={'stage_id': 'stage-1', 'reads': 1})
         before = ledger.read_bytes()
         self.data.update(reviewer_profile='cux_v3_astra_high_release_review')
         self.data.pop('read_budget')
@@ -78,7 +75,7 @@ class PacketTests(unittest.TestCase):
         self.assertEqual(ledger.read_bytes(), before)
 
     def test_existing_twenty_cap_cannot_be_implicitly_raised(self):
-        ledger = self.root / 'ledger.json'
+        ledger = self.new_stage()
         self.data.update(reviewer_profile='cux_v3_astra_high_release_review', read_budget=20)
         self.assertEqual(p.reserve_read(self.save(), ledger), 1)
         before = ledger.read_bytes()
@@ -96,12 +93,13 @@ class PacketTests(unittest.TestCase):
                          reviewer_delivery=dict(ref, available_chars=100, available_lines=10),
                          evidence=[dict(ref, scope='test', status='pass')])
         self.data.pop('read_budget')
-        ledger = self.root / 'review-ledger.json'
+        ledger = self.new_stage('review-ledger.json', dict(stage_id='stage-1', reads=0, read_budget=30),
+                                future=('compact.txt', 'truncation.json'))
         first_spec = importlib.util.spec_from_file_location('cux_packet_first', Path(p.__file__))
         first = importlib.util.module_from_spec(first_spec)
         first_spec.loader.exec_module(first)
         for number in range(1, 30):
-            self.path.write_text(json.dumps(self.data))
+            self.save_revision()
             self.assertEqual(first.reserve_read(first.validate_packet(self.path), ledger), number)
         self.data['reviewer_rotation_continuity'] = dict(
             stage_id='stage-1', reviewer_profile=self.data['reviewer_profile'],
@@ -109,12 +107,12 @@ class PacketTests(unittest.TestCase):
             previous_parent_id='parent-old', successor_parent_id='parent-new',
             reason='notLoaded', used=29, budget=30, modelsteps=39,
             ledger=dict(path=ledger.name, sha256_before=p.digest(ledger)))
-        self.path.write_text(json.dumps(self.data))
+        self.save_revision()
         self.assertEqual(first.reserve_read(first.validate_packet(self.path), ledger), 30)
         extension = self.add_read_budget_extension(ledger)
         extension.update(previous_cap=30, used_preserved=30, new_total_cap=31)
         self.data['read_budget'] = 31
-        self.path.write_text(json.dumps(self.data))
+        self.save_revision()
         self.assertEqual(first.reserve_read(first.validate_packet(self.path), ledger), 31)
         proof_path, proof = self.configure_truncation_packet(ledger)
         proof['read_number'] = 31
@@ -132,7 +130,7 @@ class PacketTests(unittest.TestCase):
             reason='notLoaded', used=31, budget=31, modelsteps=39,
             ledger=dict(path=ledger.name, sha256_before=p.digest(ledger)))
         # B is destroyed; C must use only the saved packet and ledger.
-        self.path.write_text(json.dumps(self.data))
+        self.save_revision()
         saved_b = ledger.read_bytes()
         del first, first_spec
         fresh_spec = importlib.util.spec_from_file_location('cux_packet_fresh', Path(p.__file__))
@@ -160,38 +158,97 @@ class PacketTests(unittest.TestCase):
 
     def test_valid_and_cumulative_budget(self):
         packet = self.save()
-        ledger = self.root / 'ledger.json'
+        ledger = self.path.parent / 'ledger.json'
         self.assertEqual(p.reserve_read(packet, ledger), 1)
         self.assertEqual(p.reserve_read(self.save(), ledger), 2)
         with self.assertRaisesRegex(p.PacketError, 'missing_context_request'):
             p.reserve_read(self.save(), ledger)
 
+    def test_only_the_attested_counter_can_be_initialized(self):
+        ledger = self.new_stage('remaining', packet_name='audit.input')
+        packet = self.save()
+        for path in (self.path, self.path.parent / 'proof.txt', self.path.parent / 'other.json'):
+            with self.subTest(path=path.name), self.assertRaisesRegex(p.PacketError, 'attested stage ledger'):
+                p.reserve_read(packet, path)
+            self.assertFalse(ledger.exists())
+        self.assertEqual(p.reserve_read(packet, ledger), 1)
+        before = ledger.read_bytes()
+        with self.assertRaisesRegex(p.PacketError, 'packet role mismatch'):
+            p.validate_packet(self.path, role='capability')
+        self.data['stage_id'] = 'another-stage'
+        with self.assertRaisesRegex(p.PacketError, 'stage_id'):
+            self.save()
+        self.assertEqual(ledger.read_bytes(), before)
+
+    def test_ambiguous_stage_never_picks_a_ledger_by_argument(self):
+        ledger = self.new_stage('first', future=('second',))
+        other = self.path.parent / 'second'
+        with self.assertRaisesRegex(p.PacketError, 'unambiguous'):
+            p.reserve_read(self.save(), ledger)
+        self.assertFalse(ledger.exists())
+        self.assertFalse(other.exists())
+        self.set_ledger_input(ledger, dict(stage_id='stage-1', reads=0, legacy='keep'))
+        packet = self.save()
+        with self.assertRaisesRegex(p.PacketError, 'attested stage ledger'):
+            p.reserve_read(packet, other)
+        self.assertFalse(other.exists())
+        self.assertEqual(p.reserve_read(packet, ledger), 1)
+        before = ledger.read_bytes()
+        with self.assertRaisesRegex(p.PacketError, 'attested stage ledger'):
+            p.reserve_read(packet, other)
+        self.assertEqual(json.loads(before)['legacy'], 'keep')
+        self.assertFalse(other.exists())
+        self.set_ledger_input(other, dict(stage_id='stage-1', reads=0))
+        with self.assertRaisesRegex(p.PacketError, 'unambiguous'):
+            p.reserve_read(packet, other)
+        self.assertEqual(ledger.read_bytes(), before)
+
+    def test_changed_evidence_cannot_hide_counter_or_convert_to_capability(self):
+        ledger = self.new_stage('first', dict(stage_id='stage-1', reads=1), future=('second',))
+        before = ledger.read_bytes()
+        (self.root / ledger.name).write_bytes(before)
+        self.data['evidence'].append(dict(path=ledger.name, sha256=p.digest(ledger), scope='other', status='pass'))
+        with self.assertRaisesRegex(p.PacketError, 'cannot be packet or evidence'):
+            self.save()
+        self.data['role'] = 'capability'
+        self.data['human_approval'] = dict(role='capability', message_ref='human-message', scope='read-only')
+        with self.assertRaises(p.PacketError):
+            self.save()
+        self.assertFalse((ledger.parent / 'second').exists())
+        self.assertEqual(ledger.read_bytes(), before)
+
+    def test_existing_empty_bytes_do_not_authorize_first_read(self):
+        ledger = self.new_stage('spent')
+        self.replace_member(ledger, b'')
+        with self.assertRaises(p.PacketError):
+            p.reserve_read(self.save(), ledger)
+        self.assertEqual(ledger.read_bytes(), b'')
+
     def test_publisher_budget_is_25_and_cumulative_across_restarts(self):
         self.data.update(role='publisher', human_approval=dict(role='publisher', message_ref='human-message', scope='push'), remote='origin', branch='main', rollback='revert', operations=['push'], audit_gate='accepted', cleanup='confirmed')
         self.data.pop('read_budget', None)
+        ledger = self.new_stage('publication-ledger.json', packet_name='release-plan')
         packet = self.save()
-        ledger = self.root / 'publication-ledger.json'
         for expected in range(1, 26):
             self.assertEqual(p.reserve_read(packet, ledger), expected)
         with self.assertRaisesRegex(p.PacketError, 'missing_context_request: publication'):
             p.reserve_read(self.save(), ledger)
 
     def test_read_ledger_cannot_be_reused_across_roles(self):
-        ledger = self.root / 'shared-ledger.json'
+        ledger = self.new_stage('shared-ledger.json')
         p.reserve_read(self.save(), ledger)
         self.data.update(role='publisher', human_approval=dict(role='publisher', message_ref='human-message', scope='push'), remote='origin', branch='main', rollback='revert', operations=['push'], audit_gate='accepted', cleanup='confirmed')
         with self.assertRaisesRegex(p.PacketError, 'ledger role mismatch'):
             p.reserve_read(self.save(), ledger)
 
     def test_legacy_reviewer_ledger_remains_cumulative(self):
-        ledger = self.root / 'legacy-reviewer-ledger.json'
-        ledger.write_text(json.dumps({'stage_id': 'stage-1', 'reads': 1}))
+        ledger = self.new_stage('legacy-reviewer-ledger.json', {'stage_id': 'stage-1', 'reads': 1})
         self.assertEqual(p.reserve_read(self.save(), ledger), 2)
         self.assertEqual(json.loads(ledger.read_text())['role'], 'reviewer')
 
     def test_rotation_continuity_records_once_and_keeps_same_ledger(self):
         self.data.update(reviewer_profile='cux_v3_astra_high_release_review', read_budget=4)
-        ledger = self.root / 'review-read-budget.json'
+        ledger = self.new_stage('review-read-budget.json')
         self.assertEqual(p.reserve_read(self.save(), ledger), 1)
         continuity = dict(
             stage_id='stage-1', reviewer_profile='cux_v3_astra_high_release_review',
@@ -212,7 +269,7 @@ class PacketTests(unittest.TestCase):
 
     def test_rotation_continuity_links_next_rotation_and_preserves_history(self):
         self.data.update(reviewer_profile='cux_v3_sol_high_coordinator', read_budget=5)
-        ledger = self.root / 'review-read-budget.json'
+        ledger = self.new_stage('review-read-budget.json')
         self.assertEqual(p.reserve_read(self.save(), ledger), 1)
         first = dict(
             stage_id='stage-1', reviewer_profile='cux_v3_sol_high_coordinator',
@@ -238,7 +295,7 @@ class PacketTests(unittest.TestCase):
 
     def test_rotation_continuity_rejects_reset_or_wrong_ledger_without_writes(self):
         self.data.update(reviewer_profile='cux_v3_astra_high_release_review', read_budget=4)
-        ledger = self.root / 'review-read-budget.json'
+        ledger = self.new_stage('review-read-budget.json')
         self.assertEqual(p.reserve_read(self.save(), ledger), 1)
         continuity = dict(
             stage_id='stage-1', reviewer_profile='cux_v3_astra_high_release_review',
@@ -254,7 +311,7 @@ class PacketTests(unittest.TestCase):
 
     def test_rotation_continuity_requires_existing_ledger_and_high_profile_below_cap(self):
         self.data.update(reviewer_profile='cux_v3_astra_high_release_review', read_budget=4)
-        ledger = self.root / 'missing-review-read-budget.json'
+        ledger = self.new_stage('missing-review-read-budget.json')
         self.data['reviewer_rotation_continuity'] = dict(
             stage_id='stage-1', reviewer_profile='cux_v3_astra_high_release_review',
             previous_reviewer_id='reviewer-old', successor_reviewer_id='reviewer-new',
@@ -277,7 +334,7 @@ class PacketTests(unittest.TestCase):
 
     def test_rotation_continuity_cannot_change_profile_or_budget_without_extension(self):
         self.data.update(reviewer_profile='cux_v3_astra_high_release_review', read_budget=4)
-        ledger = self.root / 'review-read-budget.json'
+        ledger = self.new_stage('review-read-budget.json')
         self.assertEqual(p.reserve_read(self.save(), ledger), 1)
         continuity = dict(
             stage_id='stage-1', reviewer_profile='cux_v3_astra_high_release_review',
@@ -314,6 +371,13 @@ class PacketTests(unittest.TestCase):
             self.save()
         self.data['human_approval'] = dict(role='capability', message_ref='human-message', scope='read-only task')
         self.assertEqual(self.save()['role'], 'capability')
+        result = subprocess.run([sys.executable, '-I', '-B', p.__file__, 'validate', '--packet', str(self.path)],
+                                capture_output=True, text=True, timeout=30, check=True)
+        self.assertEqual(json.loads(result.stdout), {'status': 'ready', 'role': 'capability', 'reads': None})
+        ledger = self.path.parent / 'budget'
+        with self.assertRaises(p.PacketError):
+            p.reserve_read(self.save(), ledger)
+        self.assertFalse(ledger.exists())
 
     def test_astra_code_repair_uses_approved_plan_scope_without_escalation_flag(self):
         approval = dict(role='capability', message_ref='approved-checkpoint-v1',
@@ -382,8 +446,8 @@ class PacketTests(unittest.TestCase):
         return extension
 
     def extended_packet(self):
-        ledger = self.root / 'review-ledger.json'
-        ledger.write_text(json.dumps({'stage_id': 'stage-1', 'role': 'reviewer', 'reads': 20}))
+        ledger = self.new_stage('review-ledger.json', dict(stage_id='stage-1', role='reviewer', reads=20),
+                                future=('compact.txt', 'truncation.json'))
         self.add_read_budget_extension(ledger)
         return ledger
 
@@ -399,8 +463,8 @@ class PacketTests(unittest.TestCase):
         self.assertFalse(ledger.with_suffix('.json.lock').exists())
 
     def test_rotation_continuity_keeps_approved_20_to_21_to_22_budget(self):
-        ledger = self.root / 'review-ledger.json'
-        ledger.write_text(json.dumps({'stage_id': 'stage-1', 'role': 'reviewer', 'reads': 0}))
+        ledger = self.new_stage('review-ledger.json', dict(stage_id='stage-1', role='reviewer', reads=0),
+                                future=('compact.txt', 'truncation.json'))
         self.proof.write_text('earlier line\nREC-01 fix', encoding='utf-8')
         proof_ref = dict(path='proof.txt', sha256=p.digest(self.proof))
         self.data.update(read_budget=20, reviewer_profile='cux_v3_astra_high_release_review',
@@ -468,10 +532,10 @@ class PacketTests(unittest.TestCase):
         for legacy in (False, True):
             with self.subTest(legacy=legacy):
                 self.data = dict(packet, evidence=[dict(ref, scope='test', status='pass')])
-                ledger = self.root / ('legacy.json' if legacy else 'review-ledger.json')
-                if legacy:
-                    ledger.write_text(json.dumps(dict(stage_id='stage-1', role='reviewer', reads=20)))
-                else:
+                ledger = self.new_stage('legacy.json' if legacy else 'review-ledger.json',
+                                        dict(stage_id='stage-1', role='reviewer', reads=20 if legacy else 0),
+                                        future=('compact.txt', 'truncation.json'))
+                if not legacy:
                     for number in range(1, 21):
                         self.assertEqual(p.reserve_read(self.save(), ledger), number)
                 self.set_rotation(ledger, 20, 'reviewer-runtime-1', 'reviewer-runtime-2', 'parent-1', 'parent-2')
@@ -498,8 +562,7 @@ class PacketTests(unittest.TestCase):
         self.assertEqual(state['read_budget_extension']['human_message_ref'], 'human-message-21')
 
     def test_explicit_conflicting_budget_is_not_replaced(self):
-        ledger = self.root / 'review-ledger.json'
-        ledger.write_text(json.dumps(dict(stage_id='stage-1', role='reviewer', reads=20, read_budget=19)))
+        ledger = self.new_stage('review-ledger.json', dict(stage_id='stage-1', role='reviewer', reads=20, read_budget=19))
         self.add_read_budget_extension(ledger)
         self.set_rotation(ledger, 20, 'reviewer-runtime-1', 'reviewer-runtime-2', 'parent-1', 'parent-2')
         self.assert_reservation_rejected(ledger)
@@ -512,16 +575,16 @@ class PacketTests(unittest.TestCase):
                 if variant == 'missing':
                     ledger.unlink()
                 elif variant == 'new-path':
-                    other = self.root / 'other-ledger.json'
+                    other = self.path.parent / 'other-ledger.json'
                     other.write_bytes(ledger.read_bytes())
                     ledger = other
                 elif variant == 'changed-bytes':
-                    ledger.write_text(ledger.read_text() + ' ')
+                    self.replace_member(ledger, ledger.read_bytes() + b' ')
                 else:
                     state = json.loads(ledger.read_text())
                     state[{'wrong-stage': 'stage_id', 'reset': 'reads', 'wrong-role': 'role'}[variant]] = {
                         'wrong-stage': 'stage-2', 'reset': 0, 'wrong-role': 'publisher'}[variant]
-                    ledger.write_text(json.dumps(state))
+                    self.set_ledger_input(ledger, state)
                 before = ledger.read_bytes() if ledger.exists() else None
                 with self.assertRaises((p.PacketError, FileNotFoundError)):
                     p.reserve_read(packet, ledger)
@@ -575,7 +638,7 @@ class PacketTests(unittest.TestCase):
         with self.assertRaisesRegex(p.PacketError, 'unchanged validated packet'):
             p.reserve_read(packet, ledger)
         packet = self.save()
-        self.path.write_text(self.path.read_text() + ' ')
+        self.replace_member(self.path, self.path.read_bytes() + b' ')
         with self.assertRaisesRegex(p.PacketError, 'unchanged validated packet'):
             p.reserve_read(packet, ledger)
 
@@ -621,11 +684,11 @@ class PacketTests(unittest.TestCase):
         self.data['evidence'] = [dict(proof_ref, scope='test', status='pass')]
         ledger = self.extended_packet()
         previous = self.data['read_budget_extension']
-        ledger.write_text(json.dumps({
+        self.set_ledger_input(ledger, {
             'stage_id': 'stage-1', 'role': 'reviewer', 'reads': 21, 'reported_by': 'reviewer-runtime-1',
             'read_budget_extension': {'sha256': p.extension_hash(previous), 'previous_reads': 20,
                                       'new_total_cap': 21, 'allowed_read': previous['allowed_read'],
-                                      'human_message_ref': 'human-message-21'}}))
+                                      'human_message_ref': 'human-message-21'}})
         proof_path, proof = self.configure_truncation_packet(ledger)
         return ledger, proof_path, proof
 
@@ -699,16 +762,9 @@ class PacketTests(unittest.TestCase):
                 ledger, _, _ = self.truncation_packet()
                 packet = self.save()
                 before = ledger.read_bytes()
-                original_read_bytes = Path.read_bytes
-
-                def delivered(path, *args, **kwargs):
-                    if path == self.root / 'compact.txt':
-                        return changed.encode('utf-8')
-                    return original_read_bytes(path, *args, **kwargs)
-
-                with mock.patch.object(Path, 'read_bytes', delivered):
-                    with self.assertRaises(p.PacketError):
-                        p.reserve_read(packet, ledger)
+                self.replace_member(self.path.parent / 'compact.txt', changed.encode('utf-8'))
+                with self.assertRaises(p.PacketError):
+                    p.reserve_read(packet, ledger)
                 self.assertEqual(ledger.read_bytes(), before)
 
     def test_truncation_requires_bound_proof_and_separate_decision(self):
@@ -733,7 +789,7 @@ class PacketTests(unittest.TestCase):
     def test_truncation_rejects_changed_ledger_and_target(self):
         ledger, _, _ = self.truncation_packet()
         packet = self.save()
-        ledger.write_text(ledger.read_text() + ' ')
+        self.replace_member(ledger, ledger.read_bytes() + b' ')
         with self.assertRaisesRegex(p.PacketError, 'ledger hash mismatch'):
             p.reserve_read(packet, ledger)
         _, proof_path, proof = self.truncation_packet()
@@ -785,7 +841,7 @@ class PacketTests(unittest.TestCase):
         previous['allowed_read'] = source_ref
         state = json.loads(ledger.read_text())
         state['read_budget_extension'].update(sha256=p.extension_hash(previous), allowed_read=source_ref)
-        ledger.write_text(json.dumps(state))
+        self.set_ledger_input(ledger, state)
         extension = self.data['read_budget_truncation_extension']
         extension.update(source_read=source_ref, ledger=dict(path=ledger.name, sha256_before=p.digest(ledger)))
         compact = self.root / 'compact.txt'
@@ -840,7 +896,7 @@ class PacketTests(unittest.TestCase):
         ledger, _, _ = self.truncation_packet()
         packet = self.save()
         before = ledger.read_bytes()
-        self.proof.write_text('tampered source', encoding='utf-8')
+        self.replace_member(self.path.parent / self.proof.name, b'tampered source')
         with self.assertRaisesRegex(p.PacketError, 'hash mismatch'):
             p.reserve_read(packet, ledger)
         self.assertEqual(ledger.read_bytes(), before)
@@ -849,7 +905,7 @@ class PacketTests(unittest.TestCase):
         ledger, _, _ = self.truncation_packet()
         state = json.loads(ledger.read_text())
         state['reported_by'] = 'other-reviewer'
-        ledger.write_text(json.dumps(state))
+        self.set_ledger_input(ledger, state)
         self.data['read_budget_truncation_extension']['ledger']['sha256_before'] = p.digest(ledger)
         with self.assertRaisesRegex(p.PacketError, 'previous ledger report'):
             p.reserve_read(self.save(), ledger)
@@ -867,7 +923,7 @@ class PacketTests(unittest.TestCase):
     def test_delivery_required_only_for_reservation(self):
         self.data.pop('reviewer_delivery')
         packet = self.save()
-        ledger = self.root / 'ledger.json'
+        ledger = self.path.parent / 'ledger.json'
         with self.assertRaisesRegex(p.PacketError, 'missing_context_request'):
             p.reserve_read(packet, ledger)
         self.assertFalse(ledger.exists())
@@ -877,10 +933,11 @@ class PacketTests(unittest.TestCase):
         self.data['evidence'][0]['sha256'] = p.digest(self.proof)
         self.data['reviewer_delivery'].update(sha256=p.digest(self.proof), available_chars=20000)
         packet = self.save()
-        ledger = self.root / 'ledger.json'
+        ledger = self.path.parent / 'ledger.json'
         self.assertEqual(p.reserve_read(packet, ledger), 1)
         before = ledger.read_bytes()
         self.proof.write_bytes(('é' * 9216 + 'x').encode('utf-8'))
+        self.save_revision()
         with self.assertRaisesRegex(p.PacketError, 'missing_context_request'):
             p.reserve_read(packet, ledger)
         self.assertEqual(ledger.read_bytes(), before)
@@ -890,8 +947,7 @@ class PacketTests(unittest.TestCase):
             self.save()
 
     def test_delivery_mismatch_and_allowance_never_debit(self):
-        ledger = self.root / 'ledger.json'
-        ledger.write_text(json.dumps(dict(stage_id='stage-1', role='reviewer', reads=1, legacy='keep')))
+        ledger = self.new_stage(state=dict(stage_id='stage-1', role='reviewer', reads=1, legacy='keep'))
         before = ledger.read_bytes()
         for field, value in (('path', 'source.txt'), ('sha256', '0' * 64),
                              ('available_chars', 6), ('available_lines', 0)):

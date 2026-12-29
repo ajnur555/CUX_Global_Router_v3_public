@@ -235,9 +235,28 @@ function Test-CuxPortableManifest([string]$ProjectRoot) {
 }
 
 function Get-CuxPortableSourceFiles([string]$ProjectRoot) {
-    foreach ($item in Get-ChildItem -LiteralPath $ProjectRoot -Recurse -File -Force | Sort-Object FullName) {
+    $pending = [Collections.Generic.Stack[string]]::new()
+    $pending.Push([IO.Path]::GetFullPath($ProjectRoot))
+    $files = @()
+    while ($pending.Count -gt 0) {
+        $directory = $pending.Pop()
+        Assert-CuxNoReparse $directory
+        foreach ($item in Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop) {
+            Assert-CuxNoReparse $item.FullName
+            if ($item.Name -eq '.git') { continue }
+            if ($item.Name -eq '.cux') {
+                if (-not $item.PSIsContainer) { throw "Service path is not a directory: $($item.FullName)" }
+                continue
+            }
+            if ($item.PSIsContainer) {
+                $pending.Push($item.FullName)
+            } else { $files += $item }
+        }
+    }
+    foreach ($item in $files | Sort-Object FullName) {
         $relative = (Get-CuxRelativePath $ProjectRoot $item.FullName).Replace('\', '/')
         if ($relative -in @('manifest.json', 'AGENTS.before.md', 'AGENTS.override.md', 'config.before.toml')) { continue }
+        if ($relative -match '(^|/)__pycache__(/|$)|\.(pyc|pyo)$') { continue }
         if ($relative -match '(^|/)quality-log\.txt$|(^|/)\.quality-log\.archive/') { continue }
         if ($relative -like 'AGENTS.md.backup-*') { continue }
         if ($relative.StartsWith('backups/') -or $relative.StartsWith('orchestration-kit/') -or $relative.StartsWith('.git/')) { continue }

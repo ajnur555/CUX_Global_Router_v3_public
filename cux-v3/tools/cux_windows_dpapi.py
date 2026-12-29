@@ -112,10 +112,10 @@ def dpapi(data, *, protect, error, entropy=b""):
     free = kernel.LocalFree
     free.argtypes = [ctypes.c_void_p]
     free.restype = ctypes.c_void_p
-    data_buffer = ctypes.create_string_buffer(data)
-    input_blob = Blob(len(data), ctypes.cast(data_buffer, ctypes.POINTER(ctypes.c_ubyte)))
     if type(entropy) is not bytes:
         raise error("invalid Windows DPAPI optional entropy")
+    data_buffer = ctypes.create_string_buffer(data)
+    input_blob = Blob(len(data), ctypes.cast(data_buffer, ctypes.POINTER(ctypes.c_ubyte)))
     entropy_buffer = ctypes.create_string_buffer(entropy)
     extra = Blob(len(entropy), ctypes.cast(entropy_buffer, ctypes.POINTER(ctypes.c_ubyte)))
     output_blob = Blob()
@@ -124,10 +124,14 @@ def dpapi(data, *, protect, error, entropy=b""):
                          ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD,
                          ctypes.POINTER(Blob)]
     function.restype = wintypes.BOOL
-    if not function(ctypes.byref(input_blob), None, ctypes.byref(extra) if entropy else None,
-                    None, None, 1, ctypes.byref(output_blob)):
-        raise error("Windows DPAPI operation failed")
     try:
+        if not function(ctypes.byref(input_blob), None, ctypes.byref(extra) if entropy else None,
+                        None, None, 1, ctypes.byref(output_blob)):
+            raise error("Windows DPAPI operation failed")
         return ctypes.string_at(output_blob.pbData, output_blob.cbData)
     finally:
-        free(output_blob.pbData)
+        if output_blob.pbData:
+            ctypes.memset(output_blob.pbData, 0, output_blob.cbData)
+            free(output_blob.pbData)
+        ctypes.memset(data_buffer, 0, ctypes.sizeof(data_buffer))
+        ctypes.memset(entropy_buffer, 0, ctypes.sizeof(entropy_buffer))

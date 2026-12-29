@@ -32,7 +32,7 @@ Treat `429`, `503`, `RESOURCE_EXHAUSTED`, `high demand`, and equivalent overload
 
 After 30 minutes without success, record `paused_provider_overload` and the next retry, keep the original Gemini route, and continue logical waiting. Do not automatically fall back to an internal Codex model. Fallback is allowed only for explicit user urgency, a hard task deadline, or verified long-term unavailability, with the reason recorded before switching. Do not create a permanent schedule for overload retries.
 
-All `gemini_generate` and media generation calls must use the installed machine-local provider scheduler. AI Studio and Vertex are separate pools; Pro/media capacity is one and Flash text capacity is two per Windows user/machine. A lease spans the complete network call, heartbeats every 10 seconds, recovers stale owners by PID+ProcessStartTime, and releases in `finally`. Queue wait is FIFO and is not a provider failure or permission to fall back. Scheduler state under `CODEX_HOME\cux-v3-local\provider-scheduler` contains no prompt, response, secret, file content, or project path and is never synced.
+All `gemini_generate` and media generation calls must use the installed machine-local provider scheduler. AI Studio and Vertex are separate pools; Pro/media capacity is one and Flash text capacity is two per Windows user/machine. A lease spans the complete network call, heartbeats every 10 seconds, recovers stale owners by PID+ProcessStartTime, and releases in `finally`. Queue wait is FIFO and is not a provider failure or permission to fall back. Scheduler state under `<machine_root>/<host_id>/provider-scheduler` contains no prompt, response, secret, file content, or project path and is never synced.
 
 ## Integration and verification
 

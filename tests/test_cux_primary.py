@@ -10,9 +10,11 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cux-v3" / "tools"))
+import test_cux_routine_client_device_grants as project_tests
+from test_cux_routine_client_storage import patch_keychain
 import cux_routine_client as routine
 import cux_routine_evidence as evidence
 import cux_primary as primary
@@ -47,17 +49,33 @@ class PrimaryTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        previous_cwd = Path.cwd()
+        self.addCleanup(os.chdir, previous_cwd)
         self.platform = SimpleNamespace(platform="linux", modules=sys.modules)
         self.actor = str(uuid.uuid4())
+        self.native_project_id = str(uuid.uuid4())
+        self.device_id = "device"
         self.epoch = 1740000000
-        self.project = dict(project_id=str(uuid.uuid4()), host_id="local", cwd=str(Path.cwd()))
-        self.native = dict(list_projects=self.project, read_thread=dict(
-            self.project, thread_id=self.actor, title="Проверка", created_epoch=self.epoch))
         self.start(patch.dict(os.environ, XDG_DATA_HOME=directory.name, LOCALAPPDATA=directory.name,
-                              CODEX_THREAD_ID=self.actor))
+                              CODEX_HOME=str(self.root / "codex"), CODEX_THREAD_ID=self.actor))
+        self.bind_current_actor()
         self.start(patch.object(routine, "sys", self.platform))
         self.start(patch.object(routine, "_native_epoch", return_value=self.epoch))
         self.http = self.start(patch.object(routine._Transport, "_request"))
+
+    def bind_current_actor(self):
+        self.ctx = project_tests.bind_actor(
+            self.root, self.native_project_id, self.actor, self.actor, self.device_id)
+        os.chdir(self.ctx.project_root)
+        self.project = dict(project_id=self.ctx.project_id, host_id="local",
+                            cwd=str(Path.cwd()))
+        self.native = dict(list_projects=self.project, read_thread=dict(
+            self.project, thread_id=self.actor, title="Проверка", created_epoch=self.epoch))
+        self.token_id = uuid.uuid4().hex
+        unit = f"routine-primary/{self.ctx.device_id}/{self.ctx.thread_id}"
+        routine.project_storage.attest_unit(self.ctx, unit, dict(
+            kind="new", evidence_ref="isolated-test", revision="initial",
+            members=routine.project_storage.primary_members(self.ctx, self.token_id)))
 
     def start(self, patcher):
         self.addCleanup(patcher.stop)
@@ -65,7 +83,7 @@ class PrimaryTests(unittest.TestCase):
 
     def binding(self, profile="author", project_id="project"):
         return routine.PrimaryPreGrantBinding(project_id, self.project["project_id"],
-                                              self.actor, "own-device", profile)
+                                              self.actor, self.ctx.device_id, profile)
 
     def prepare(self, profile="author", mode=None, *, approved_direction=True,
                 workspace_id=None, include_native_id=True, include_courier_false=False):
@@ -76,7 +94,8 @@ class PrimaryTests(unittest.TestCase):
         verifier = primary.PrimaryPreGrant(binding).prepare_verifier(native=self.native)
         self.assertRegex(verifier, r"^[0-9a-f]{64}$")
         native = binding.native_project_id
-        client, grant, token, principal, direction = (uuid.uuid4().hex for _ in range(5))
+        client, grant, principal, direction = (uuid.uuid4().hex for _ in range(4))
+        token = self.token_id
         if mode == "approved_name":
             approval_id = uuid.uuid4().hex
             name = approved_name
@@ -214,7 +233,8 @@ class PrimaryTests(unittest.TestCase):
             for mode in (None, "existing_direction", "registered_direction", "approved_name"):
                 with self.subTest(profile=profile, mode=mode):
                     self.actor = str(uuid.uuid4())
-                    self.native["read_thread"]["thread_id"] = os.environ["CODEX_THREAD_ID"] = self.actor
+                    os.environ["CODEX_THREAD_ID"] = self.actor
+                    self.bind_current_actor()
                     verifier = (self.prepare(profile, mode, approved_direction=False,
                                              include_courier_false=True)
                                 if mode == "approved_name" else self.prepare(profile, mode))
@@ -416,11 +436,21 @@ class PrimaryTests(unittest.TestCase):
                 return handle
             return records[data]
 
-        with patch.object(routine, "_dpapi", side_effect=dpapi):
-            self.confirm_and_reopen(self.prepare(mode="approved_name", approved_direction=False))
-            path, _ = evidence.primary_paths(self.item, routine)
-            self.assertEqual(path.suffix, ".dpapi")
-            self.assertIn(path.read_bytes(), records)
+        with patch.object(routine.project_storage, "sys", self.platform):
+            unit = (f"credentials/{self.ctx.device_id}/{self.ctx.thread_id}/"
+                    "primary-author-pregrant.dpapi")
+            routine.project_storage.attest_unit(self.ctx, unit, dict(
+                kind="new", evidence_ref="isolated-test", revision="initial", members={".": None}))
+            with patch.object(routine, "_dpapi", side_effect=dpapi):
+                verifier = self.prepare(mode="approved_name", approved_direction=False)
+                unit = (f"credentials/{self.ctx.device_id}/{self.ctx.thread_id}/"
+                        f"primary-{self.item.token_id}.dpapi")
+                routine.project_storage.attest_unit(self.ctx, unit, dict(
+                    kind="new", evidence_ref="isolated-test", revision="initial", members={".": None}))
+                self.confirm_and_reopen(verifier)
+                path, _ = evidence.primary_paths(self.item, routine)
+                self.assertEqual(path.suffix, ".dpapi")
+                self.assertIn(path.read_bytes(), records)
 
     def test_macos_device_change_stops_before_keychain_lookup(self):
         import cux_macos_fs as mac
@@ -436,9 +466,19 @@ class PrimaryTests(unittest.TestCase):
             else:
                 return entries.get(account)
 
-        with patch.object(mac, "root", return_value=self.root), patch.object(mac, "_no_acl"), \
-                patch.object(routine, "_keychain", side_effect=keychain) as lookup:
+        lookup = Mock(side_effect=keychain)
+        with patch_keychain(routine, source=lookup), \
+                patch.object(routine.project_storage, "sys", self.platform), \
+                patch.object(mac, "root", return_value=self.root), patch.object(mac, "_no_acl"):
+            account = routine._storage_account(self.binding(), "primary-pregrant")
+            unit = f"credentials/{self.ctx.device_id}/{self.ctx.thread_id}/{account}.keychain"
+            routine.project_storage.attest_unit(self.ctx, unit, dict(
+                kind="new", evidence_ref="isolated-test", revision="initial", members={".": None}))
             verifier = self.prepare(mode="approved_name", approved_direction=False)
+            account = routine._storage_account(self.item, "primary")
+            unit = f"credentials/{self.ctx.device_id}/{self.ctx.thread_id}/{account}.keychain"
+            routine.project_storage.attest_unit(self.ctx, unit, dict(
+                kind="new", evidence_ref="isolated-test", revision="initial", members={".": None}))
             lookup.reset_mock()
             changed = primary.PrimaryPreGrant(replace(self.binding(), device_id="other"))
             with self.assertRaises(routine.RoutineError):

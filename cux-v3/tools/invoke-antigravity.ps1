@@ -118,13 +118,9 @@ function Test-CuxProcessIdentity {
         [Parameter(Mandatory=$true)][int]$ProcessId,
         [Parameter(Mandatory=$true)][string]$ExpectedStartTimeUtc
     )
-    try {
-        $process = [Diagnostics.Process]::GetProcessById($ProcessId)
-        $actual = $process.StartTime.ToUniversalTime().ToString('o')
-        return $actual -eq ([DateTimeOffset]::Parse($ExpectedStartTimeUtc).UtcDateTime.ToString('o'))
-    } catch {
-        return $false
-    }
+    $expected = [DateTimeOffset]::Parse($ExpectedStartTimeUtc).UtcDateTime.ToString('o')
+    $process = try { [Diagnostics.Process]::GetProcessById($ProcessId) } catch [ArgumentException] { return $false } catch { throw 'Antigravity process identity cannot be verified.' }
+    try { return $process.StartTime.ToUniversalTime().ToString('o') -eq $expected } catch { throw 'Antigravity process identity cannot be verified.' }
 }
 
 function Invoke-CuxManagedProcess {
@@ -216,7 +212,8 @@ function Invoke-CuxManagedProcess {
             if ($null -ne $JournalData -and -not [string]::IsNullOrWhiteSpace($JournalPath)) {
                 $JournalData['status'] = 'cancel_requested'
                 $JournalData['cancel_requested_at'] = [DateTimeOffset]::UtcNow.ToString('o')
-                Write-CuxDurableJson -Path $JournalPath -Value $JournalData
+                # The durable running record still blocks a retry if cancellation cannot be written.
+                try { Write-CuxDurableJson -Path $JournalPath -Value $JournalData } catch { }
             }
             try {
                 $process.Kill($true)
@@ -316,7 +313,7 @@ function Get-WorkspaceInventory {
 
     foreach ($file in Get-ChildItem -LiteralPath $Root -Recurse -File -Force) {
         $fullPath = [IO.Path]::GetFullPath($file.FullName)
-        if (-not $fullPath.StartsWith($rootFull, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (-not $fullPath.StartsWith($rootFull, [StringComparison]::OrdinalIgnoreCase) -or $fullPath.Substring($rootFull.Length).Replace('\','/') -match '^\.cux/') { continue }
         $relative = $fullPath.Substring($rootFull.Length).Replace('\', '/')
 
         # If already known as excluded volatile from pre-inventory, preserve exclusion and skip reading/hashing
@@ -462,14 +459,16 @@ function Restore-ProtectedChanges {
 function Repair-CuxInterruptedExecutions {
     param(
         [Parameter(Mandatory=$true)][string]$ExecutionsBase,
-        [Parameter(Mandatory=$true)][string]$Workspace
+        [Parameter(Mandatory=$true)][string]$Workspace,
+        [switch]$AllowWorkspaceRecovery
     )
 
     if (-not (Test-Path -LiteralPath $ExecutionsBase -PathType Container)) { return }
     foreach ($directory in Get-ChildItem -LiteralPath $ExecutionsBase -Directory -ErrorAction SilentlyContinue) {
         $journalPath = Join-Path $directory.FullName 'journal.json'
         $manifestPath = Join-Path $directory.FullName 'manifest.json'
-        if (-not (Test-Path -LiteralPath $journalPath -PathType Leaf) -or -not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { continue }
+        $isPlan = $directory.Name -clike 'plan-*'
+        if (-not $isPlan -and -not $AllowWorkspaceRecovery) { continue }
         try {
             $journal = Get-Content -LiteralPath $journalPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
             if ([string]$journal.approved_workspace -ne $Workspace) { continue }
@@ -494,6 +493,14 @@ function Repair-CuxInterruptedExecutions {
                 } catch { }
             }
 
+            $journal | Add-Member -NotePropertyName status -NotePropertyValue 'interrupted_unknown' -Force
+            $journal | Add-Member -NotePropertyName failure_code -NotePropertyValue 'parent_or_transport_interrupted' -Force
+            $journal | Add-Member -NotePropertyName unknown_external_outcome -NotePropertyValue $true -Force
+            $journal | Add-Member -NotePropertyName recovered_at -NotePropertyValue ([DateTimeOffset]::UtcNow.ToString('o')) -Force
+            if ($isPlan) {
+                Write-CuxDurableJson -Path $journalPath -Value $journal
+                continue
+            }
             $manifest = Get-Content -LiteralPath $manifestPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
             $baseline = @($manifest.baseline_inventory)
             $preExcluded = @($manifest.excluded_volatile)
@@ -505,12 +512,8 @@ function Repair-CuxInterruptedExecutions {
                 Restore-ProtectedChanges -ProtectedChanges $protectedChanges -BackupDirectory $directory.FullName
             }
 
-            $journal | Add-Member -NotePropertyName status -NotePropertyValue 'interrupted_unknown' -Force
-            $journal | Add-Member -NotePropertyName failure_code -NotePropertyValue 'parent_or_transport_interrupted' -Force
-            $journal | Add-Member -NotePropertyName unknown_external_outcome -NotePropertyValue $true -Force
             $journal | Add-Member -NotePropertyName changes -NotePropertyValue @($changes) -Force
             $journal | Add-Member -NotePropertyName protected_changes_restored -NotePropertyValue ($protectedChanges.Count -gt 0) -Force
-            $journal | Add-Member -NotePropertyName recovered_at -NotePropertyValue ([DateTimeOffset]::UtcNow.ToString('o')) -Force
             $journal | Add-Member -NotePropertyName excluded_volatile -NotePropertyValue @($postResult.excluded_volatile) -Force
             Write-CuxDurableJson -Path $journalPath -Value $journal
         } catch {
@@ -720,26 +723,26 @@ foreach ($proxyName in $proxyNames) {
 
 $backupDir = $null
 $backupManifestPath = $null
-$backupJournalPath = $null
 $baselineInventory = @()
 $excludedVolatile = @()
 $excludedRelSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-$providerLease = $null
+$providerLease = $null; $providerLeaseCompleted = $false
 
 try {
     $legacyProcessName = if ([IO.Path]::GetExtension($agyPath) -ieq '.exe') { 'agy' } else { $null }
     $providerLease = Enter-CuxProviderLease -Provider 'antigravity' -ModelClass 'inference' -Capacity 1 -WaitTimeoutSeconds $QueueTimeoutSeconds -LegacyProcessName $legacyProcessName
-    $catalogProcess = Invoke-CuxManagedProcess -Executable $agyPath -ArgumentList @('models') -WorkingDirectory $workspace -RuntimeTimeoutSeconds 60 -ProviderLease $providerLease
-    if ($catalogProcess.ExitCode -ne 0) {
-        throw 'Antigravity model catalog check failed.'
-    }
-    $available = @($catalogProcess.Output | ForEach-Object { ($_ -split "`t")[0].Trim() } | Where-Object { $_ })
+    Assert-CuxProviderExecutionHistory -Workspace $workspace -PermitRecovery
+    $executionsBase = Split-Path -Parent (Get-CuxProjectArtifactPath -Relative 'provider-executions/.directory')
+    Repair-CuxInterruptedExecutions -ExecutionsBase $executionsBase -Workspace $workspace -AllowWorkspaceRecovery:$ExecuteChanges
+    Assert-CuxProviderExecutionHistory -Workspace $workspace
+    $available = @($Model)
+    if (-not $providerLease.is_probe) { $catalogProcess = Invoke-CuxManagedProcess -Executable $agyPath -ArgumentList @('models') -WorkingDirectory $workspace -RuntimeTimeoutSeconds 60 -ProviderLease $providerLease; if ($catalogProcess.ExitCode -ne 0) { throw 'Antigravity model catalog check failed.' }; $available = @($catalogProcess.Output | ForEach-Object { ($_ -split "`t")[0].Trim() } | Where-Object { $_ }) }
     if ($Model -notin $available) { throw "Requested Antigravity model is not currently available: $Model" }
 
-    # Pre-execution backup creation in execute mode outside the project
+    $timestampId = [DateTimeOffset]::UtcNow.ToString('yyyyMMdd-HHmmss-fff') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    if (-not $ExecuteChanges) { $timestampId = 'plan-' + $timestampId }
+    $executionDir = Join-Path $executionsBase $timestampId
     if ($ExecuteChanges) {
-        $executionsBase = Join-Path (Join-Path $codexHome 'cux-v3-backups') 'antigravity-executions'
-        Repair-CuxInterruptedExecutions -ExecutionsBase $executionsBase -Workspace $workspace
         $preInventory = Get-WorkspaceInventory -Root $workspace -DiscoveryStage 'pre_execution_inventory'
         $baselineInventory = @($preInventory.items)
         $excludedVolatile = @($preInventory.excluded_volatile)
@@ -747,8 +750,7 @@ try {
             [void]$excludedRelSet.Add([string]$ex.relative)
         }
 
-        $timestampId = [DateTimeOffset]::UtcNow.ToString('yyyyMMdd-HHmmss-fff') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
-        $backupDir = Join-Path $executionsBase $timestampId
+        $backupDir = $executionDir
         $snapshotDir = Join-Path $backupDir 'snapshot'
         New-Item -ItemType Directory -Path $snapshotDir -Force | Out-Null
 
@@ -774,21 +776,22 @@ try {
         }
         $backupManifestPath = Join-Path $backupDir 'manifest.json'
         Write-CuxDurableJson -Path $backupManifestPath -Value $manifestData
-
-        $journalData = [ordered]@{
-            schema_version = 1
-            execution_id = $timestampId
-            status = 'started'
-            started_at = [DateTimeOffset]::UtcNow.ToString('o')
-            approved_workspace = $workspace
-            codex_home = $codexHome
-            backup_path = $backupDir
-            excluded_volatile = @($excludedVolatile)
-            changes = @()
-        }
-        $backupJournalPath = Join-Path $backupDir 'journal.json'
-        Write-CuxDurableJson -Path $backupJournalPath -Value $journalData
     }
+    $journalData = [ordered]@{
+        schema_version = 1
+        execution_id = $timestampId
+        execution_mode = $reportedMode
+        status = 'started'
+        unknown_external_outcome = -not $ExecuteChanges
+        started_at = [DateTimeOffset]::UtcNow.ToString('o')
+        approved_workspace = $workspace
+        codex_home = $codexHome
+        backup_path = $backupDir
+        excluded_volatile = @($excludedVolatile)
+        changes = @()
+    }
+    $journalPath = Join-Path $executionDir 'journal.json'
+    Write-CuxDurableJson -Path $journalPath -Value $journalData
 
     Push-Location -LiteralPath $workspace
     try {
@@ -801,17 +804,13 @@ try {
         $retryOutputContract = $false
         $finalParsed = $null
         $finalContract = $null
-        $finalOutput = $null
-        $finalExitCode = 0
 
         for ($attemptIndex = 0; $attemptIndex -lt $attemptPrompts.Count; $attemptIndex++) {
-            if ($attemptIndex -gt 0 -and -not $retryRequested) { break }
+            if ($attemptIndex -gt 0 -and (-not $retryRequested -or $providerLease.is_probe)) { break }
             $arguments[1] = $attemptPrompts[$attemptIndex]
-            $managed = Invoke-CuxManagedProcess -Executable $agyPath -ArgumentList $arguments -WorkingDirectory $workspace -RuntimeTimeoutSeconds $TimeoutSeconds -JournalPath $backupJournalPath -JournalData $(if ($ExecuteChanges) { $journalData } else { $null }) -ProviderLease $providerLease
+            $managed = Invoke-CuxManagedProcess -Executable $agyPath -ArgumentList $arguments -WorkingDirectory $workspace -RuntimeTimeoutSeconds $TimeoutSeconds -JournalPath $journalPath -JournalData $journalData -ProviderLease $providerLease
             $output = @($managed.Output)
             $exitCode = [int]$managed.ExitCode
-            $finalExitCode = $exitCode
-            $finalOutput = $output
 
             if ($exitCode -ne 0) {
                 $safeTail = Get-RedactedTail -Lines $output
@@ -860,7 +859,7 @@ try {
                 throw 'Antigravity invalid_json_output: CLI exited successfully but returned no valid JSON line.'
             }
 
-            if ($parsed.PSObject.Properties['status'] -and [string]$parsed.status -notmatch '^(?i:success|completed|ok)$') {
+            if ((-not $ExecuteChanges -or $parsed.PSObject.Properties['status']) -and [string]$parsed.status -notmatch '^(?i:success|completed|ok)$') {
                 $deniedActionText = if ($parsed.PSObject.Properties['denied_actions']) {
                     $parsed.denied_actions | ConvertTo-Json -Compress -Depth 8
                 } else { '' }
@@ -901,17 +900,17 @@ try {
                     $wsRoot = [IO.Path]::GetFullPath($workspace).TrimEnd([char[]]@('\','/')) + [IO.Path]::DirectorySeparatorChar
                     foreach ($f in $currFiles) {
                         $rel = [IO.Path]::GetFullPath($f.FullName).Substring($wsRoot.Length).Replace('\','/')
+                        if ($rel -match '^\.cux/') { continue }
                         if (-not $baseRelMap.ContainsKey($rel) -and -not $excludedRelSet.Contains($rel)) {
                             Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
                         }
                     }
-                    if ($null -ne $backupJournalPath) {
-                        $journalData.status = 'failed'
-                        $journalData.excluded_volatile = @($excludedVolatile)
-                        $journalData | Add-Member -NotePropertyName failed_at -NotePropertyValue ([DateTimeOffset]::UtcNow.ToString('o')) -Force
-                        Write-CuxDurableJson -Path $backupJournalPath -Value $journalData
-                    }
                 }
+                $journalData['terminal_response_observed'] = $ExecuteChanges.IsPresent -or [string]$parsed.status -in @('failed','failure','error')
+                $journalData.unknown_external_outcome = -not $journalData.terminal_response_observed
+                $journalData.status = 'failed'
+                $journalData['failed_at'] = [DateTimeOffset]::UtcNow.ToString('o')
+                Write-CuxDurableJson -Path $journalPath -Value $journalData
 
                 $diagnostic = [ordered]@{
                     status = 'error'
@@ -1013,17 +1012,12 @@ try {
         }
 
         $recordedChanges = @()
-        $protectedViolations = @()
 
         if ($ExecuteChanges) {
             # Post-execution change capture and protected instruction enforcement
             $postInventoryResult = Get-WorkspaceInventory -Root $workspace -DiscoveryStage 'post_execution_inventory' -PreExcludedVolatile $excludedVolatile
             $postInventory = @($postInventoryResult.items)
             $excludedVolatile = @($postInventoryResult.excluded_volatile)
-            foreach ($ex in $excludedVolatile) {
-                [void]$excludedRelSet.Add([string]$ex.relative)
-            }
-
             $comparison = Compare-WorkspaceInventory -BaselineInventory $baselineInventory -PostInventory $postInventory
             $recordedChanges = @($comparison.changes)
             $protectedChanges = @($comparison.protected_changes)
@@ -1035,29 +1029,27 @@ try {
                 throw ('Modification of protected instruction file is forbidden: ' + ($protectedViolations -join '; '))
             }
 
-            # Save journal in execute mode
-            if ($null -ne $backupJournalPath) {
-                $journalData.changes = @($recordedChanges)
-                $journalData.status = 'completed'
-                $journalData.excluded_volatile = @($excludedVolatile)
-                $journalData | Add-Member -NotePropertyName completed_at -NotePropertyValue ([DateTimeOffset]::UtcNow.ToString('o'))
-                Write-CuxDurableJson -Path $backupJournalPath -Value $journalData
-            }
+            $journalData.changes = @($recordedChanges)
+            $journalData.excluded_volatile = @($excludedVolatile)
         }
+        $journalData.status = 'completed'
+        $journalData.unknown_external_outcome = $false
+        $journalData['completed_at'] = [DateTimeOffset]::UtcNow.ToString('o')
+        Write-CuxDurableJson -Path $journalPath -Value $journalData
 
         $result = [ordered]@{
             execution_mode = $reportedMode
             approved_workspace = $workspace
             backup_path = $backupDir
             manifest_path = $backupManifestPath
-            journal_path = $backupJournalPath
+            journal_path = $journalPath
             protected_file_enforcement = if ($ExecuteChanges) { 'enabled' } else { 'not_applicable' }
             status = [string]$finalParsed.status
             model = $Model
             effort = $effectiveEffortLabel
             contract = $finalContract
             diagnostics = [ordered]@{
-                exit_code = $finalExitCode
+                exit_code = $exitCode
                 retries = $attemptIndex
                 denied_action_repaired = $retryDeniedAction
                 output_contract_repaired = $retryOutputContract
@@ -1065,35 +1057,32 @@ try {
             }
         }
         if ($IncludeRawResponse) { $result.response = [string]$finalParsed.response }
-        return ($result | ConvertTo-Json -Depth 6)
+        $providerLeaseCompleted = $true; return ($result | ConvertTo-Json -Depth 6)
     } catch {
         $caughtFailure = $_
-        if ($ExecuteChanges -and $null -ne $backupJournalPath -and [string]$journalData.status -notin @('completed','failed','failed_journal_incomplete')) {
-            try {
-                $failureInventoryResult = Get-WorkspaceInventory -Root $workspace -DiscoveryStage 'post_failure_inventory' -PreExcludedVolatile $excludedVolatile
-                $failureInventory = @($failureInventoryResult.items)
-                $excludedVolatile = @($failureInventoryResult.excluded_volatile)
-                $failureComparison = Compare-WorkspaceInventory -BaselineInventory $baselineInventory -PostInventory $failureInventory
-                $failureChanges = @($failureComparison.changes)
-                $failureProtectedChanges = @($failureComparison.protected_changes)
-                if ($failureProtectedChanges.Count -gt 0) {
-                    Restore-ProtectedChanges -ProtectedChanges $failureProtectedChanges -BackupDirectory $backupDir
+        if ($journalData.status -notin @('completed','failed','failed_journal_incomplete')) {
+            $journalData['failure_code'] = Get-NormalizedFailureCode -FailureText ([string]$caughtFailure.Exception.Message)
+            $journalData['failed_at'] = [DateTimeOffset]::UtcNow.ToString('o')
+            if (-not $ExecuteChanges) {
+                $journalData.status = 'interrupted_unknown'
+            } else {
+                try {
+                    $failureInventoryResult = Get-WorkspaceInventory -Root $workspace -DiscoveryStage 'post_failure_inventory' -PreExcludedVolatile $excludedVolatile
+                    $failureComparison = Compare-WorkspaceInventory -BaselineInventory $baselineInventory -PostInventory @($failureInventoryResult.items)
+                    $failureProtectedChanges = @($failureComparison.protected_changes)
+                    if ($failureProtectedChanges.Count -gt 0) {
+                        Restore-ProtectedChanges -ProtectedChanges $failureProtectedChanges -BackupDirectory $backupDir
+                    }
+                    $journalData.changes = @($failureComparison.changes)
+                    if ($journalData.status -ne 'interrupted_unknown') { $journalData.status = 'failed' }
+                    $journalData.excluded_volatile = @($failureInventoryResult.excluded_volatile)
+                    $journalData['protected_changes_restored'] = $failureProtectedChanges.Count -gt 0
+                } catch {
+                    $journalData.status = 'failed_journal_incomplete'
+                    $journalData['journal_failure'] = 'post_failure_inventory_or_protected_restore_failed'
                 }
-
-                $journalData.changes = @($failureChanges)
-                $journalData.status = 'failed'
-                $journalData.excluded_volatile = @($excludedVolatile)
-                $journalData | Add-Member -NotePropertyName failure_code -NotePropertyValue (Get-NormalizedFailureCode -FailureText ([string]$caughtFailure.Exception.Message)) -Force
-                $journalData | Add-Member -NotePropertyName protected_changes_restored -NotePropertyValue ($failureProtectedChanges.Count -gt 0) -Force
-                $journalData | Add-Member -NotePropertyName failed_at -NotePropertyValue ([DateTimeOffset]::UtcNow.ToString('o')) -Force
-                Write-CuxDurableJson -Path $backupJournalPath -Value $journalData
-            } catch {
-                $journalData.status = 'failed_journal_incomplete'
-                $journalData | Add-Member -NotePropertyName failure_code -NotePropertyValue (Get-NormalizedFailureCode -FailureText ([string]$caughtFailure.Exception.Message)) -Force
-                $journalData | Add-Member -NotePropertyName journal_failure -NotePropertyValue 'post_failure_inventory_or_protected_restore_failed' -Force
-                $journalData | Add-Member -NotePropertyName failed_at -NotePropertyValue ([DateTimeOffset]::UtcNow.ToString('o')) -Force
-                Write-CuxDurableJson -Path $backupJournalPath -Value $journalData
             }
+            Write-CuxDurableJson -Path $journalPath -Value $journalData
         }
         try {
             $incidentTool = Join-Path $PSScriptRoot 'record-provider-error.ps1'
@@ -1107,7 +1096,7 @@ try {
         Pop-Location
     }
 } finally {
-    if ($null -ne $providerLease) { try { Exit-CuxProviderLease -Lease $providerLease } catch { } }
+    if ($null -ne $providerLease) { try { Exit-CuxProviderLease -Lease $providerLease -ProbeSucceeded:$providerLeaseCompleted } catch { } }
     foreach ($proxyName in $proxyNames) {
         [Environment]::SetEnvironmentVariable($proxyName, $savedProcessProxy[$proxyName], 'Process')
     }

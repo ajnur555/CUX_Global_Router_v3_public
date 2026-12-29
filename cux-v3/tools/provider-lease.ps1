@@ -8,7 +8,8 @@ param(
     [int]$OwnerPid,
     [string]$OwnerStartTimeUtc,
     [string]$LeaseId,
-    [string]$LeasePath
+    [string]$LeasePath,
+    [switch]$ProbeSucceeded
 )
 
 Import-Module (Join-Path $PSScriptRoot 'Cux.ProviderScheduler.psm1') -Force
@@ -31,7 +32,7 @@ switch ($Action) {
     'Release' {
         if ([string]::IsNullOrWhiteSpace($LeaseId) -or [string]::IsNullOrWhiteSpace($LeasePath) -or $OwnerPid -le 0) { throw 'LeaseId, LeasePath and OwnerPid are required.' }
         $lease = [pscustomobject]@{ lease_id=$LeaseId; lease_path=$LeasePath; owner_pid=$OwnerPid }
-        Exit-CuxProviderLease -Lease $lease
+        Exit-CuxProviderLease -Lease $lease -ProbeSucceeded:$ProbeSucceeded
         '{"status":"released"}'
     }
     'Status' { Get-CuxProviderSchedulerStatus | ConvertTo-Json -Depth 5 -Compress }

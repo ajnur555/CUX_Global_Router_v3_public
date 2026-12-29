@@ -16,6 +16,7 @@ from pathlib import Path
 import posixpath
 import re
 import sqlite3
+import stat
 import sys
 import time
 import tomllib
@@ -29,18 +30,22 @@ if sys.flags.isolated:
 
 import cux_routine_client_creation as routine_creation
 import cux_handoff_direction as prepared_direction
+import cux_handoff_runtime as handoff_runtime
+from cux_handoff_context import HandoffError, _UUID, _epoch_ms, _private_fs, _uuid
+from cux_handoff_machine import (
+    _CREATE_GUARDS, _CREATE_LOCK_FIELDS, _CREATE_LOCK_TTL_SECONDS, _busy_create_lock,
+    _close_create_lock_file, _open_create_lock_file, _read_create_lock, _sync_create_directory,
+    _write_create_lock,
+)
 
 MAX_REQUEST_BYTES = 32_000
 MAX_HANDOFF_BYTES = 32_000
 MAX_HANDOFF_CHARS = 8_000
-_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _HASH = re.compile(r"^[0-9a-fA-F]{64}$")
 _TRAILING_VERSION = re.compile(r"^(.*?)(?:\s+v)(\d+)\.(\d+)$", re.IGNORECASE)
 _CORRELATION_SOURCE = "CUX_ROTATION_SOURCE_THREAD_ID="
 _CORRELATION_OPERATION = "CUX_ROTATION_OPERATION_ID="
 _CREATE_RECONCILE_DELAY_MS = 15_000
-_CREATE_LOCK_TTL_SECONDS = 240
-_CREATE_LOCK_FIELDS = {"source_thread_id", "operation_id", "owner_thread_id", "acquired_at", "ttl_seconds"}
 _SUCCESSOR_MODELS = {"gpt-6.2-sol", "gpt-6.3-astra"}
 _SECRET_MARKERS = re.compile(
     r"(?i)(?:-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|"
@@ -107,16 +112,6 @@ _TRANSITIONS = {
     "bootstrap_status": _COMMON | {"successor_thread_id", "project_id", "operation_id", "handoff_sha256"},
     "status": _COMMON,
 }
-
-
-class HandoffError(ValueError):
-    """Invalid input or an unsafe lifecycle transition."""
-
-
-def _uuid(value: object, field: str) -> str:
-    if not isinstance(value, str) or not _UUID.fullmatch(value):
-        raise HandoffError(f"{field} must be a UUID")
-    return str(uuid.UUID(value))
 
 
 def _current_thread_id() -> str:
@@ -446,12 +441,6 @@ def _successor_accepted(receipt: dict) -> bool:
         and acceptance.get("handoff_sha256") == receipt.get("handoff_sha256")
         and acceptance.get("handoff_hash_validated") is True
     )
-
-
-def _epoch_ms(value: object, field: str) -> int:
-    if type(value) is not int or value <= 0:
-        raise HandoffError(f"{field} must be positive Unix milliseconds")
-    return value
 
 
 def _native_identity(value: object, project_id: str) -> dict:
@@ -2793,14 +2782,6 @@ def _artifacts_module():
         sys.dont_write_bytecode = old_dont_write_bytecode
     return artifacts
 
-def _private_fs(path):
-    if os.name != "nt" and sys.platform == "darwin":
-        return __import__("cux_macos_fs")
-    if os.name != "nt" and sys.platform == "linux":
-        linux = __import__("cux_linux_fs")
-        return linux if linux.managed(path) else None
-    return None
-
 def _windows_handoff_root(source_id: str) -> Path:
     if os.name != "nt":
         raise HandoffError("the handoff CLI is supported on Windows only")
@@ -2889,149 +2870,17 @@ def _create_lock_directory(root_override: str | os.PathLike[str] | None = None) 
         directory = Path(root_override).resolve(strict=False) / "locks"
         directory.mkdir(parents=True, exist_ok=True)
         return directory
-    if os.name != "nt" and sys.platform == "linux":
-        import cux_linux_fs as linux
-        return linux.root("locks", create=True)
-    if os.name != "nt" and sys.platform == "darwin":
-        import cux_macos_fs as mac
-        directory = mac.root("handoffs", create=True).parent / "locks"
-        if not mac._check(directory, private=True, directory=True):
-            os.mkdir(directory, 0o700)
-        mac._check(directory, private=True, directory=True)
-        mac._local(directory)
-        return directory
-    if os.name != "nt":
-        raise HandoffError("machine create-thread lock is supported only on Windows and macOS")
-    local = os.environ.get("LOCALAPPDATA")
-    if not local:
-        raise HandoffError("LOCALAPPDATA is unavailable; no create-thread lock fallback is permitted")
-    artifacts = _artifacts_module()
-    cux_root = Path(artifacts._resolve_allowlisted_artifact_root("cux_tasks")).parent
-    directory = cux_root / "locks"
     try:
-        directory.mkdir(exist_ok=True)
-        if os.path.normcase(str(directory.resolve(strict=True))) != os.path.normcase(str(directory)):
-            raise HandoffError("machine create-thread lock directory resolves outside LOCALAPPDATA/CUX")
-    except HandoffError:
-        raise
-    except OSError as exc:
-        raise HandoffError("cannot create the machine create-thread lock directory") from exc
-    return directory
+        import cux_handoff_machine as machine
+        directory = machine.directory()
+        machine.verify_transition(directory)
+        return directory
+    except (ValueError, OSError) as exc:
+        raise HandoffError("machine create-thread transition is unavailable") from exc
 
 
 def _create_lock_path(root_override: str | os.PathLike[str] | None = None) -> Path:
     return _create_lock_directory(root_override) / "create-thread.lock"
-
-
-def _read_create_lock(path: Path, fd: int | None = None) -> dict | None:
-    owned_fd = fd is None
-    if owned_fd:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(path, flags)
-        except FileNotFoundError:
-            return None
-        except OSError as exc:
-            raise HandoffError("existing create-thread lock cannot be read; creation remains blocked") from exc
-    try:
-        mac = _private_fs(path)
-        if mac is not None:
-            mac.private_fd(fd)
-        os.lseek(fd, 0, os.SEEK_SET)
-        raw = os.read(fd, 4096).decode("utf-8")
-        if not raw.strip():
-            return None
-        value = json.loads(raw)
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise HandoffError("existing create-thread lock is malformed; creation remains blocked") from exc
-    finally:
-        if owned_fd:
-            os.close(fd)
-    if not isinstance(value, dict) or set(value) != _CREATE_LOCK_FIELDS:
-        raise HandoffError("existing create-thread lock is malformed; creation remains blocked")
-    try:
-        value = {
-            "source_thread_id": _uuid(value["source_thread_id"], "create lock source_thread_id"),
-            "operation_id": _uuid(value["operation_id"], "create lock operation_id"),
-            "owner_thread_id": _uuid(value["owner_thread_id"], "create lock owner_thread_id"),
-            "acquired_at": _epoch_ms(value["acquired_at"], "create lock acquired_at"),
-            "ttl_seconds": value["ttl_seconds"],
-        }
-    except HandoffError as exc:
-        raise HandoffError("existing create-thread lock is malformed; creation remains blocked") from exc
-    if type(value["ttl_seconds"]) is not int or value["ttl_seconds"] != _CREATE_LOCK_TTL_SECONDS:
-        raise HandoffError("existing create-thread lock is malformed; creation remains blocked")
-    return value
-
-
-def _write_create_lock(fd: int, value: dict) -> None:
-    try:
-        if sys.platform == "darwin":
-            import cux_macos_fs as mac
-            mac.private_fd(fd)
-        raw = json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8") + b"\n"
-        os.ftruncate(fd, 0)
-        os.lseek(fd, 0, os.SEEK_SET)
-        offset = 0
-        while offset < len(raw):
-            offset += os.write(fd, raw[offset:])
-        os.fsync(fd)
-    except OSError as exc:
-        raise HandoffError("cannot write the machine create-thread lock") from exc
-
-
-def _open_create_lock_file(path: Path, *, create: bool) -> int | None:
-    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    if create:
-        flags |= os.O_CREAT
-    try:
-        fd = os.open(path, flags, 0o600)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise HandoffError("cannot open the machine create-thread lock") from exc
-    try:
-        mac = _private_fs(path)
-        if mac is not None:
-            mac.private_fd(fd)
-        os.lseek(fd, 0, os.SEEK_SET)
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return fd
-    except OSError as exc:
-        os.close(fd)
-        raise _busy_create_lock(_read_create_lock(path)) from exc
-
-
-def _close_create_lock_file(fd: int) -> None:
-    try:
-        if os.name == "nt":
-            import msvcrt
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
-
-
-def _busy_create_lock(lock: dict | None) -> HandoffError:
-    now_ms = time.time_ns() // 1_000_000
-    if lock is None:
-        owner = "unknown"
-        remaining = "unknown"
-    else:
-        owner = lock["owner_thread_id"]
-        remaining_ms = lock["acquired_at"] + lock["ttl_seconds"] * 1000 - now_ms
-        remaining = max(0, (remaining_ms + 999) // 1000)
-    return HandoffError(
-        f"create-thread lock busy; owner_thread_id={owner}; remaining_ttl_seconds={remaining}"
-    )
 
 
 class CreateLockBusy(HandoffError):
@@ -3059,25 +2908,17 @@ def _acquire_create_lock(source_id: str, operation_id: str, owner_thread_id: str
         previous = _read_create_lock(path, fd)
         if previous is not None:
             remaining_ms = previous["acquired_at"] + previous["ttl_seconds"] * 1000 - now_ms
-            if remaining_ms > 0:
-                raise CreateLockBusy(previous["owner_thread_id"], (remaining_ms + 999) // 1000)
-            stale = {
-                "source_thread_id": previous["source_thread_id"],
-                "operation_id": previous["operation_id"],
-                "owner_thread_id": previous["owner_thread_id"],
-                "acquired_at": previous["acquired_at"],
-                "recovered_at": now_ms,
-            }
-        else:
-            stale = None
+            raise CreateLockBusy(previous["owner_thread_id"], max(0, (remaining_ms + 999) // 1000))
         _write_create_lock(fd, lock)
-        return stale
+        return None
     finally:
         _close_create_lock_file(fd)
 
 
 def _release_create_lock(source_id: str, operation_id: str,
                          root_override: str | os.PathLike[str] | None) -> bool:
+    if _current_thread_id() != source_id:
+        return False
     path = _create_lock_path(root_override)
     fd = _open_create_lock_file(path, create=False)
     if fd is None:
@@ -3090,14 +2931,16 @@ def _release_create_lock(source_id: str, operation_id: str,
             return False
         if lock["owner_thread_id"] != source_id:
             return False
-        os.ftruncate(fd, 0)
-        os.fsync(fd)
+        path.unlink()
+        _sync_create_directory(path.parent)
         return True
     finally:
         _close_create_lock_file(fd)
 
 
 def _atomic_json(path: Path, value: dict) -> None:
+    if handoff_runtime.active():
+        return handoff_runtime.write_json(path, value)
     tmp = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
     try:
         mac = _private_fs(path)
@@ -3123,6 +2966,8 @@ def _atomic_json(path: Path, value: dict) -> None:
 
 
 def _atomic_text(path: Path, value: str) -> None:
+    if handoff_runtime.active():
+        return handoff_runtime.text(path, value)
     tmp = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
     try:
         mac = _private_fs(path)
@@ -3147,6 +2992,8 @@ def _atomic_text(path: Path, value: str) -> None:
 
 
 def _read_receipt(path: Path) -> dict:
+    if handoff_runtime.active():
+        return handoff_runtime.receipt(path, HandoffError)
     try:
         mac = _private_fs(path)
         if mac is not None:
@@ -3162,6 +3009,51 @@ def _read_receipt(path: Path) -> dict:
 
 def _validate_checkpoint(handoff_path: Path, receipt: dict, source_id: str) -> bytes:
     return prepared_direction.validate_checkpoint(handoff_path, receipt, source_id, globals())
+
+
+_ROUTINE_STORAGE_ERRORS = handoff_runtime._STORAGE_ERRORS
+
+
+def _routine_pair(source, error):
+    """Read and validate the handoff pair for a member of its operation."""
+    runtime = handoff_runtime
+    store = runtime.store
+    try:
+        ctx = runtime.project.resolve_project_context()
+        unit = store._unit(source)
+        raw, receipt = runtime._read_receipt(ctx, unit, source, ctx.project_id, HandoffError)
+        if ctx.thread_id not in (source, receipt.get("successor_thread_id")):
+            raise error("current actor is outside the Routine pair")
+        pair = store.read_pair(source, ctx=ctx)
+        if pair[store.RECEIPT] != raw:
+            raise error("Routine handoff revision changed")
+        op = runtime.Operation(source, ctx.project_root / ".cux" / unit, pair, ctx)
+        token = runtime._current.set(op)
+        try:
+            _validate_checkpoint(op.root / store.HANDOFF, receipt, source)
+        finally:
+            runtime._current.reset(token)
+        return op, receipt
+    except runtime._STORAGE_ERRORS:
+        raise HandoffError("Routine handoff pair is unavailable or invalid") from None
+
+
+@contextmanager
+def _routine_locked(source, error):
+    """Hold the lifecycle writer and operation locks in their usual order."""
+    runtime = handoff_runtime
+    try:
+        ctx = runtime.project.resolve_project_context()
+        unit = runtime.store._unit(source)
+        with runtime.migration.handoff_writers(ctx, unit), runtime.project.project_lock(ctx, unit + "/.operation"):
+            yield
+    except runtime._STORAGE_ERRORS:
+        raise error("Routine handoff storage is unavailable or changed") from None
+
+
+def _routine_update_receipt(op, updated):
+    op.files[handoff_runtime.store.RECEIPT] = handoff_runtime._encoded(updated)
+    op.commit()
 
 
 def _correct_prepared_project(data: dict, receipt: dict, content: bytes,
@@ -3503,7 +3395,7 @@ def _bind_existing(data, receipt, path, root_override):
                 data, receipt, runtime=_current_thread_id(), root=path.parent, codex=_codex_data_root(),
                 scan=_scan_local_creation_evidence, rollout_path=_confirmed_rollout_path,
                 read_receipt=_read_receipt, same_cwd=_same_windows_path, timestamp_ms=_timestamp_ms,
-                freshness_ms=_CREATE_LOCK_TTL_SECONDS * 1000)
+                freshness_ms=_CREATE_LOCK_TTL_SECONDS * 1000, root_override=root_override)
         except (ValueError, OSError, sqlite3.Error) as exc:
             raise HandoffError(str(exc)) from exc
         _atomic_json(path, receipt)
@@ -3512,6 +3404,7 @@ def _bind_existing(data, receipt, path, root_override):
         _close_create_lock_file(fd)
 
 
+@handoff_runtime.operation
 def handle(request: object, *, root_override: str | os.PathLike[str] | None = None) -> dict:
     """Execute one lifecycle operation. ``root_override`` is test-only."""
     data, action = _check_request(request)
@@ -3528,7 +3421,7 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
         if mac is not None:
             mac.child("handoffs", receipt_path, file=True)
         _assert_under_root(receipt_path, root, "creation receipt")
-        if not root.is_dir() or not receipt_path.is_file():
+        if not root.is_dir() or not handoff_runtime.exists(receipt_path):
             raise HandoffError("checkpoint is missing; prepare it before lifecycle transitions")
         receipt = _read_receipt(receipt_path)
         orphan = _orphan_bootstrap_result(data, receipt)
@@ -3537,31 +3430,13 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
         if mac is not None:
             mac.child("handoffs", handoff_path, file=True)
         _assert_under_root(handoff_path, root, "HANDOFF.md")
-        if not handoff_path.is_file():
+        if not handoff_runtime.exists(handoff_path):
             raise HandoffError("checkpoint is missing; prepare it before lifecycle transitions")
         _validate_checkpoint(handoff_path, receipt, source_id)
         return _bootstrap_status_result(data, receipt)
 
-    root = _safe_root(_test_root(root_override, source_id))
+    root, lock, fd = handoff_runtime.acquire(root_override, source_id, globals())
     try:
-        root.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise HandoffError(f"cannot create handoff directory: {exc}") from exc
-    root = _safe_root(root)
-    lock = root / ".lock"
-    try:
-        mac = _private_fs(lock)
-        if mac is not None:
-            fd = mac.create_file(lock)
-        else:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError as exc:
-        raise HandoffError("handoff is locked by another operation; retry only after reconciliation") from exc
-    except OSError as exc:
-        raise HandoffError(f"cannot acquire handoff lock: {exc}") from exc
-    try:
-        os.write(fd, str(os.getpid()).encode("ascii"))
-        os.close(fd)
         receipt_path = root / "CREATION-RECEIPT.json"
         handoff_path = root / "HANDOFF.md"
         mac = _private_fs(receipt_path)
@@ -3573,7 +3448,7 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
         if action in {"prepare", "refresh_checkpoint"}:
             if _current_thread_id() != source_id:
                 raise HandoffError("actual runtime thread ID does not match the source checkpoint")
-            existing_receipt = _read_receipt(receipt_path) if receipt_path.is_file() else None
+            existing_receipt = _read_receipt(receipt_path) if handoff_runtime.exists(receipt_path) else None
             previous_profile = (existing_receipt or {}).get("successor_profile")
             override = data.get("successor_thinking", (existing_receipt or {}).get("successor_thinking_override"))
             if existing_receipt and (existing_receipt.get("state") != "prepared" or
@@ -3589,7 +3464,7 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             body = _handoff_markdown(data)
             digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
             if action == "refresh_checkpoint":
-                if not receipt_path.is_file() or not handoff_path.is_file():
+                if not handoff_runtime.exists(receipt_path) or not handoff_runtime.exists(handoff_path):
                     raise HandoffError("checkpoint is missing; prepare it before refresh")
                 receipt = _read_receipt(receipt_path)
                 _validate_checkpoint(handoff_path, receipt, source_id)
@@ -3621,7 +3496,7 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                     raise HandoffError("checkpoint revision history is invalid or exhausted")
                 routine_creation.remember_operation(receipt, HandoffError, refresh_digest=digest)
                 try:
-                    routine_creation.remember_receipt(receipt, receipt_path)
+                    routine_creation.remember_receipt(receipt, handoff_runtime.receipt_view(receipt_path))
                 except ValueError as exc:
                     raise HandoffError(str(exc)) from exc
                 revisions.append(receipt["handoff_sha256"])
@@ -3638,7 +3513,7 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                     receipt.setdefault("prepared_at_epoch_ms", time.time_ns() // 1_000_000)
                 _atomic_json(receipt_path, receipt)
                 return {"status": state, "refreshed": True, "handoff_sha256": digest, "receipt": receipt}
-            if receipt_path.exists() or handoff_path.exists():
+            if handoff_runtime.exists(receipt_path) or handoff_runtime.exists(handoff_path):
                 receipt = _read_receipt(receipt_path)
                 existing = _validate_checkpoint(handoff_path, receipt, source_id)
                 if receipt.get("handoff_sha256") != digest or existing != body.encode("utf-8"):
@@ -3682,7 +3557,7 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             _atomic_json(receipt_path, receipt)
             return {"status": "prepared", "idempotent": False, "handoff_sha256": digest, "receipt": receipt}
 
-        if not receipt_path.is_file() or not handoff_path.is_file():
+        if not handoff_runtime.exists(receipt_path) or not handoff_runtime.exists(handoff_path):
             raise HandoffError("checkpoint is missing; prepare it before lifecycle transitions")
         receipt = _read_receipt(receipt_path)
         if action == "reconcile_prepared_direction":
@@ -3912,32 +3787,7 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 "receipt": receipt,
             }
         if action == "record_creation_error":
-            if state == "creation_error":
-                attempts = receipt.get("creation_attempts")
-                last = attempts[-1] if isinstance(attempts, list) and attempts else None
-                if (isinstance(last, dict) and last.get("operation_id") == request["operation_id"]
-                        and last.get("result") == "creation_error"
-                        and last.get("error_ref") == request["error_ref"]
-                        and last.get("error_reason") == request["error_reason"]):
-                    _release_create_lock(source_id, request["operation_id"], root_override)
-                    return {"status": state, "idempotent": True, "receipt": receipt}
-            if state not in {"pending_creation", "creation_unknown"}:
-                raise HandoffError("record_creation_error requires a pending or unknown create_thread call")
-            if request["operation_id"] != receipt.get("operation_id"):
-                raise HandoffError("record_creation_error operation_id does not match the active attempt")
-            attempts = receipt.get("creation_attempts")
-            if not isinstance(attempts, list) or not attempts or attempts[-1].get("operation_id") != request["operation_id"]:
-                raise HandoffError("durable creation attempt is missing; reconcile manually")
-            attempts[-1]["result"] = attempts[-1]["terminal_result"] = "creation_error"
-            attempts[-1]["error_ref"] = _text(request["error_ref"], "error_ref", 512)
-            attempts[-1]["error_reason"] = _text(request["error_reason"], "error_reason", 1000)
-            attempts[-1]["completion_kind"] = request.get("completion_kind")
-            attempts[-1]["failed_at_epoch_ms"] = time.time_ns() // 1_000_000
-            receipt["creation_attempts"] = attempts
-            receipt["state"] = "creation_error"
-            _atomic_json(receipt_path, receipt)
-            _release_create_lock(source_id, request["operation_id"], root_override)
-            return {"status": "creation_error", "receipt": receipt}
+            return handoff_runtime.record_creation_error(request, receipt, receipt_path, root_override, globals())
         if action == "mark_creation_unknown":
             if state == "creation_unknown":
                 return {"status": state, "idempotent": True,
@@ -4123,33 +3973,15 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             return {"status": "navigated", "receipt": receipt}
         raise HandoffError("unsupported lifecycle action")
     finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        try:
-            lock.unlink()
-        except FileNotFoundError:
-            pass
+        handoff_runtime.release(lock, fd)
 
 def _read_request(args: argparse.Namespace) -> object:
     if args.request_file:
-        if os.name == "nt":
-            local = os.environ.get("LOCALAPPDATA")
-            if not local:
-                raise HandoffError("LOCALAPPDATA is unavailable; request-file must be under local CUX")
-            request_path = _validate_request_file(args.request_file, local_app_data=local)
-        elif sys.platform in ("darwin", "linux"):
-            mac = _private_fs(Path(args.request_file))
-            if mac is None:
-                raise HandoffError("request-file must be under private CUX tasks")
-            raw = mac.read_file("tasks", Path(args.request_file), MAX_REQUEST_BYTES)
-            request_path = None
-        else:
-            raise HandoffError("request-file is supported only on Windows; send JSON on stdin")
-        if request_path is not None:
-            with request_path.open("rb") as stream:
-                raw = stream.read(MAX_REQUEST_BYTES + 1)
+        from cux_handoff_request import read_request_file, RequestFileError
+        try:
+            raw = read_request_file(args.request_file, MAX_REQUEST_BYTES)
+        except RequestFileError as exc:
+            raise HandoffError(str(exc)) from exc
     else:
         raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
     if len(raw) > MAX_REQUEST_BYTES:

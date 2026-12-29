@@ -2,6 +2,7 @@ import hashlib
 import http.client
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ import cux_own_project as own
 import cux_project_cli as cli
 import cux_routine_client as core
 import cux_routine_evidence as evidence
+import test_cux_routine_client_device_grants as projects
 
 
 THREAD = "00000000-0000-0000-0000-000000000001"
@@ -259,18 +261,20 @@ class R2DeviceJournalTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=Path(tempfile.gettempdir()).resolve())
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name) / "handoff"
-        self.root.mkdir()
+        base = Path(self.temp.name)
         self.source = "00000000-0000-0000-0000-000000000003"
         self.successor = THREAD
         self.project = PROJECT
         self.direction = "2" * 32
+        self.enterContext(patch.dict(os.environ, CODEX_HOME=str(base / "codex"), CODEX_THREAD_ID=self.successor))
+        ctx = projects.begin_pair(base, self.project, self.source, self.successor, device=None)
+        self.root = ctx.project_root / ".cux" / projects.store._unit(self.source)
 
-    def make_receipt(self, *, state="created", accepted=False):
+    def make_receipt(self, *, state="created", accepted=False, marker=""):
         header = "\n\n".join(("# CUX handoff checkpoint", f"Source thread: {self.source}",
             f"Project: {self.project}", "Successor title: R2 test successor",
             "Project connection: not_connected", f"Canonical project direction: {self.direction}"))
-        content = (header + "\n\nIsolated R2 test fixture.\n").encode("utf-8")
+        content = (header + "\n\nIsolated R2 test fixture." + marker + "\n").encode("utf-8")
         self.content = content
         digest = hashlib.sha256(content).hexdigest()
         operation = str(uuid.uuid5(uuid.UUID(self.source), digest))
@@ -304,13 +308,11 @@ class R2DeviceJournalTests(unittest.TestCase):
     def persist(self, receipt, content=None):
         if content is None:
             content = self.content
-        (self.root / "HANDOFF.md").write_bytes(content)
-        (self.root / "CREATION-RECEIPT.json").write_text(json.dumps(receipt), encoding="utf-8")
+        with patch.dict(os.environ, CODEX_THREAD_ID=self.source):
+            projects.save_receipt(self.source, receipt, content=content)
 
     def load(self, *, r2=False):
-        with patch.object(core.handoff, "_test_root", return_value=self.root), \
-             patch.object(core.handoff, "_safe_root", return_value=self.root):
-            return core.creation.load_checkpoint(core, self.source, r2_device_journal=r2)
+        return core.creation.load_checkpoint(core, self.source, r2_device_journal=r2)
 
     def test_pre_release_and_accepted_states_use_explicit_r2_context(self):
         receipt = self.make_receipt()
@@ -367,7 +369,7 @@ class R2DeviceJournalTests(unittest.TestCase):
             self.load(r2=True)
 
     def rotation_case(self, *, accepted=False):
-        receipt = self.make_receipt(accepted=accepted)
+        receipt = self.make_receipt(accepted=accepted, marker=str(uuid.uuid4()))
         wire = core.grant_flow.wire
         source_token, target_token = "4" * 32, "5" * 32
         previous = core.PreviousAssignment(receipt["operation_id"], self.source, "device", source_token)
@@ -401,18 +403,38 @@ class R2DeviceJournalTests(unittest.TestCase):
                          stage_handoff_sha256=receipt["handoff_sha256"], stage_digest=stage_digest,
                          status="confirmed", event_id="isolated-test", old_credential_revoked=True,
                          bindings=[dict(source_token_id=source_token, **binding)])
+        source_raw = json.dumps(source_assignment).encode("utf-8")
+        confirmed_raw = json.dumps(confirmed).encode("utf-8")
         self.persist(receipt)
+        journal_root = projects.attest_journal(self.source, receipt["operation_id"])
+        proof = dict(device_id=source_assignment["device_id"], native_project_id=receipt["project_id"],
+                     operation_id=receipt["operation_id"], source_sha256=core._document_hash(source_assignment),
+                     source_thread_id=self.source, stage_digest=stage_digest,
+                     stage_handoff_sha256=receipt["handoff_sha256"],
+                     stage_sha256=hashlib.sha256(stage_raw).hexdigest(), successor_thread_id=self.successor)
+        for actor, role, event, record in (
+            (self.source, "source", "stage", proof),
+            (self.successor, "successor", "confirmed",
+             dict(proof, confirmed_sha256=core.grant_flow.Rotation._confirmed_digest(confirmed))),
+        ):
+            with patch.dict(os.environ, CODEX_THREAD_ID=actor):
+                context = core.LocalContext(journal_root, role, actor, receipt, item.created_epoch)
+                core._write_record(core.routine_store.grant_record_path(context, event), record)
+        expected_operation = receipt["operation_id"]
+        expected_owner = self.successor
+        records = {"T": stage_raw, "source": source_raw, "confirmed": confirmed_raw}
 
         class Journal:
-            def __init__(self, _core, owner, _operation):
+            def __init__(self, _core, owner, operation_id):
                 self.owner = owner
+                self.operation_id = operation_id
 
             def load(self, name):
-                if self.owner["thread_id"] == source_thread:
-                    return {"T": stage_raw, "source": json.dumps(source_assignment).encode("utf-8")}.get(name)
-                return json.dumps(confirmed).encode("utf-8") if name == "confirmed" else None
+                if (self.owner.get("thread_id") != expected_owner
+                        or self.operation_id != expected_operation):
+                    return None
+                return records.get(name)
 
-        source_thread = self.source
         slot_identity = SimpleNamespace(label="key:" + source_token, account=lambda _operation: "isolated-slot")
         slot = SimpleNamespace(_identity=slot_identity, _account="isolated-slot")
         return item, assignment, binding, slot, receipt["operation_id"], Journal
@@ -420,7 +442,7 @@ class R2DeviceJournalTests(unittest.TestCase):
     def check_rotation(self, *, accepted=False, bad_stage=False, bad_slot=False, wrong_identity=None):
         item, assignment, binding, slot, operation, journal = self.rotation_case(accepted=accepted)
         if bad_stage:
-            receipt = json.loads((self.root / "CREATION-RECEIPT.json").read_text(encoding="utf-8"))
+            receipt = self.load(r2=True)[1]
             receipt["device_grant_rotation"]["stage_digest"] = "f" * 64
             self.persist(receipt)
         if bad_slot:
@@ -434,9 +456,7 @@ class R2DeviceJournalTests(unittest.TestCase):
         elif wrong_identity == "project":
             wrong = dict(item.__dict__, native_project_id="00000000-0000-0000-0000-000000000004")
             item = core.AssignmentIdentity(**wrong)
-        with patch.object(core.handoff, "_test_root", return_value=self.root), \
-             patch.object(core.handoff, "_safe_root", return_value=self.root), \
-             patch.object(core.grant_flow, "DeviceJournal", journal):
+        with patch.object(core.grant_flow, "DeviceJournal", journal):
             return evidence.check_r2_device_journal(item, assignment, binding, slot, secret, operation,
                                                     core=core, wire=core.grant_flow.wire)
 

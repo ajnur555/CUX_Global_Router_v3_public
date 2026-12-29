@@ -1,7 +1,7 @@
 param([ValidateRange(1,3650)][int]$WindowDays = 365)
 . (Join-Path $PSScriptRoot 'Cux.Common.ps1')
-$projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$eventDirectory = Join-Path $projectRoot 'shared-state\routing-events'
+$machineId = Get-CuxMachineId (Get-CuxCodexHome)
+$store = Invoke-CuxRoutingStore 'read' ([pscustomobject]@{})
 $cutoff = [DateTimeOffset]::UtcNow.AddDays(-$WindowDays)
 $now = [DateTimeOffset]::UtcNow
 $minimumComparable = 10
@@ -22,12 +22,14 @@ function Get-CuxMetricSum($Items, [scriptblock]$Selector) {
     return $sum
 }
 
-if (Test-Path -LiteralPath $eventDirectory) {
-    Assert-CuxNoReparse $eventDirectory
-    foreach ($file in Get-ChildItem -LiteralPath $eventDirectory -Filter '*.jsonl' -File | Sort-Object Name) {
-        $fileMachineId = [IO.Path]::GetFileNameWithoutExtension($file.Name)
+if ($store.present) {
+    foreach ($file in @([pscustomobject]@{Name='routing-events.jsonl'; Content=[string]$store.content})) {
         $lineNumber = 0
-        foreach ($line in Get-CuxUtf8Lines $file.FullName) {
+        $lines = @($file.Content -split "`n")
+        if ($lines.Count -gt 0 -and $lines[-1] -eq '') {
+            if ($lines.Count -eq 1) { $lines = @() } else { $lines = @($lines[0..($lines.Count - 2)]) }
+        }
+        foreach ($line in $lines) {
             $lineNumber++; $inputLines++
             $reason = $null; $isMalformed = $false; $objectiveComplete = $false
             if (-not $line.Trim()) { $reason = 'blank_line' }
@@ -36,7 +38,7 @@ if (Test-Path -LiteralPath $eventDirectory) {
                 $timestamp = [DateTimeOffset]::MinValue
                 $timestampValid = [DateTimeOffset]::TryParse([string]$event.timestamp, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$timestamp)
                 if ($event.schema_version -notin @(3,4)) { $reason = 'unsupported_schema'; $isMalformed = $true }
-                elseif ($fileMachineId -notmatch '^[a-f0-9]{24}$' -or [string]$event.machine_id -ne $fileMachineId) { $reason = 'machine_id_mismatch'; $isMalformed = $true }
+                elseif ([string]$event.machine_id -cne $machineId) { $reason = 'machine_id_mismatch'; $isMalformed = $true }
                 elseif ([string]$event.event_id -notmatch '^[a-f0-9-]{8,64}$') { $reason = 'invalid_event_id'; $isMalformed = $true }
                 elseif ([string]$event.task_signature -notmatch '^[a-z0-9_.-]{2,80}$') { $reason = 'invalid_task_signature'; $isMalformed = $true }
                 elseif ([string]$event.coordinator_profile -notmatch '^(adequate_current_main|cux_v3_[a-z0-9_]{3,80})$') { $reason = 'invalid_coordinator_profile'; $isMalformed = $true }
@@ -114,5 +116,5 @@ $reasonRows = foreach ($key in $skipReasons.Keys | Sort-Object) { [ordered]@{rea
     generated_at=[DateTimeOffset]::UtcNow.ToString('o'); advisory_only=$true; minimum_comparable_examples_per_route=$minimumComparable; minimum_total_objective_events=$minimumTotal
     age_half_life_days=90; input_lines=$inputLines; accepted_events=$events.Count; objective_events=$objectiveEvents.Count; legacy_v3_events=$legacyEvents
     skipped_events=$skippedEvents; malformed_events=$malformedEvents; skipped_reasons=@($reasonRows); malformed_samples=@($malformedSamples)
-    subjective_quality_used_for_preference=$false; rows=@($rows | Sort-Object task_signature,base_class,coordinator_profile)
+    subjective_quality_used_for_preference=$false; source_machine_logs=@(if ($store.present) { 'routing-events.jsonl' }); rows=@($rows | Sort-Object task_signature,base_class,coordinator_profile)
 } | ConvertTo-Json -Depth 8
