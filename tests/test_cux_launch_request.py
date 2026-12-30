@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'cux-v3/tools'))
 import cux_artifacts_binding as project_binding
+import cux_artifacts_project as project_artifacts
 import cux_launch as launch
 import cux_runner as runner
 import cux_runner_request as request_files
@@ -177,6 +178,32 @@ class RequestFileTaskBindingTests(unittest.TestCase):
                 self.assertEqual(runner.main([]), 0)
         launch_execute.assert_called_once_with(request)
         runner_execute.assert_called_once_with(request)
+
+
+@unittest.skipUnless(os.name == 'nt', 'requires native Windows path semantics')
+class WindowsIoPathTests(unittest.TestCase):
+    def test_io_path_is_idempotent_for_local_extended_drive_path(self):
+        logical = Path(r'C:\project\.cux\tasks\task-1\request.json')
+        extended = Path(r'\\?\C:\project\.cux\tasks\task-1\request.json')
+
+        self.assertEqual(project_artifacts._io_path(logical), extended)
+        self.assertEqual(project_artifacts._io_path(extended), extended)
+
+    def test_io_path_rejects_nonlocal_and_malformed_paths(self):
+        invalid_paths = (
+            r'\\server\share\project\.cux\tasks\task-1\request.json',
+            r'\\?\UNC\server\share\project\.cux\tasks\task-1\request.json',
+            r'\\.\C:\project\.cux\tasks\task-1\request.json',
+            r'\\?\Volume{00000000-0000-0000-0000-000000000000}\project',
+            r'\\?\\?\C:\project\.cux\tasks\task-1\request.json',
+            r'project\.cux\tasks\task-1\request.json',
+            r'C:project\.cux\tasks\task-1\request.json',
+            r'\project\.cux\tasks\task-1\request.json',
+        )
+        for value in invalid_paths:
+            with self.subTest(path=value):
+                with self.assertRaises(project_artifacts.ProjectArtifactPathError):
+                    project_artifacts._io_path(Path(value))
 
 
 if __name__ == '__main__':

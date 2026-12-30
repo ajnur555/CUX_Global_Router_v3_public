@@ -61,6 +61,61 @@ class MigrationTests(unittest.TestCase):
                               "evidence_ref": "isolated test"})
 
     @unittest.skipUnless(sys.platform == "linux", "native Linux legacy roots")
+    def interrupt_legacy_handoff(self, *, include_history=False):
+        xdg = self.base / "legacy-xdg"
+        env = patch.dict(os.environ, {"XDG_DATA_HOME": str(xdg)})
+        env.start()
+        self.addCleanup(env.stop)
+        handoff_id = self.ctx.thread_id
+        unit = f"handoffs/{handoff_id}"
+        self.unit = unit
+        self.owner("handoffs", handoff_id)
+        old = xdg / "cux" / "handoffs" / handoff_id
+        old.mkdir(parents=True, mode=0o700)
+        for path in (xdg, xdg / "cux", xdg / "cux" / "handoffs", old):
+            path.chmod(0o700)
+
+        source_files = {
+            "HANDOFF.md": b"handoff revision",
+            "CREATION-RECEIPT.json": b"receipt revision",
+        }
+        if include_history:
+            source_files["previous.json"] = b"preserved prior revision"
+        paths = {}
+        for name, content in source_files.items():
+            path = old / name
+            path.write_bytes(content)
+            path.chmod(0o600)
+            paths[name] = path
+        migration.attest_unit(self.ctx, unit, self.legacy_evidence(paths))
+        migration.migrate_unit(self.ctx, unit)
+
+        marker, marker_raw = migration._read_marker(self.ctx, unit)
+        marker["hashes"].pop(migration._HANDOFF_INTENT)
+        migration._put_marker(self.ctx, unit, marker, expected_previous=marker_raw)
+        prior = migration.read_unit(self.ctx, unit)
+        target = dict(prior, **{"HANDOFF.md": b"updated handoff revision"})
+
+        original_put_marker = migration._put_marker
+        put_count = 0
+
+        def fail_completion(ctx, actual_unit, marker, **kwargs):
+            nonlocal put_count
+            put_count += 1
+            if put_count == 2:
+                raise migration.MigrationError("injected completion-marker write failure")
+            return original_put_marker(ctx, actual_unit, marker, **kwargs)
+
+        with patch.object(migration, "_put_marker", side_effect=fail_completion):
+            with self.assertRaises(migration.MigrationError):
+                migration.write_unit(self.ctx, unit, target, expected=prior)
+        self.assertEqual(put_count, 2)
+        marker, _ = migration._read_marker(self.ctx, unit)
+        self.assertEqual(marker["state"], "started")
+        self.assertNotIn(migration._HANDOFF_INTENT, marker["target"])
+        return unit, target
+
+    @unittest.skipUnless(sys.platform == "linux", "native Linux legacy roots")
     def test_linux_stage_migration_uses_one_task_owner_and_never_revives_legacy(self):
         task, stage = str(uuid.uuid4()), "stage"
         self.owner("tasks", task)
@@ -148,7 +203,7 @@ class MigrationTests(unittest.TestCase):
         env = patch.dict(os.environ, {"XDG_DATA_HOME": str(xdg)})
         env.start()
         self.addCleanup(env.stop)
-        object_id = str(uuid.uuid4())
+        object_id = self.ctx.thread_id
         self.owner("handoffs", object_id)
         for kind in ("handoffs", "rotation"):
             folder = xdg / "cux" / kind
@@ -158,11 +213,29 @@ class MigrationTests(unittest.TestCase):
         handoff = xdg / "cux" / "handoffs" / object_id
         handoff.mkdir(mode=0o700)
         old = handoff / "HANDOFF.md"
+        receipt = handoff / "CREATION-RECEIPT.json"
         old.write_bytes(b"handoff")
+        receipt.write_bytes(b"receipt")
         old.chmod(0o600)
+        receipt.chmod(0o600)
         unit = f"handoffs/{object_id}"
-        migration.attest_unit(self.ctx, unit, self.legacy_evidence({"HANDOFF.md": old}))
-        self.assertEqual(migration.migrate_unit(self.ctx, unit), {"HANDOFF.md": b"handoff"})
+        migration.attest_unit(self.ctx, unit, self.legacy_evidence({
+            "HANDOFF.md": old, "CREATION-RECEIPT.json": receipt,
+        }))
+        self.assertEqual(migration.migrate_unit(self.ctx, unit), {
+            "HANDOFF.md": b"handoff", "CREATION-RECEIPT.json": b"receipt",
+            "DIRECTION-RECONCILIATION.json": None,
+        })
+        incomplete_id = str(uuid.uuid4())
+        self.owner("handoffs", incomplete_id)
+        incomplete = handoff.parent / incomplete_id
+        incomplete.mkdir(mode=0o700)
+        incomplete_handoff = incomplete / "HANDOFF.md"
+        incomplete_handoff.write_bytes(b"handoff")
+        incomplete_handoff.chmod(0o600)
+        with self.assertRaises(migration.MigrationError):
+            migration.attest_unit(self.ctx, f"handoffs/{incomplete_id}",
+                                  self.legacy_evidence({"HANDOFF.md": incomplete_handoff}))
         name = str(uuid.uuid4()) + ".json"
         old = xdg / "cux" / "rotation" / name
         old.write_bytes(b"rotation")
@@ -170,6 +243,94 @@ class MigrationTests(unittest.TestCase):
         unit = f"rotation/{self.ctx.host_id}/{name}"
         migration.attest_unit(self.ctx, unit, self.legacy_evidence({".": old}))
         self.assertEqual(migration.migrate_unit(self.ctx, unit), {".": b"rotation"})
+
+    @unittest.skipUnless(sys.platform == "linux", "native Linux legacy roots")
+    def test_finish_legacy_handoff_rejects_unlisted_intent_and_preserves_started_state(self):
+        unit, target_files = self.interrupt_legacy_handoff()
+        marker_before, raw_before = migration._read_marker(self.ctx, unit)
+        self.assertNotIn(migration._HANDOFF_INTENT, marker_before["target"])
+        members_before = migration._read_members(self.ctx, unit, marker_before["target"])
+        intent_path = project.project_artifact_path(
+            self.ctx, unit + "/" + migration._HANDOFF_INTENT
+        )
+        project.atomic_write_project_artifact(
+            self.ctx, unit + "/" + migration._HANDOFF_INTENT, b"unlisted intent",
+            expected_previous=None,
+        )
+
+        with self.assertRaises(migration.MigrationError):
+            migration.finish_handoff(self.ctx, unit)
+        marker_after, raw_after = migration._read_marker(self.ctx, unit)
+        self.assertEqual(marker_after, marker_before)
+        self.assertEqual(raw_after, raw_before)
+        self.assertEqual(marker_after["state"], "started")
+        self.assertEqual(migration._read_members(self.ctx, unit, marker_after["target"]), members_before)
+        self.assertEqual(members_before, target_files)
+        self.assertEqual(intent_path.read_bytes(), b"unlisted intent")
+        with self.assertRaises(migration.MigrationError):
+            migration.read_unit(self.ctx, unit)
+
+        intent_path.unlink()
+        original_existing_info = project._existing_info
+
+        def fail_intent_check(path):
+            if Path(path) == intent_path:
+                raise OSError("intent presence check failed")
+            return original_existing_info(path)
+
+        with patch.object(project, "_existing_info", side_effect=fail_intent_check):
+            with self.assertRaises(OSError):
+                migration.finish_handoff(self.ctx, unit)
+        marker_after, raw_after = migration._read_marker(self.ctx, unit)
+        self.assertEqual(marker_after, marker_before)
+        self.assertEqual(raw_after, raw_before)
+        self.assertEqual(migration._read_members(self.ctx, unit, marker_after["target"]), members_before)
+
+    @unittest.skipUnless(sys.platform == "linux", "native Linux legacy roots")
+    def test_finish_legacy_handoff_with_absent_intent_preserves_history_and_reads_complete_unit(self):
+        unit, target_files = self.interrupt_legacy_handoff(include_history=True)
+        marker_before, _ = migration._read_marker(self.ctx, unit)
+        self.assertNotIn(migration._HANDOFF_INTENT, marker_before["target"])
+        history_hash = marker_before["sources"]["previous.json"]["sha256"]
+
+        migration.finish_handoff(self.ctx, unit)
+
+        complete, _ = migration._read_marker(self.ctx, unit)
+        self.assertEqual(complete["state"], "complete")
+        self.assertEqual(complete["sources"], marker_before["sources"])
+        self.assertEqual(complete["hashes"]["previous.json"], history_hash)
+        self.assertNotIn(migration._HANDOFF_INTENT, complete["hashes"])
+        self.assertEqual(migration.read_unit(self.ctx, unit), target_files)
+
+    def test_new_handoff_attestation_requires_exact_canonical_triple(self):
+        handoff_id = self.ctx.thread_id
+        self.unit = f"handoffs/{handoff_id}"
+        self.owner("handoffs", handoff_id)
+        marker_path = project.project_artifact_path(self.ctx, migration._marker(self.unit))
+        evidence = {
+            "kind": "new", "evidence_ref": "isolated-test-generated-id",
+            "revision": "new-handoff", "members": {
+                "HANDOFF.md": None,
+                "CREATION-RECEIPT.json": None,
+            },
+        }
+
+        with self.assertRaises(migration.MigrationError):
+            migration.attest_unit(self.ctx, self.unit, evidence)
+        self.assertFalse(marker_path.exists())
+
+        evidence["members"]["DIRECTION-RECONCILIATION.json"] = None
+        evidence["members"]["extra.json"] = None
+        with self.assertRaises(migration.MigrationError):
+            migration.attest_unit(self.ctx, self.unit, evidence)
+        self.assertFalse(marker_path.exists())
+
+        evidence["members"].pop("extra.json")
+        migration.attest_unit(self.ctx, self.unit, evidence)
+        marker, _ = migration._read_marker(self.ctx, self.unit)
+        self.assertEqual(set(marker["sources"]), migration._HANDOFF_MEMBERS)
+        self.assertEqual(set(marker["sources"].values()), {None})
+        self.assertIsNone(migration.read_unit(self.ctx, self.unit, allow_new=True))
 
     def test_zone_binding_exact_file_and_credential_roots_are_not_migrated(self):
         old = Path(os.environ["CODEX_HOME"]) / "cux-zone-bindings" / "6162-main.json"

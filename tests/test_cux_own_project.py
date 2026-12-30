@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -267,7 +268,7 @@ class R2DeviceJournalTests(unittest.TestCase):
         self.project = PROJECT
         self.direction = "2" * 32
         self.enterContext(patch.dict(os.environ, CODEX_HOME=str(base / "codex"), CODEX_THREAD_ID=self.successor))
-        ctx = projects.begin_pair(base, self.project, self.source, self.successor, device=None)
+        ctx = projects.begin_pair(base, self.project, self.source, self.successor, device="device")
         self.root = ctx.project_root / ".cux" / projects.store._unit(self.source)
 
     def make_receipt(self, *, state="created", accepted=False, marker=""):
@@ -368,7 +369,8 @@ class R2DeviceJournalTests(unittest.TestCase):
         with self.assertRaises(core.handoff.HandoffError):
             self.load(r2=True)
 
-    def rotation_case(self, *, accepted=False):
+    def rotation_case(self, *, accepted=False, missing=(), damaged=(), attest_proofs=True,
+                      conditions=None):
         receipt = self.make_receipt(accepted=accepted, marker=str(uuid.uuid4()))
         wire = core.grant_flow.wire
         source_token, target_token = "4" * 32, "5" * 32
@@ -376,7 +378,8 @@ class R2DeviceJournalTests(unittest.TestCase):
         item = identity(previous=previous)
         restriction = dict(project_id=item.project_id, native_project_id=item.native_project_id,
                            device_id=item.device_id, approval_ref="approval", deny=["archive"],
-                           conditions={"limit": 1}, not_before=None, expires_at=None)
+                           conditions={"limit": 1} if conditions is None else conditions,
+                           not_before=None, expires_at=None)
         binding = dict(token_id=target_token, profile="author", scope=["records.read", "records.write"],
                        restrictions=restriction)
         assignment = {key: getattr(item, key) for key in wire._B}
@@ -406,25 +409,32 @@ class R2DeviceJournalTests(unittest.TestCase):
         source_raw = json.dumps(source_assignment).encode("utf-8")
         confirmed_raw = json.dumps(confirmed).encode("utf-8")
         self.persist(receipt)
-        journal_root = projects.attest_journal(self.source, receipt["operation_id"])
         proof = dict(device_id=source_assignment["device_id"], native_project_id=receipt["project_id"],
                      operation_id=receipt["operation_id"], source_sha256=core._document_hash(source_assignment),
                      source_thread_id=self.source, stage_digest=stage_digest,
                      stage_handoff_sha256=receipt["handoff_sha256"],
                      stage_sha256=hashlib.sha256(stage_raw).hexdigest(), successor_thread_id=self.successor)
-        for actor, role, event, record in (
-            (self.source, "source", "stage", proof),
-            (self.successor, "successor", "confirmed",
-             dict(proof, confirmed_sha256=core.grant_flow.Rotation._confirmed_digest(confirmed))),
-        ):
-            with patch.dict(os.environ, CODEX_THREAD_ID=actor):
-                context = core.LocalContext(journal_root, role, actor, receipt, item.created_epoch)
-                core._write_record(core.routine_store.grant_record_path(context, event), record)
+        if attest_proofs:
+            journal_root = projects.attest_journal(self.source, receipt["operation_id"])
+            for actor, role, event, record in (
+                (self.source, "source", "stage", proof),
+                (self.successor, "successor", "confirmed",
+                 dict(proof, confirmed_sha256=core.grant_flow.Rotation._confirmed_digest(confirmed))),
+            ):
+                with patch.dict(os.environ, CODEX_THREAD_ID=actor):
+                    context = core.LocalContext(journal_root, role, actor, receipt, item.created_epoch)
+                    core._write_record(core.routine_store.grant_record_path(context, event), record)
         expected_operation = receipt["operation_id"]
         expected_owner = self.successor
         records = {"T": stage_raw, "source": source_raw, "confirmed": confirmed_raw}
+        for name in missing:
+            records.pop(name, None)
+        for name in damaged:
+            records[name] = b"changed"
 
         class Journal:
+            saved_records = records
+
             def __init__(self, _core, owner, operation_id):
                 self.owner = owner
                 self.operation_id = operation_id
@@ -435,12 +445,17 @@ class R2DeviceJournalTests(unittest.TestCase):
                     return None
                 return records.get(name)
 
+            def _slot(self, name):
+                return SimpleNamespace(exists=lambda: name in records)
+
         slot_identity = SimpleNamespace(label="key:" + source_token, account=lambda _operation: "isolated-slot")
         slot = SimpleNamespace(_identity=slot_identity, _account="isolated-slot")
         return item, assignment, binding, slot, receipt["operation_id"], Journal
 
-    def check_rotation(self, *, accepted=False, bad_stage=False, bad_slot=False, wrong_identity=None):
-        item, assignment, binding, slot, operation, journal = self.rotation_case(accepted=accepted)
+    def check_rotation(self, *, accepted=False, bad_stage=False, bad_slot=False, wrong_identity=None,
+                       missing=(), damaged=()):
+        item, assignment, binding, slot, operation, journal = self.rotation_case(
+            accepted=accepted, missing=missing, damaged=damaged)
         if bad_stage:
             receipt = self.load(r2=True)[1]
             receipt["device_grant_rotation"]["stage_digest"] = "f" * 64
@@ -456,9 +471,114 @@ class R2DeviceJournalTests(unittest.TestCase):
         elif wrong_identity == "project":
             wrong = dict(item.__dict__, native_project_id="00000000-0000-0000-0000-000000000004")
             item = core.AssignmentIdentity(**wrong)
-        with patch.object(core.grant_flow, "DeviceJournal", journal):
+        with patch.object(core.grant_flow, "DeviceJournal", journal), \
+             patch.object(evidence, "_load_r2_device_journal_record",
+                          side_effect=lambda instance, name, **_: instance.load(name)):
             return evidence.check_r2_device_journal(item, assignment, binding, slot, secret, operation,
                                                     core=core, wire=core.grant_flow.wire)
+
+    def remove_predecessor_owner(self):
+        ctx = projects.binding.resolve_project_context()
+        body = projects.binding._read(ctx)
+        body["owners"].pop("tasks/routine-" + self.source, None)
+        relative = projects.binding._relative(ctx.host_id, ctx.thread_id)
+        project = projects.binding._project()
+        project.atomic_write_project_artifact(ctx, relative,
+                                              projects.binding._encode(projects.binding._seal(body)))
+        self.assertEqual(projects.binding._read(ctx), body)
+        return ctx
+
+    def absent_node_rotation(self, *, missing=("T", "source"), drop_owner=True, conditions=None):
+        item, assignment, binding, slot, operation, journal = self.rotation_case(
+            accepted=True, missing=missing, attest_proofs=False, conditions=conditions)
+        ctx = self.remove_predecessor_owner() if drop_owner else projects.binding.resolve_project_context()
+        project = projects.binding._project()
+        parent = project.project_artifact_path(ctx, "tasks/routine-" + self.source)
+        unit = core.routine_store.journal_unit(self.source, operation)
+        marker = project.project_artifact_path(ctx, projects.migration._marker(unit))
+        return item, assignment, binding, slot, operation, journal, ctx, parent, marker
+
+    @staticmethod
+    def r2_context(item, assignment, binding):
+        native = dict(grant_id=assignment["grant_id"], thread_id=item.thread_id,
+                      device_id=item.device_id, direction_id=item.direction_id,
+                      native_project_id=item.native_project_id, token_id=item.token_id,
+                      created_epoch=item.created_epoch, api_only=item.api_only,
+                      courier_continuity=item.courier_continuity, current=1, confirmed=1)
+        routing = {"host_id": item.device_id, "thread_id": item.thread_id, "ready": False,
+                   "api_only": True, "courier_continuity": item.courier_continuity}
+        scopes = sorted(set(binding["scope"]) - set(binding["restrictions"]["deny"]))
+        return {"project_id": item.project_id, "author_thread": item.thread_id,
+                "profile": item.profile, "routing": routing, "native_binding": native,
+                "scopes": scopes}
+
+    def r2_client(self, item, assignment, binding, slot, operation, *, project_status=200):
+        client = object.__new__(own.OwnProjectClient)
+        client._identity = item
+        client._direction = item.direction_id
+        client._r2_assignment = assignment
+        client._r2_binding = binding
+        client._r2_slot = slot
+        client._r2_secret = SECRET
+        client._r2_slot_kind = "device-grant"
+        client._r2_prior_kind = None
+        client._r2_assignment_operation = operation
+        client._r2_proof = None
+        client._transport = own._OwnTransport(item.project_id, SECRET)
+        response = Mock(status=project_status)
+        response.read.return_value = json.dumps(
+            self.r2_context(item, assignment, binding) if project_status == 200
+            else {"code": "readback-refused"}).encode("utf-8")
+        opener = MagicMock()
+        opener.open.return_value.__enter__ = Mock(return_value=response)
+        opener.open.return_value.__exit__ = Mock(return_value=False)
+        client._transport._opener = opener
+        return client, opener
+
+    def device_grant_opener(self, responses):
+        remaining = list(responses)
+        requests = []
+        opener = MagicMock()
+
+        def open_request(request, timeout=15):
+            requests.append(request)
+            status, data = remaining.pop(0)
+            response = Mock(status=status)
+            response.geturl.return_value = request.full_url
+            response.headers = {"Cache-Control": "no-store"}
+            response.read.return_value = json.dumps(data).encode("utf-8")
+            stream = MagicMock()
+            stream.__enter__.return_value = response
+            stream.__exit__.return_value = False
+            return stream
+
+        opener.open.side_effect = open_request
+        return opener, requests
+
+    def record_load_patch(self):
+        if sys.platform.startswith("linux"):
+            return nullcontext()
+        return patch.object(evidence, "_load_r2_device_journal_record",
+                            side_effect=lambda instance, name, **_: instance.load(name))
+
+    def me_response(self, item, assignment, binding):
+        wire = core.grant_flow.wire
+        owner = {key: assignment[key] for key in wire._B}
+        return dict(owner, grant_id=assignment["grant_id"], bindings=[binding],
+                    current=True, confirmed=True)
+
+    def assert_rejected_before_get(self, item, assignment, binding, slot, operation, journal):
+        client, opener = self.r2_client(item, assignment, binding, slot, operation)
+        device_opener, _ = self.device_grant_opener([])
+        wire = core.grant_flow.wire
+        with patch.object(evidence, "resolve_r2_assignment",
+                          return_value=(assignment, binding, SECRET)), \
+             patch.object(core.grant_flow, "DeviceJournal", journal), \
+             patch.object(wire, "build_opener", return_value=device_opener), self.record_load_patch():
+            with self.assertRaises(own.OwnProjectError):
+                client._verify()
+        device_opener.open.assert_not_called()
+        opener.open.assert_not_called()
 
     def test_check_r2_device_journal_accepts_post_accept_and_preserves_stage_slot_identity_checks(self):
         self.assertIsNone(self.check_rotation(accepted=True))
@@ -469,6 +589,209 @@ class R2DeviceJournalTests(unittest.TestCase):
                                ("project identity", {"accepted": True, "wrong_identity": "project"})):
             with self.subTest(case=label), self.assertRaises(core.RoutineError):
                 self.check_rotation(**options)
+
+    def test_check_r2_device_journal_uses_own_proofs_for_absent_rotation_records(self):
+        for missing in (("T",), ("source",), ("T", "source")):
+            with self.subTest(missing=missing):
+                if not sys.platform.startswith("linux"):
+                    self.assertIsNone(self.check_rotation(accepted=True, missing=missing))
+                    continue
+                item, assignment, binding, slot, operation, fixture = self.rotation_case(
+                    accepted=True, missing=missing)
+                wire = core.grant_flow.wire
+                owner = {key: assignment[key] for key in wire._B}
+                journal = core.grant_flow.DeviceJournal(core, owner, operation)
+                with patch.dict(os.environ, XDG_DATA_HOME=str(Path(self.temp.name) / "xdg")), \
+                     patch.object(core.grant_flow, "DeviceJournal", return_value=journal):
+                    for name, raw in fixture.saved_records.items():
+                        journal.save(name, raw)
+                    self.assertIsNone(evidence.check_r2_device_journal(
+                        item, assignment, binding, slot, SECRET, operation, core=core, wire=wire))
+
+    def test_check_r2_device_journal_does_not_treat_damaged_records_as_absent(self):
+        with self.assertRaises(core.RoutineError):
+            self.check_rotation(accepted=True, missing=("T",), damaged=("source",))
+
+    def test_check_r2_device_journal_requires_both_operation_proofs_for_absent_records(self):
+        for event in ("stage", "confirmed"):
+            item, assignment, binding, slot, operation, journal = self.rotation_case(
+                accepted=True, missing=("T", "source"))
+            original_read = core.project_storage.project.read_project_artifact
+
+            def read_project_artifact(context, relative, *, missing_event=event):
+                if relative.endswith(f"-grant-{missing_event}.json"):
+                    raise FileNotFoundError(relative)
+                return original_read(context, relative)
+
+            with self.subTest(event=event), \
+                 patch.object(core.grant_flow, "DeviceJournal", journal), \
+                 patch.object(evidence, "_load_r2_device_journal_record",
+                              side_effect=lambda instance, name, **_: instance.load(name)), \
+                 patch.object(core.project_storage.project, "read_project_artifact",
+                              side_effect=read_project_artifact), \
+                 self.assertRaises(core.RoutineError):
+                evidence.check_r2_device_journal(
+                    item, assignment, binding, slot, SECRET, operation,
+                    core=core, wire=core.grant_flow.wire)
+
+    @patch.object(core, "_ORIGIN", "https://example.invalid")
+    def test_confirmed_legacy_rotation_without_predecessor_node_uses_two_readbacks_without_mutation(self):
+        (item, assignment, binding, slot, operation, journal, ctx, parent,
+         marker) = self.absent_node_rotation(conditions={})
+        owner_key = "tasks/routine-" + self.source
+        body = projects.binding._read(ctx)
+        self.assertNotIn(owner_key, body["owners"])
+        self.assertFalse(parent.exists())
+        self.assertFalse(marker.exists())
+        binding_path = projects.binding._relative(ctx.host_id, ctx.thread_id)
+        binding_raw = projects.binding._project().read_project_artifact(ctx, binding_path)
+        binding_before = json.dumps(binding, sort_keys=True)
+        assignment_before = json.dumps(assignment, sort_keys=True)
+        records_before = dict(journal.saved_records)
+        slot_before = (slot._identity.label, slot._account, slot._identity.account(operation))
+        client, opener = self.r2_client(item, assignment, binding, slot, operation)
+        wire = core.grant_flow.wire
+        device_opener, grant_requests = self.device_grant_opener(
+            [(200, self.me_response(item, assignment, binding))])
+        with patch.object(evidence, "resolve_r2_assignment",
+                          return_value=(assignment, binding, SECRET)), \
+             patch.object(core.grant_flow, "DeviceJournal", journal), \
+             patch.object(wire, "build_opener", return_value=device_opener), self.record_load_patch():
+            client._verify()
+
+        self.assertEqual(len(grant_requests), 1)
+        self.assertEqual(grant_requests[0].get_method(), "GET")
+        self.assertEqual(urlsplit(grant_requests[0].full_url).path, "/api/project/device-grants/me")
+        self.assertIsNone(grant_requests[0].data)
+        self.assertEqual(opener.open.call_count, 1)
+        project_request = opener.open.call_args.args[0]
+        self.assertEqual(project_request.get_method(), "GET")
+        self.assertEqual(urlsplit(project_request.full_url).path, "/api/project")
+        self.assertIsNone(project_request.data)
+        self.assertEqual(projects.binding._project().read_project_artifact(ctx, binding_path), binding_raw)
+        self.assertEqual(json.dumps(binding, sort_keys=True), binding_before)
+        self.assertEqual(json.dumps(assignment, sort_keys=True), assignment_before)
+        self.assertEqual(journal.saved_records, records_before)
+        self.assertEqual((slot._identity.label, slot._account, slot._identity.account(operation)), slot_before)
+        self.assertFalse(parent.exists())
+        self.assertFalse(marker.exists())
+
+    @patch.object(core, "_ORIGIN", "https://example.invalid")
+    def test_absent_predecessor_node_does_not_cover_owner_node_marker_or_partial_pair(self):
+        (item, assignment, binding, slot, operation, journal, _ctx, _parent,
+         _marker_path) = self.absent_node_rotation(drop_owner=False)
+        self.assert_rejected_before_get(item, assignment, binding, slot, operation, journal)
+
+        (item, assignment, binding, slot, operation, journal, ctx, parent,
+         marker_path) = self.absent_node_rotation()
+        parent.mkdir(parents=True)
+        self.assert_rejected_before_get(item, assignment, binding, slot, operation, journal)
+        parent.rmdir()
+
+        (item, assignment, binding, slot, operation, journal, ctx, parent,
+         marker_path) = self.absent_node_rotation()
+        unit = core.routine_store.journal_unit(self.source, operation)
+        projects.migration._put_marker(ctx, unit, dict(
+            version=1, unit=unit, project_id=ctx.project_id, host_id=ctx.host_id,
+            device_id=ctx.device_id, thread_id=ctx.thread_id, kind="new",
+            evidence_ref="isolated-test", revision="isolated-test", sources={},
+            state="complete", hashes={}))
+        self.assertTrue(marker_path.exists())
+        self.assertFalse(parent.exists())
+        self.assert_rejected_before_get(item, assignment, binding, slot, operation, journal)
+
+        (item, assignment, binding, slot, operation, journal, _ctx, _parent,
+         _marker_path) = self.absent_node_rotation(missing=("T",))
+        self.assert_rejected_before_get(item, assignment, binding, slot, operation, journal)
+
+    @patch.object(core, "_ORIGIN", "https://example.invalid")
+    def test_absent_predecessor_node_rejects_bad_confirmation_and_slot_before_network(self):
+        (item, assignment, binding, slot, operation, journal, _ctx, _parent,
+         _marker) = self.absent_node_rotation(conditions={})
+        original = journal.saved_records["confirmed"]
+        journal.saved_records["confirmed"] = b"invalid confirmed record"
+        self.assert_rejected_before_get(item, assignment, binding, slot, operation, journal)
+        confirmed = json.loads(original)
+        confirmed["old_credential_revoked"] = 1
+        journal.saved_records["confirmed"] = json.dumps(confirmed).encode("utf-8")
+        self.assert_rejected_before_get(item, assignment, binding, slot, operation, journal)
+        journal.saved_records["confirmed"] = original
+
+        old_label = slot._identity.label
+        slot._identity.label = "key:" + "0" * 32
+        self.assert_rejected_before_get(item, assignment, binding, slot, operation, journal)
+        slot._identity.label = old_label
+
+        ctx = projects.binding.resolve_project_context()
+        binding_path = projects.binding._relative(ctx.host_id, ctx.thread_id)
+        projects.binding._project().atomic_write_project_artifact(ctx, binding_path, b"invalid binding")
+        self.assert_rejected_before_get(item, assignment, binding, slot, operation, journal)
+
+    @patch.object(core, "_ORIGIN", "https://example.invalid")
+    def test_confirmed_legacy_rotation_refuses_failed_server_readbacks(self):
+        (item, assignment, binding, slot, operation, journal, _ctx, _parent,
+         _marker) = self.absent_node_rotation(conditions={})
+        client, opener = self.r2_client(item, assignment, binding, slot, operation, project_status=503)
+        wire = core.grant_flow.wire
+        device_opener, requests = self.device_grant_opener(
+            [(503, {"code": "readback-refused"}),
+             (200, self.me_response(item, assignment, binding))])
+        with patch.object(evidence, "resolve_r2_assignment",
+                          return_value=(assignment, binding, SECRET)), \
+             patch.object(core.grant_flow, "DeviceJournal", journal), \
+             patch.object(wire, "build_opener", return_value=device_opener), self.record_load_patch():
+            with self.assertRaises(own.OwnProjectError):
+                client._verify()
+            opener.open.assert_not_called()
+            with self.assertRaises(own.OwnProjectError):
+                client._verify()
+
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(all(request.get_method() == "GET" for request in requests))
+        self.assertTrue(all(urlsplit(request.full_url).path == "/api/project/device-grants/me"
+                            for request in requests))
+        self.assertEqual(opener.open.call_count, 1)
+        self.assertEqual(urlsplit(opener.open.call_args.args[0].full_url).path, "/api/project")
+
+    @patch.object(core, "_ORIGIN", "https://example.invalid")
+    def test_confirmed_legacy_rotation_refuses_mismatched_http_200_readbacks(self):
+        (item, assignment, binding, slot, operation, journal, _ctx, _parent,
+         _marker) = self.absent_node_rotation(conditions={})
+        wire = core.grant_flow.wire
+        bad_me = self.me_response(item, assignment, binding)
+        bad_me["current"] = False
+        device_opener, device_requests = self.device_grant_opener([(200, bad_me)])
+        client, project_opener = self.r2_client(item, assignment, binding, slot, operation)
+        with patch.object(evidence, "resolve_r2_assignment",
+                          return_value=(assignment, binding, SECRET)), \
+             patch.object(core.grant_flow, "DeviceJournal", journal), \
+             patch.object(wire, "build_opener", return_value=device_opener), self.record_load_patch():
+            with self.assertRaises(own.OwnProjectError):
+                client._verify()
+        self.assertEqual(len(device_requests), 1)
+        self.assertEqual(device_requests[0].get_method(), "GET")
+        project_opener.open.assert_not_called()
+
+        good_me = self.me_response(item, assignment, binding)
+        device_opener, device_requests = self.device_grant_opener([(200, good_me)])
+        client, project_opener = self.r2_client(item, assignment, binding, slot, operation)
+        project_response = project_opener.open.return_value.__enter__.return_value
+        bad_project = self.r2_context(item, assignment, binding)
+        bad_project["scopes"] = ["records.admin"]
+        project_response.read.return_value = json.dumps(bad_project).encode("utf-8")
+        with patch.object(evidence, "resolve_r2_assignment",
+                          return_value=(assignment, binding, SECRET)), \
+             patch.object(core.grant_flow, "DeviceJournal", journal), \
+             patch.object(wire, "build_opener", return_value=device_opener), self.record_load_patch():
+            with self.assertRaises(own.OwnProjectError):
+                client._verify()
+
+        self.assertEqual(len(device_requests), 1)
+        self.assertEqual(device_requests[0].get_method(), "GET")
+        self.assertEqual(project_opener.open.call_count, 1)
+        project_request = project_opener.open.call_args.args[0]
+        self.assertEqual(project_request.get_method(), "GET")
+        self.assertEqual(urlsplit(project_request.full_url).path, "/api/project")
 
 
 if __name__ == "__main__":

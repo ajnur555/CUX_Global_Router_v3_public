@@ -11,21 +11,43 @@ KIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT / "cux-v3" / "tools"))
 import cux_artifacts_install as installer
 
-PREVIOUS_PATHS = (
-    "cux-v3/tools/cux_artifacts_binding_core.py",
-    "cux-v3/tools/cux_artifacts_binding.py",
-    "cux-v3/tools/cux_artifacts_project.py",
-    "cux-v3/tools/cux_artifacts_git_core.py",
-    "cux-v3/tools/cux_artifacts_install.py",
-    "cux-v3/tools/cux_artifacts_migration.py",
-    "cux-v3/tools/cux_routine_client_project_storage.py",
-)
+EXPECTED_TOOL_CHANGES = {
+    "CUX_PREVIOUS_KIT": {
+        "cux-v3/tools/cux_artifacts_install.py",
+        "cux-v3/tools/cux_artifacts_migration.py",
+        "cux-v3/tools/cux_artifacts_project.py",
+        "cux-v3/tools/cux_handoff_store.py",
+        "cux-v3/tools/cux_prompt_hook.py",
+        "cux-v3/tools/cux_routine_evidence.py",
+        "cux-v3/tools/cux_runner_request.py",
+        "cux-v3/tools/cux_runner_storage.py",
+    },
+    "CUX_PREVIOUS_3535_KIT": {
+        "cux-v3/tools/cux_artifacts_binding_core.py",
+        "cux-v3/tools/cux_artifacts_binding.py",
+        "cux-v3/tools/cux_artifacts_project.py",
+        "cux-v3/tools/cux_artifacts_git_core.py",
+        "cux-v3/tools/cux_artifacts_install.py",
+        "cux-v3/tools/cux_artifacts_migration.py",
+        "cux-v3/tools/cux_routine_client_project_storage.py",
+        "cux-v3/tools/cux_handoff_store.py",
+        "cux-v3/tools/cux_prompt_hook.py",
+        "cux-v3/tools/cux_routine_evidence.py",
+        "cux-v3/tools/cux_runner_request.py",
+        "cux-v3/tools/cux_runner_storage.py",
+    },
+}
 
 
 def manifest(root):
     data = json.loads((root / "manifest.json").read_bytes(),
                       object_pairs_hook=installer.binding._unique_pairs)
     return {entry["path"]: entry["sha256"] for entry in data["files"]}
+
+
+def changed_tools(before, after):
+    paths = {path for path in before.keys() | after.keys() if path.startswith("cux-v3/tools/")}
+    return {path for path in paths if before.get(path) != after.get(path)}
 
 
 @unittest.skipUnless(os.environ.get("CUX_PREVIOUS_KIT") and os.environ.get("CUX_PREVIOUS_3535_KIT"),
@@ -37,9 +59,11 @@ class PreviousKitTests(unittest.TestCase):
             with self.subTest(base=variable), tempfile.TemporaryDirectory() as tmp:
                 base = Path(os.environ[variable]).resolve(strict=True)
                 old_entries = manifest(base)
+                tool_changes = changed_tools(old_entries, candidate_entries)
+                self.assertEqual(tool_changes, EXPECTED_TOOL_CHANGES[variable])
                 home = Path(tmp).resolve()
                 changes, saved = [], {}
-                for relative in PREVIOUS_PATHS:
+                for relative in sorted(tool_changes):
                     with self.subTest(relative=relative):
                         old = installer.target(base, relative).read_bytes()
                         new = installer.target(KIT, relative).read_bytes()

@@ -1,5 +1,6 @@
 import os
 import json
+import hashlib
 import subprocess
 import sys
 import threading
@@ -124,7 +125,7 @@ class HandoffStoreTests(unittest.TestCase):
         self.assertEqual(second["receipt"], first["receipt"])
 
     def test_complete_unit_is_compared_and_written_as_one_revision(self):
-        source = str(uuid.uuid4())
+        source = self.ctx.thread_id
         self.owner("handoffs", source)
         unit = "handoffs/" + source
         migration.attest_unit(self.ctx, unit, {
@@ -134,7 +135,15 @@ class HandoffStoreTests(unittest.TestCase):
         self.assertIsNone(store.read_pair(source, allow_new=True))
         first = {store.HANDOFF: b"checkpoint", store.RECEIPT: b"receipt", store.INTENT: None}
         store.write_pair(source, first, expected=None)
+        original_read = project.read_project_artifact
+        def no_checkpoint(ctx, name, *args, **kwargs):
+            self.assertNotEqual(name, unit + "/" + store.HANDOFF)
+            return original_read(ctx, name, *args, **kwargs)
+        with patch.object(project, "read_project_artifact", side_effect=no_checkpoint):
+            self.assertEqual(migration.read_handoff_receipt(self.ctx, unit), b"receipt")
         self.assertEqual(store.read_pair(source), first)
+        with self.assertRaises(migration.MigrationError):
+            migration.write_unit(self.ctx, unit, dict(first, **{"history.txt": b"extra"}), expected=first)
         second = dict(first, **{store.RECEIPT: b"next", store.INTENT: b"completed"})
         store.write_pair(source, second, expected=first)
         self.assertEqual(store.read_pair(source), second)
@@ -196,11 +205,14 @@ class HandoffStoreTests(unittest.TestCase):
     def test_finish_handoff_refuses_missing_required_pair_member(self):
         source = self.ctx.thread_id
         files = {
-            store.HANDOFF: None,
+            store.HANDOFF: b"checkpoint",
             store.RECEIPT: b"receipt",
             store.INTENT: None,
         }
         unit = self._start_interrupted_handoff(source, files, blocked_name=store.RECEIPT)
+        marker, raw = migration._read_marker(self.ctx, unit)
+        marker["target"][store.HANDOFF] = None
+        migration._put_marker(self.ctx, unit, marker, expected_previous=raw)
         started, before = migration._read_marker(self.ctx, unit)
         self.assertEqual(started["state"], "started")
         proc = self._finish_handoff_in_process(unit)
@@ -234,7 +246,7 @@ class HandoffStoreTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "native Linux legacy roots")
     def test_legacy_pair_is_read_only_and_loss_does_not_restore_it(self):
-        source = str(uuid.uuid4())
+        source = self.ctx.thread_id
         self.owner("handoffs", source)
         xdg = self.base / "xdg"
         with patch.dict(os.environ, {"XDG_DATA_HOME": str(xdg)}):
@@ -260,3 +272,172 @@ class HandoffStoreTests(unittest.TestCase):
             (self.ctx.project_root / ".cux" / "handoffs" / source / store.HANDOFF).unlink()
             with self.assertRaises((FileNotFoundError, migration.MigrationError)):
                 store.read_pair(source)
+
+    @unittest.skipUnless(sys.platform == "linux", "native Linux legacy roots")
+    def test_legacy_omitted_intent_and_history_survive_pair_cas(self):
+        source = self.ctx.thread_id
+        self.owner("handoffs", source)
+        xdg = self.base / "xdg"
+        with patch.dict(os.environ, {"XDG_DATA_HOME": str(xdg)}):
+            old = xdg / "cux" / "handoffs" / source
+            old.mkdir(parents=True, mode=0o700)
+            for path in (xdg, xdg / "cux", old.parent, old):
+                path.chmod(0o700)
+            checkpoint = old / store.HANDOFF
+            receipt = old / store.RECEIPT
+            history = old / "prior-report.txt"
+            checkpoint.write_bytes(b"old checkpoint")
+            receipt.write_bytes(b"old receipt")
+            history.write_bytes(b"prior report")
+            for path in (checkpoint, receipt, history):
+                path.chmod(0o600)
+            unit = "handoffs/" + source
+            migration.attest_unit(self.ctx, unit, self.legacy_evidence({
+                store.HANDOFF: checkpoint, store.RECEIPT: receipt, "prior-report.txt": history,
+            }))
+            marker_before, marker_raw = migration._read_marker(self.ctx, unit)
+            (old / store.INTENT).write_bytes(b"unexpected")
+            with self.assertRaises(migration.MigrationError):
+                store.read_pair(source)
+            (old / store.INTENT).unlink()
+            prior = {store.HANDOFF: b"old checkpoint", store.RECEIPT: b"old receipt", store.INTENT: None}
+            self.assertEqual(store.read_pair(source), prior)
+            self.assertEqual(project.read_project_artifact(self.ctx, migration._marker(unit)), marker_raw)
+            self.assertNotIn(store.INTENT, marker_before["sources"])
+
+            migration.migrate_unit(self.ctx, unit)
+            marker, marker_raw = migration._read_marker(self.ctx, unit)
+            marker["hashes"].pop(store.INTENT)
+            migration._put_marker(self.ctx, unit, marker, expected_previous=marker_raw)
+            next_pair = {store.HANDOFF: b"new checkpoint", store.RECEIPT: b"new receipt",
+                         store.INTENT: b"direction"}
+            store.write_pair(source, next_pair, expected=prior)
+            self.assertEqual(store.read_pair(source), next_pair)
+            self.assertEqual(project.read_project_artifact(self.ctx, unit + "/prior-report.txt"), b"prior report")
+            self.assertEqual(migration.read_unit(self.ctx, unit)["prior-report.txt"], b"prior report")
+
+    @unittest.skipUnless(sys.platform == "linux", "native Linux legacy roots")
+    def test_successor_receipt_and_full_legacy_revision(self):
+        source, successor, release_id = self.ctx.thread_id, str(uuid.uuid4()), str(uuid.uuid4())
+        self.owner("handoffs", source)
+        xdg = self.base / "xdg"
+        with patch.dict(os.environ, {"XDG_DATA_HOME": str(xdg)}):
+            old = xdg / "cux" / "handoffs" / source
+            old.mkdir(parents=True, mode=0o700)
+            for path in (xdg, xdg / "cux", old.parent, old):
+                path.chmod(0o700)
+            digest = hashlib.sha256(b"checkpoint").hexdigest()
+            release = {"release_id": release_id, "source_thread_id": source,
+                       "successor_thread_id": successor, "project_id": self.ctx.project_id,
+                       "checkpoint_sha256": digest, "source_may_continue_work": False,
+                       "clean_checkpoint": True, "cleanup_confirmed": True,
+                       "active_subagents": 0, "pending_operations": []}
+            acceptance = {"successor_thread_id": successor, "project_id": self.ctx.project_id,
+                          "release_id": release_id, "handoff_sha256": digest,
+                          "handoff_hash_validated": True}
+            receipt = {"schema_version": 2, "state": "created", "source_thread_id": source,
+                       "successor_thread_id": successor, "project_id": self.ctx.project_id,
+                       "handoff_sha256": digest, "ownership_release": release,
+                       "successor_acceptance": acceptance}
+            paths = {}
+            for name, data in ((store.HANDOFF, b"checkpoint"),
+                               (store.RECEIPT, json.dumps(receipt).encode()),
+                               ("history.txt", b"history")):
+                path = old / name
+                path.write_bytes(data)
+                path.chmod(0o600)
+                paths[name] = path
+            unit = "handoffs/" + source
+            migration.attest_unit(self.ctx, unit, self.legacy_evidence(paths))
+            marker, raw = migration._read_marker(self.ctx, unit)
+            marker["thread_id"] = successor
+            migration._put_marker(self.ctx, unit, marker, expected_previous=raw)
+
+            original_read = project.read_project_artifact
+            def no_checkpoint(ctx, name, *args, **kwargs):
+                self.assertNotEqual(name, unit + "/" + store.HANDOFF)
+                return original_read(ctx, name, *args, **kwargs)
+            original_exact = migration._read_exact
+            def no_legacy_checkpoint(path, *args, **kwargs):
+                self.assertNotEqual(path.name, store.HANDOFF)
+                return original_exact(path, *args, **kwargs)
+            with patch.object(project, "read_project_artifact", side_effect=no_checkpoint), \
+                    patch.object(migration, "_read_exact", side_effect=no_legacy_checkpoint):
+                self.assertEqual(json.loads(migration.read_handoff_receipt(self.ctx, unit)), receipt)
+            changed = dict(receipt, ownership_release=None)
+            encoded = json.dumps(changed).encode()
+            paths[store.RECEIPT].write_bytes(encoded)
+            marker, raw = migration._read_marker(self.ctx, unit)
+            marker["sources"][store.RECEIPT]["sha256"] = hashlib.sha256(encoded).hexdigest()
+            migration._put_marker(self.ctx, unit, marker, expected_previous=raw)
+            with self.assertRaises(migration.MigrationError):
+                migration.read_handoff_receipt(self.ctx, unit)
+            paths[store.RECEIPT].write_bytes(json.dumps(receipt).encode())
+            marker, raw = migration._read_marker(self.ctx, unit)
+            marker["sources"][store.RECEIPT]["sha256"] = hashlib.sha256(json.dumps(receipt).encode()).hexdigest()
+            migration._put_marker(self.ctx, unit, marker, expected_previous=raw)
+            self.assertEqual(migration.read_unit(self.ctx, unit)["history.txt"], b"history")
+
+            # Migrate under the source marker, then check the installed revision independently.
+            marker, raw = migration._read_marker(self.ctx, unit)
+            marker["thread_id"] = source
+            migration._put_marker(self.ctx, unit, marker, expected_previous=raw)
+            migration.migrate_unit(self.ctx, unit)
+            marker, raw = migration._read_marker(self.ctx, unit)
+            marker["thread_id"] = successor
+            migration._put_marker(self.ctx, unit, marker, expected_previous=raw)
+            with patch.object(project, "read_project_artifact", side_effect=no_checkpoint):
+                self.assertEqual(json.loads(migration.read_handoff_receipt(self.ctx, unit)), receipt)
+            self.assertEqual(migration.read_unit(self.ctx, unit)["history.txt"], b"history")
+            for field, value in (("successor_thread_id", str(uuid.uuid4())),
+                                 ("handoff_hash_validated", False), ("release_id", str(uuid.uuid4())),
+                                 ("handoff_sha256", "0" * 64)):
+                changed = dict(receipt, successor_acceptance=dict(acceptance, **{field: value}))
+                encoded = json.dumps(changed).encode()
+                project.atomic_write_project_artifact(self.ctx, unit + "/" + store.RECEIPT, encoded)
+                marker, raw = migration._read_marker(self.ctx, unit)
+                marker["hashes"][store.RECEIPT] = hashlib.sha256(encoded).hexdigest()
+                migration._put_marker(self.ctx, unit, marker, expected_previous=raw)
+                with self.assertRaises(migration.MigrationError):
+                    migration.read_handoff_receipt(self.ctx, unit)
+            project.atomic_write_project_artifact(self.ctx, unit + "/" + store.RECEIPT, json.dumps(receipt).encode())
+            marker, raw = migration._read_marker(self.ctx, unit)
+            marker["hashes"][store.RECEIPT] = hashlib.sha256(json.dumps(receipt).encode()).hexdigest()
+            migration._put_marker(self.ctx, unit, marker, expected_previous=raw)
+            project.atomic_write_project_artifact(self.ctx, unit + "/history.txt", b"changed")
+            with self.assertRaises(migration.MigrationError):
+                migration.read_unit(self.ctx, unit)
+
+    @unittest.skipUnless(sys.platform == "linux", "native Linux legacy roots")
+    def test_finish_legacy_retains_history_and_rejects_loss_or_replacement(self):
+        source = self.ctx.thread_id
+        self.owner("handoffs", source)
+        xdg = self.base / "xdg"
+        with patch.dict(os.environ, {"XDG_DATA_HOME": str(xdg)}):
+            old = xdg / "cux" / "handoffs" / source
+            old.mkdir(parents=True, mode=0o700)
+            for path in (xdg, xdg / "cux", old.parent, old):
+                path.chmod(0o700)
+            paths = {}
+            for name in (store.HANDOFF, store.RECEIPT, "history.txt"):
+                path = old / name
+                path.write_bytes(name.encode())
+                path.chmod(0o600)
+                paths[name] = path
+            unit = "handoffs/" + source
+            migration.attest_unit(self.ctx, unit, self.legacy_evidence(paths))
+            migration.migrate_unit(self.ctx, unit)
+            marker, raw = migration._read_marker(self.ctx, unit)
+            target = dict(marker["hashes"])
+            marker.update(state="started", target=target)
+            migration._put_marker(self.ctx, unit, marker, expected_previous=raw)
+            history = project.project_artifact_path(self.ctx, unit + "/history.txt")
+            history.unlink()
+            with self.assertRaises((FileNotFoundError, migration.MigrationError)):
+                migration.finish_handoff(self.ctx, unit)
+            project.atomic_write_project_artifact(self.ctx, unit + "/history.txt", b"replacement")
+            with self.assertRaises(migration.MigrationError):
+                migration.finish_handoff(self.ctx, unit)
+            project.atomic_write_project_artifact(self.ctx, unit + "/history.txt", b"history.txt")
+            self.assertEqual(migration.finish_handoff(self.ctx, unit), target)
+            self.assertEqual(migration.read_unit(self.ctx, unit)["history.txt"], b"history.txt")

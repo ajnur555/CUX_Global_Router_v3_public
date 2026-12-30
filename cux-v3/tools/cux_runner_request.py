@@ -33,7 +33,7 @@ def _confirmed_request_limit(path):
         request_path = project.project_artifact_path(ctx, relative.as_posix())
         if request_path != candidate:
             raise RequestFileError("request-file is not the canonical project task path")
-        info = project._existing_info(project._io_path(request_path))
+        info = project._existing_info(request_path)
         if info is not None:
             return project._require_regular_file(request_path, info).st_size, False, ctx
 

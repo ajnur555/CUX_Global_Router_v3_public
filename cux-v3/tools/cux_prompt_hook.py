@@ -245,11 +245,17 @@ def _read_stage(source_id: str) -> dict:
         import cux_artifacts_project as project
         import cux_artifacts_migration as migration
         import cux_handoff_store as store
-        handoff = _trusted_module("cux_handoff")
         ctx = project.resolve_project_context(session_id=source_id)
+        unit = store._unit(source_id)
+        unit_path = project.project_artifact_path(ctx, unit)
+        marker_path = project.project_artifact_path(ctx, migration._marker(unit))
+        if (project._existing_info(unit_path) is None
+                and project._existing_info(marker_path) is None):
+            return {"stage": "not_recorded", "stage_reason": "no_receipt", "stage_attempt": None}
         pair = store.read_pair(source_id, allow_new=True, ctx=ctx)
         if pair is None:
             return {"stage": "not_recorded", "stage_reason": "no_receipt", "stage_attempt": None}
+        handoff = _trusted_module("cux_handoff")
         if migration.read_handoff_receipt(ctx, store._unit(source_id)) != pair[store.RECEIPT]:
             raise ValueError("handoff receipt revision changed")
         receipt = json.loads(pair[store.RECEIPT].decode("utf-8"), object_pairs_hook=migration._pairs)

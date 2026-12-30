@@ -236,7 +236,6 @@ class ProjectSignalsTests(unittest.TestCase):
         self.assertTrue(self.inspect()["rotation_required"])
 
     def test_hook_stage_requires_attested_owned_unit(self):
-        self.assertEqual(hook._read_stage(self.sid)["stage"], "unknown")
         binding.assign_owner({"object": "handoffs/" + self.sid, "host_id": self.ctx.host_id,
                               "exclusive": True, "basis": "test owner", "evidence_ref": "test:owner"})
         migration.attest_unit(self.ctx, "handoffs/" + self.sid,
@@ -259,6 +258,43 @@ class ProjectSignalsTests(unittest.TestCase):
         self.assertEqual(hook._read_stage(self.sid)["stage"], "prepared_no_create")
         bad = dict(files, **{"DIRECTION-RECONCILIATION.json": b'{"state":"started"}'})
         migration.write_unit(self.ctx, "handoffs/" + self.sid, bad, expected=files)
+        self.assertEqual(hook._read_stage(self.sid)["stage"], "unknown")
+
+    def test_hook_stage_reports_no_receipt_when_both_objects_are_absent(self):
+        self.assertEqual(hook._read_stage(self.sid), {
+            "stage": "not_recorded", "stage_reason": "no_receipt", "stage_attempt": None,
+        })
+
+    def test_hook_stage_does_not_treat_unowned_unit_directory_as_new(self):
+        unit_path = project.project_artifact_path(self.ctx, "handoffs/" + self.sid)
+        unit_path.mkdir(parents=True)
+        self.assertEqual(hook._read_stage(self.sid)["stage"], "unknown")
+        (unit_path / "HANDOFF.md").write_bytes(b"partial unit")
+        self.assertEqual(hook._read_stage(self.sid)["stage"], "unknown")
+
+    def test_hook_stage_requires_marker_for_owned_empty_or_nonempty_unit(self):
+        binding.assign_owner({"object": "handoffs/" + self.sid, "host_id": self.ctx.host_id,
+                              "exclusive": True, "basis": "test owner", "evidence_ref": "test:owner"})
+        unit_path = project.project_artifact_path(self.ctx, "handoffs/" + self.sid)
+        unit_path.mkdir(parents=True)
+        self.assertEqual(hook._read_stage(self.sid)["stage"], "unknown")
+        (unit_path / "HANDOFF.md").write_bytes(b"partial unit")
+        self.assertEqual(hook._read_stage(self.sid)["stage"], "unknown")
+
+    def test_hook_stage_rejects_foreign_and_damaged_markers(self):
+        binding.assign_owner({"object": "handoffs/" + self.sid, "host_id": self.ctx.host_id,
+                              "exclusive": True, "basis": "test owner", "evidence_ref": "test:owner"})
+        migration.attest_unit(self.ctx, "handoffs/" + self.sid,
+                              {"kind": "new", "evidence_ref": "test:no-handoff", "revision": "new",
+                               "members": {"HANDOFF.md": None, "CREATION-RECEIPT.json": None,
+                                           "DIRECTION-RECONCILIATION.json": None}})
+        marker_path = project.project_artifact_path(self.ctx, migration._marker("handoffs/" + self.sid))
+        marker, _ = migration._read_marker(self.ctx, "handoffs/" + self.sid)
+        marker["host_id"] = "foreign-host"
+        foreign = {"body": marker, "sha256": migration._digest(migration._json(marker))}
+        marker_path.write_bytes(migration._json(foreign))
+        self.assertEqual(hook._read_stage(self.sid)["stage"], "unknown")
+        marker_path.write_bytes(b"{")
         self.assertEqual(hook._read_stage(self.sid)["stage"], "unknown")
 
     def test_telemetry_is_scoped_and_fails_open_when_binding_is_missing(self):

@@ -45,7 +45,7 @@ def _checked_task_path(ctx, value, field):
         raise RunnerStorageError(f"{field} is not the canonical project artifact path")
     if field == "cache_file" and len(parts) < 3:
         raise RunnerStorageError("cache_file must name a file below the confirmed task root")
-    info = project._existing_info(project._io_path(checked))
+    info = project._existing_info(checked)
     if info is not None:
         if field == "log_root" and not stat.S_ISDIR(info.st_mode):
             raise RunnerStorageError("log_root is not a directory")
@@ -80,7 +80,7 @@ def validate_runner_storage_paths(
             raise RunnerStorageError("log_root task does not match the confirmed packet task")
         task_relative = f"tasks/{task_id}"
         task_root = project.project_artifact_path(ctx, task_relative)
-        task_info = project._existing_info(project._io_path(task_root))
+        task_info = project._existing_info(task_root)
         if task_info is None or not stat.S_ISDIR(task_info.st_mode):
             raise RunnerStorageError("confirmed task root is unavailable; refusing to create task context")
         if binding.shared_owner_for(ctx, task_relative) != ctx.host_id:
@@ -178,7 +178,7 @@ def _revalidate_owner(storage: RunnerStorage) -> None:
     if binding.shared_owner_for(storage.ctx, task_relative) != storage.ctx.host_id:
         raise RunnerStorageError("confirmed task owner is unavailable on this host")
     task_root = project.project_artifact_path(storage.ctx, task_relative)
-    info = project._existing_info(project._io_path(task_root))
+    info = project._existing_info(task_root)
     if info is None or not stat.S_ISDIR(info.st_mode):
         raise RunnerStorageError("confirmed task root is unavailable; refusing to create task context")
 

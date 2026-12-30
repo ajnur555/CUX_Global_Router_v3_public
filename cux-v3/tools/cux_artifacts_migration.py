@@ -65,6 +65,8 @@ _HANDOFF_MEMBERS = frozenset({
     "CREATION-RECEIPT.json",
     "DIRECTION-RECONCILIATION.json",
 })
+_HANDOFF_REQUIRED = frozenset({"HANDOFF.md", "CREATION-RECEIPT.json"})
+_HANDOFF_INTENT = "DIRECTION-RECONCILIATION.json"
 
 
 def _digest(data):
@@ -221,11 +223,66 @@ def _read_exact(path, *, aliases=None, name=None):
 
 
 def _legacy(ctx, marker):
-    unit, sources = marker["unit"], marker["sources"]
+    unit, sources = marker["unit"], _legacy_handoff_sources(marker["unit"], marker["sources"])
     roots = _validate_legacy_sources(unit, sources)
     kind = _legacy_parts(unit, sources)[0]
     platform_kind = kind if sys.platform in {"linux", "darwin"} and kind != "zone-bindings" else None
     return _read_legacy_roots(roots, sources, platform_kind=platform_kind)
+
+
+def _legacy_handoff_sources(unit, sources):
+    """Project an omitted legacy direction key as absence without changing its marker."""
+    parts = project._relative_parts(unit)
+    if len(parts) != 2 or parts[0] != "handoffs":
+        return sources
+    if not isinstance(sources, dict) or not _HANDOFF_REQUIRED <= set(sources):
+        raise MigrationError("legacy handoff pair sources are required")
+    effective = dict(sources)
+    effective.setdefault(_HANDOFF_INTENT, None)
+    for name, source in effective.items():
+        _member(unit, name)
+        if name == _HANDOFF_INTENT and source is None:
+            continue
+        if (not isinstance(source, dict) or set(source) != {"sha256", "paths"}
+                or not isinstance(source.get("sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", source["sha256"])
+                or not isinstance(source.get("paths"), list) or not source["paths"]
+                or any(not isinstance(path, str) or not Path(path).is_absolute() or ".." in Path(path).parts
+                       for path in source["paths"])):
+            raise MigrationError("legacy handoff source evidence is incomplete")
+    return effective
+
+
+def _validate_handoff_composition(unit, marker, files):
+    """Keep the working triple and every attested historical member in one revision."""
+    parts = project._relative_parts(unit)
+    if len(parts) != 2 or parts[0] != "handoffs":
+        return
+    sources = marker.get("sources")
+    if marker.get("kind") == "new":
+        if (not isinstance(sources, dict) or set(sources) != _HANDOFF_MEMBERS
+                or any(source is not None for source in sources.values())
+                or set(files) != _HANDOFF_MEMBERS):
+            raise MigrationError("new handoff composition must be the canonical triple")
+    elif marker.get("kind") == "legacy":
+        effective = _legacy_handoff_sources(unit, sources)
+        source_names = set(sources)
+        names = set(files)
+        if (not _HANDOFF_REQUIRED <= names or not source_names <= names
+                or not names <= source_names | {_HANDOFF_INTENT}):
+            raise MigrationError("legacy handoff composition lost or added a historical member")
+        for name in set(effective) - _HANDOFF_MEMBERS:
+            source = effective[name]
+            data = files.get(name)
+            if not isinstance(data, bytes) or _digest(data) != source["sha256"]:
+                raise MigrationError("legacy handoff history revision differs")
+    else:
+        raise MigrationError("handoff unit kind is invalid")
+    if (not isinstance(files.get("HANDOFF.md"), bytes)
+            or not isinstance(files.get("CREATION-RECEIPT.json"), bytes)
+            or (files.get(_HANDOFF_INTENT) is not None
+                and not isinstance(files.get(_HANDOFF_INTENT), bytes))):
+        raise MigrationError("handoff pair and optional intent have invalid members")
 
 
 def _read_legacy_roots(roots, sources, *, platform_kind):
@@ -405,6 +462,8 @@ def attest_unit(ctx, unit, evidence):
     members = evidence["members"]
     if not isinstance(members, dict) or not members:
         raise MigrationError("exact unit members required")
+    if kind == "new" and unit.startswith("handoffs/") and set(members) != _HANDOFF_MEMBERS:
+        raise MigrationError("new handoff composition must be the canonical triple")
     for name, source in members.items():
         _member(unit, name)
         if kind == "new":
@@ -416,7 +475,7 @@ def attest_unit(ctx, unit, evidence):
               or any(not isinstance(p, str) or not Path(p).is_absolute() or ".." in Path(p).parts for p in source["paths"])):
             raise MigrationError("exact legacy locations and revision hashes required")
     if kind == "legacy":
-        _validate_legacy_sources(unit, members)
+        _validate_legacy_sources(unit, _legacy_handoff_sources(unit, members))
     marker = {"version": 1, "unit": unit, "project_id": ctx.project_id, "host_id": ctx.host_id,
               "device_id": ctx.device_id, "thread_id": ctx.thread_id, "kind": kind,
               "evidence_ref": evidence["evidence_ref"], "revision": evidence["revision"],
@@ -440,9 +499,21 @@ def attest_unit(ctx, unit, evidence):
 
 def _read_unit_contents(ctx, unit, *, allow_new=False, single_file=False):
     marker, raw = _read_marker(ctx, unit)
+    if unit.startswith("handoffs/"):
+        parts = project._relative_parts(unit)
+        if len(parts) != 2:
+            raise MigrationError("handoff unit must use a source UUID")
+        marker_thread = marker.get("thread_id")
+        if marker_thread != parts[1]:
+            read_handoff_receipt(ctx, unit)
     if single_file and (not isinstance(marker.get("sources"), dict) or set(marker["sources"]) != {"."}):
         raise MigrationError("zone binding must be a single-file unit")
     if marker["state"] == "authorized" and marker["kind"] == "new" and allow_new:
+        if unit.startswith("handoffs/") and (
+                not isinstance(marker.get("sources"), dict)
+                or set(marker["sources"]) != _HANDOFF_MEMBERS
+                or any(source is not None for source in marker["sources"].values())):
+            raise MigrationError("new handoff composition must be the canonical triple")
         for name in marker["sources"]:
             try:
                 project.read_project_artifact(ctx, _member(unit, name))
@@ -453,13 +524,14 @@ def _read_unit_contents(ctx, unit, *, allow_new=False, single_file=False):
             raise MigrationError("unit changed during new-unit read")
         return None
     if marker["state"] == "authorized" and marker["kind"] == "legacy":
-        for name in marker["sources"]:
+        files = _legacy(ctx, marker)
+        _validate_handoff_composition(unit, marker, files)
+        for name in files:
             try:
                 project.read_project_artifact(ctx, _member(unit, name))
             except FileNotFoundError:
                 continue
             raise MigrationError("unmarked destination member already exists")
-        files = _legacy(ctx, marker)
         # A concurrent start must never return the older state.
         if project.read_project_artifact(ctx, _marker(unit)) != raw:
             raise MigrationError("unit changed during legacy read")
@@ -472,8 +544,14 @@ def _read_unit_contents(ctx, unit, *, allow_new=False, single_file=False):
     if not isinstance(hashes, dict) or not hashes:
         raise MigrationError("unit composition missing")
     files = _read_members(ctx, unit, hashes)
+    _validate_handoff_composition(unit, marker, files)
     if _hashes(files) != hashes or project.read_project_artifact(ctx, _marker(unit)) != raw:
         raise MigrationError("unit revision or composition changed")
+    if (unit.startswith("handoffs/") and marker.get("kind") == "legacy"
+            and _HANDOFF_INTENT not in hashes):
+        intent_path = project.project_artifact_path(ctx, _member(unit, _HANDOFF_INTENT))
+        if project._existing_info(intent_path) is not None:
+            raise MigrationError("unlisted handoff intent member is present")
     if single_file and (set(files) != {"."} or not isinstance(files["."], bytes)):
         raise MigrationError("zone binding must be a single-file unit")
     return files
@@ -493,33 +571,27 @@ def read_handoff_receipt(ctx, unit):
         raise MigrationError("handoff unit must use a canonical UUID")
     _unit(ctx, unit)
     marker, raw = _read_marker(ctx, unit)
-    if marker.get("thread_id") != parts[1]:
-        raise MigrationError("handoff marker source identity differs from its unit")
-    names = {"HANDOFF.md", "CREATION-RECEIPT.json", "DIRECTION-RECONCILIATION.json"}
+    marker_thread = marker.get("thread_id")
+    if marker_thread != parts[1]:
+        try:
+            if not isinstance(marker_thread, str) or str(uuid.UUID(marker_thread)) != marker_thread:
+                raise ValueError
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise MigrationError("handoff marker owner is not a canonical thread UUID") from exc
+    names = _HANDOFF_MEMBERS
     sources = marker.get("sources")
     kind, state = marker.get("kind"), marker.get("state")
+    source_names = None
     if kind == "legacy" and state in {"authorized", "complete"}:
-        if not isinstance(sources, dict) or set(sources) != names:
-            raise MigrationError("legacy handoff composition differs from the exact unit")
-        source_hashes = {}
-        for name in names:
-            source = sources[name]
-            if source is None and name == "DIRECTION-RECONCILIATION.json":
-                source_hashes[name] = None
-                continue
-            if (not isinstance(source, dict) or set(source) != {"sha256", "paths"}
-                    or not isinstance(source["sha256"], str)
-                    or not re.fullmatch(r"[0-9a-f]{64}", source["sha256"])
-                    or not isinstance(source["paths"], list) or not source["paths"]
-                    or any(not isinstance(path, str) or not Path(path).is_absolute() or ".." in Path(path).parts
-                           for path in source["paths"])):
-                raise MigrationError("handoff legacy source evidence is incomplete")
-            source_hashes[name] = source["sha256"]
+        sources = _legacy_handoff_sources(unit, sources)
+        source_names = set(marker["sources"])
     elif kind == "new" and state == "complete":
         if not isinstance(sources, dict) or set(sources) != names or any(
                 source is not None for source in sources.values()):
             raise MigrationError("new handoff source declaration is invalid")
     else:
+        if marker_thread != parts[1]:
+            raise MigrationError("handoff marker source identity differs from its unit")
         raise MigrationError("handoff transition is not an authorized legacy or complete unit")
 
     def file_stamp(info):
@@ -540,8 +612,8 @@ def read_handoff_receipt(ctx, unit):
         project._require_current_owner(path, info)
         return file_stamp(info)
 
-    def destination_absent():
-        for name in names:
+    def destination_absent(member_names):
+        for name in member_names:
             path = project.project_artifact_path(ctx, _member(unit, name))
             if project._existing_info(path) is not None:
                 raise MigrationError("authorized legacy handoff already has destination members")
@@ -550,13 +622,17 @@ def read_handoff_receipt(ctx, unit):
         if marker.get("hashes") != {} or "target" in marker:
             raise MigrationError("authorized legacy handoff has an unexpected transition")
         roots = _validate_legacy_sources(unit, sources)
+        source_hashes = {
+            name: None if source is None else source["sha256"]
+            for name, source in sources.items()
+        }
         before = []
         complete_roots = []
         for root in roots:
             row = {}
             missing = False
             present = 0
-            for name in names:
+            for name in sources:
                 path = root / Path(*project._relative_parts(name))
                 stamp = legacy_stamp(path)
                 row[name] = stamp
@@ -574,7 +650,7 @@ def read_handoff_receipt(ctx, unit):
                 complete_roots.append(root)
         if not complete_roots:
             raise MigrationError("legacy handoff is absent")
-        destination_absent()
+        destination_absent(set(sources) | set(names))
 
         receipt_name = "CREATION-RECEIPT.json"
         receipt = None
@@ -591,27 +667,45 @@ def read_handoff_receipt(ctx, unit):
             raise MigrationError("legacy creation receipt is absent")
 
         for root, previous in zip(roots, before):
-            after = {name: legacy_stamp(root / Path(*project._relative_parts(name))) for name in names}
+            after = {name: legacy_stamp(root / Path(*project._relative_parts(name))) for name in sources}
             if after != previous:
                 raise MigrationError("legacy handoff composition changed during receipt read")
-        destination_absent()
+        destination_absent(set(sources) | set(names))
         if project.read_project_artifact(ctx, _marker(unit)) != raw:
             raise MigrationError("handoff unit changed during legacy receipt read")
         _unit(ctx, unit)
+        if marker_thread != parts[1]:
+            _validate_handoff_successor_receipt(
+                receipt, parts[1], marker_thread, ctx, source_hashes["HANDOFF.md"]
+            )
         return receipt
 
     hashes = marker.get("hashes")
-    if not isinstance(hashes, dict) or set(hashes) != names or "target" in marker:
+    if not isinstance(hashes, dict) or "target" in marker:
         raise MigrationError("complete handoff composition is invalid")
+    if kind == "new":
+        if set(hashes) != names:
+            raise MigrationError("complete new handoff composition differs")
+    else:
+        if (not isinstance(sources, dict) or not _HANDOFF_REQUIRED <= set(sources)
+                or not source_names <= set(hashes)
+                or not set(hashes) <= source_names | {_HANDOFF_INTENT}):
+            raise MigrationError("complete legacy handoff composition differs")
+    if not _HANDOFF_REQUIRED <= set(hashes):
+        raise MigrationError("complete handoff pair is incomplete")
     for name, value in hashes.items():
-        if value is None and name == "DIRECTION-RECONCILIATION.json":
-            if kind == "legacy" and sources[name] is not None:
+        if value is None and name == _HANDOFF_INTENT:
+            if kind == "legacy" and _HANDOFF_INTENT in sources and sources[_HANDOFF_INTENT] is not None:
                 raise MigrationError("complete legacy intent absence differs from its source")
             continue
         if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
             raise MigrationError("complete handoff member revision is invalid")
 
-    paths = {name: project.project_artifact_path(ctx, _member(unit, name)) for name in names}
+    paths = {name: project.project_artifact_path(ctx, _member(unit, name)) for name in hashes}
+    if kind == "legacy" and _HANDOFF_INTENT not in hashes:
+        intent_path = project.project_artifact_path(ctx, _member(unit, _HANDOFF_INTENT))
+        if project._existing_info(intent_path) is not None:
+            raise MigrationError("unlisted handoff intent member is present")
     before = {}
     for name, path in paths.items():
         if hashes[name] is None:
@@ -641,7 +735,61 @@ def read_handoff_receipt(ctx, unit):
     if project.read_project_artifact(ctx, _marker(unit)) != raw:
         raise MigrationError("handoff unit changed during receipt read")
     _unit(ctx, unit)
+    if marker_thread != parts[1]:
+        _validate_handoff_successor_receipt(
+            receipt, parts[1], marker_thread, ctx, hashes["HANDOFF.md"]
+        )
     return receipt
+
+
+def _validate_handoff_successor_receipt(raw, source_id, successor_id, ctx, expected_handoff_hash):
+    """Require linked durable release and checked acceptance before successor reads."""
+    try:
+        receipt = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs)
+    except (AttributeError, UnicodeError, ValueError, TypeError) as exc:
+        raise MigrationError("successor handoff receipt is unreadable") from exc
+    if isinstance(receipt, dict) and receipt.get("successor_thread_id") != successor_id:
+        raise MigrationError("handoff marker source identity differs from its unit")
+    if (not isinstance(receipt, dict) or receipt.get("schema_version") != 2
+            or receipt.get("state") not in {"created", "archived", "navigated"}
+            or receipt.get("source_thread_id") != source_id
+            or receipt.get("project_id") != ctx.project_id
+            or receipt.get("successor_thread_id") != successor_id):
+        raise MigrationError("successor handoff receipt identity or state differs")
+    try:
+        if str(uuid.UUID(successor_id)) != successor_id:
+            raise ValueError
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise MigrationError("successor handoff thread UUID is not canonical") from exc
+    handoff_hash = receipt.get("handoff_sha256")
+    release = receipt.get("ownership_release")
+    acceptance = receipt.get("successor_acceptance")
+    if (not isinstance(handoff_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", handoff_hash)
+            or handoff_hash != expected_handoff_hash
+            or not isinstance(release, dict) or not isinstance(acceptance, dict)):
+        raise MigrationError("successor handoff receipt hash, release or acceptance differs")
+    release_id = release.get("release_id")
+    try:
+        if not isinstance(release_id, str) or str(uuid.UUID(release_id)) != release_id:
+            raise ValueError
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise MigrationError("successor handoff release ID is not canonical") from exc
+    if (release.get("source_thread_id") != source_id
+            or release.get("successor_thread_id") != successor_id
+            or release.get("project_id") != ctx.project_id
+            or release.get("checkpoint_sha256") != handoff_hash
+            or release.get("source_may_continue_work") is not False
+            or release.get("clean_checkpoint") is not True
+            or release.get("cleanup_confirmed") is not True
+            or release.get("active_subagents") != 0
+            or release.get("pending_operations") != []):
+        raise MigrationError("successor handoff ownership release is not durable")
+    if (acceptance.get("successor_thread_id") != successor_id
+            or acceptance.get("project_id") != ctx.project_id
+            or acceptance.get("release_id") != release_id
+            or acceptance.get("handoff_sha256") != handoff_hash
+            or acceptance.get("handoff_hash_validated") is not True):
+        raise MigrationError("successor handoff acceptance does not match the release")
 
 
 def read_zone_binding(event):
@@ -685,6 +833,7 @@ def read_zone_binding(event):
 
 def _commit(ctx, unit, marker, files, *, expected_members, expected_marker):
     hashes = _hashes(files)
+    _validate_handoff_composition(unit, marker, files)
     if set(expected_members) != set(files):
         raise MigrationError("expected unit composition differs")
     for name in hashes:
@@ -762,11 +911,22 @@ def write_unit(ctx, unit, files, *, expected=None):
             current = read_unit(ctx, unit)
             if expected is None or expected != current:
                 raise MigrationError("expected unit revision changed")
-            if set(files) != set(marker["hashes"]):
-                raise MigrationError("changing the unit composition needs a separate transition")
+            expected_members = current
+            if set(files) != set(current):
+                may_add_intent = (
+                    unit.startswith("handoffs/") and marker.get("kind") == "legacy"
+                    and _HANDOFF_INTENT not in current
+                    and set(files) == set(current) | {_HANDOFF_INTENT}
+                )
+                if not may_add_intent:
+                    raise MigrationError("changing the unit composition needs a separate transition")
+                expected_members = dict(current, **{_HANDOFF_INTENT: None})
             if any(current[name] is not None and files[name] is None for name in current):
                 raise MigrationError("existing unit members cannot be silently removed")
-            expected_members = current
+            if unit.startswith("handoffs/") and marker.get("kind") == "legacy":
+                historical = set(current) - _HANDOFF_MEMBERS
+                if any(files[name] != current[name] for name in historical):
+                    raise MigrationError("legacy handoff history cannot be changed")
         else:
             raise MigrationError("unit transition is incomplete or legacy not migrated")
         _commit(
@@ -789,20 +949,25 @@ def _finish_unit_locked(
     if expected_members is not None:
         sources = marker.get("sources")
         if (marker.get("thread_id") != expected_thread_id
-                or not isinstance(sources, dict) or set(sources) != expected_members
-                or set(target) != expected_members):
+                or not isinstance(sources, dict)
+                or not _HANDOFF_REQUIRED <= set(target)):
             raise MigrationError("interrupted handoff identity or composition differs")
-        required = {"HANDOFF.md", "CREATION-RECEIPT.json"}
-        if any(not isinstance(target[name], str)
-               or not re.fullmatch(r"[0-9a-f]{64}", target[name]) for name in required):
-            raise MigrationError("interrupted handoff pair must be present")
-        intent_hash = target["DIRECTION-RECONCILIATION.json"]
-        if intent_hash is not None and (not isinstance(intent_hash, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", intent_hash)):
-            raise MigrationError("interrupted handoff intent is invalid")
+        previous = marker.get("hashes")
+        if not isinstance(previous, dict) or not set(previous) <= set(target):
+            raise MigrationError("interrupted handoff target lost a prior member")
+        if any(target[name] != digest for name, digest in previous.items()
+               if name not in _HANDOFF_MEMBERS):
+            raise MigrationError("interrupted handoff history revision changed")
     actual = _read_members(ctx, unit, target)
     if _hashes(actual) != target:
         raise MigrationError("interrupted unit is incomplete or differs")
+    if (unit.startswith("handoffs/") and marker.get("kind") == "legacy"
+            and _HANDOFF_INTENT not in target):
+        intent_path = project.project_artifact_path(ctx, _member(unit, _HANDOFF_INTENT))
+        if project._existing_info(intent_path) is not None:
+            raise MigrationError("unlisted handoff intent member is present")
+    if expected_members is not None:
+        _validate_handoff_composition(unit, marker, actual)
     marker.update(state="complete", hashes=target)
     marker.pop("target")
     _put_marker(ctx, unit, marker,

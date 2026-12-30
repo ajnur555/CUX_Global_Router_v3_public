@@ -51,6 +51,8 @@ def _io_path(path: Path) -> Path:
     if os.name != "nt":
         return path
     value = os.fspath(path)
+    if isinstance(value, str) and value.startswith(_WINDOWS_EXTENDED_PREFIX):
+        value = value[len(_WINDOWS_EXTENDED_PREFIX):]
     if (not isinstance(value, str) or value.startswith("\\\\")
             or not _WINDOWS_DRIVE_ABSOLUTE.match(value)):
         raise ProjectArtifactPathError("filesystem operations require a local absolute drive path")

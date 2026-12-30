@@ -407,6 +407,229 @@ def check_r2_current(identity, assignment, binding, secret, *, wire):
     wire.check_me(response, expected, binding)
 
 
+def _load_r2_device_journal_record(journal, name, *, core):
+    if name not in ("T", "source"):
+        return journal.load(name)
+    storage = core.project_storage
+
+    def present(label):
+        try:
+            slot = journal._slot(label)
+            if core.sys.platform.startswith("linux"):
+                return (slot.exists(),)
+            context, unit, keychain = storage._address(slot)
+            marker = storage.project.project_artifact_path(context, storage.migration._marker(unit))
+            path = storage.project.project_artifact_path(context, unit)
+            if core.sys.platform == "win32" and slot._path != path:
+                raise core.RoutineError("confirmed rotation journal path changed")
+            marker_exists = storage.project._existing_info(marker) is not None
+            file_exists = storage.project._existing_info(path) is not None
+            keychain_exists = (keychain(slot._account) is not None
+                               if core.sys.platform == "darwin" else False)
+            if storage.project.resolve_project_context() != context:
+                raise core.RoutineError("confirmed rotation project context changed")
+            return marker_exists, file_exists, keychain_exists
+        except core.RoutineError:
+            raise
+        except (OSError, TypeError, ValueError, AttributeError):
+            raise core.RoutineError("confirmed rotation journal absence cannot be verified") from None
+
+    before = present(name)
+    if not any(before):
+        for offset in range(0, 87384, 2048):
+            if any(present(f"{name}:{offset}")):
+                raise core.RoutineError("confirmed rotation journal has a partial record")
+        if any(present(name)):
+            raise core.RoutineError("confirmed rotation journal changed during absence check")
+        return None
+    if core.sys.platform.startswith("linux"):
+        existed = before[0]
+    else:
+        if not before[0]:
+            raise core.RoutineError("confirmed rotation journal has a partial record")
+        existed = journal._slot(name).exists()
+    value = journal.load(name)
+    if value is None:
+        if existed or present(name) != before:
+            raise core.RoutineError("confirmed rotation journal record disappeared")
+        for offset in range(0, 87384, 2048):
+            if any(present(f"{name}:{offset}")):
+                raise core.RoutineError("confirmed rotation journal has a partial record")
+    return value
+
+
+def _read_current_r2_rotation_proofs(identity, operation, *, core, wire, legacy_without_journal=False):
+    predecessor = identity.previous.predecessor_thread
+    unit = core.routine_store.journal_unit(predecessor, operation)
+    try:
+        context = core.project_storage.context(identity, actor=identity.thread_id, error=core.RoutineError)
+        migration = core.routine_store.migration
+        if legacy_without_journal:
+            project = core.project_storage.project
+            binding_core = project._binding_module()
+            body = binding_core._read(context, project.read_project_artifact)
+            if binding_core._verify(body, binding_core._session(session_id=context.thread_id),
+                                    binding_core._machine_id()) != context:
+                raise ValueError("current project binding changed")
+            parent = unit.rsplit("/", 1)[0]
+            if parent not in body["owners"]:
+                paths = (parent, migration._marker(unit))
+                before = tuple(project._existing_info(project.project_artifact_path(context, path))
+                               for path in paths)
+                if any(info is not None for info in before):
+                    raise ValueError("unassigned routine artifacts are present")
+                body_after = binding_core._read(context, project.read_project_artifact)
+                verified_after = binding_core._verify(
+                    body_after, binding_core._session(session_id=context.thread_id), binding_core._machine_id())
+                after = tuple(project._existing_info(project.project_artifact_path(context, path))
+                              for path in paths)
+                if verified_after != context or body_after != body or any(info is not None for info in after):
+                    raise ValueError("legacy routine absence changed")
+                return None
+        migration._unit(context, unit)
+        marker, marker_raw = migration._read_marker(context, unit)
+        expected_names = core.routine_store.members(operation)
+        if (marker.get("thread_id") != predecessor or marker.get("state") != "complete"
+                or type(marker.get("sources")) is not dict
+                or set(marker["sources"]) != set(expected_names)
+                or type(marker.get("hashes")) is not dict
+                or set(marker["hashes"]) != set(expected_names)):
+            raise core.RoutineError("current rotation proof unit is incomplete or changed")
+        proofs = []
+        for event in ("stage", "confirmed"):
+            name = f"routine-{operation}-grant-{event}.json"
+            if name not in expected_names:
+                raise core.RoutineError("current rotation proof member is unavailable")
+            raw = core.project_storage.project.read_project_artifact(context, unit + "/" + name)
+            if (type(raw) is not bytes or len(raw) > 16384
+                    or hashlib.sha256(raw).hexdigest() != marker["hashes"][name]):
+                raise core.RoutineError("current rotation proof changed")
+            value = json.loads(raw, object_pairs_hook=wire._unique_fields)
+            if type(value) is not dict:
+                raise core.RoutineError("current rotation proof is invalid")
+            proofs.append(value)
+        _, marker_after = migration._read_marker(context, unit)
+        if marker_after != marker_raw:
+            raise core.RoutineError("current rotation proof unit changed during read")
+        return tuple(proofs)
+    except (OSError, TypeError, UnicodeError, ValueError):
+        raise core.RoutineError("current rotation proof is unavailable or invalid") from None
+
+
+def _check_r2_rotation_compatibility(identity, assignment, binding, confirmed, stage, source_raw,
+                                    slot, secret, operation, *, core, wire):
+    previous = identity.previous
+    predecessor = previous.predecessor_thread
+    source_owner = dict(project_id=assignment["project_id"], direction_id=assignment["direction_id"],
+                        device_id=previous.source_host, native_project_id=assignment["native_project_id"],
+                        thread_id=predecessor, principal_user_id=assignment["principal_user_id"])
+    source = None
+    if source_raw is not None:
+        try:
+            source = core.grant_flow._assignment(json.loads(source_raw, object_pairs_hook=wire._unique_fields))
+        except (ValueError, UnicodeError, TypeError):
+            raise core.RoutineError("confirmed rotation source assignment is invalid") from None
+        if (not wire._same({key: source[key] for key in wire._B}, source_owner)
+                or source["grant_id"] != assignment["grant_id"]):
+            raise core.RoutineError("confirmed rotation source owner differs from the independent predecessor")
+    staged = wire._saved(stage, wire.stage_bytes) if stage is not None else None
+    proofs = _read_current_r2_rotation_proofs(
+        identity, operation, core=core, wire=wire, legacy_without_journal=stage is None and source_raw is None)
+    proof, confirmed_proof = proofs if proofs is not None else (None, None)
+    if proof is not None:
+        proof_fields = {"device_id", "native_project_id", "operation_id", "source_sha256", "source_thread_id",
+                        "stage_digest", "stage_handoff_sha256", "stage_sha256", "successor_thread_id"}
+        wire._fields(proof, proof_fields)
+        for field in ("source_sha256", "stage_digest", "stage_handoff_sha256", "stage_sha256"):
+            wire._digest(proof[field])
+
+    confirmed_fields = (wire._R | {"stage_handoff_sha256", "stage_digest", "status", "event_id",
+                                   "old_credential_revoked", "bindings", "principal_user_id"})
+    wire._fields(confirmed, confirmed_fields)
+    wire._identity(confirmed, wire._R)
+    wire._digest(confirmed["stage_handoff_sha256"])
+    wire._digest(confirmed["stage_digest"])
+    if (confirmed["status"] != "confirmed" or confirmed["old_credential_revoked"] is not True
+            or confirmed["operation_id"] != operation or confirmed["source_thread_id"] != predecessor
+            or confirmed["successor_thread_id"] != identity.thread_id
+            or confirmed["principal_user_id"] != assignment["principal_user_id"]):
+        raise core.RoutineError("confirmed rotation identity or state mismatch")
+    wire._text(confirmed["event_id"])
+    wire._text(confirmed["principal_user_id"])
+    if type(confirmed["bindings"]) is not list or not confirmed["bindings"]:
+        raise core.RoutineError("confirmed rotation source binding list is invalid")
+    for item in confirmed["bindings"]:
+        wire._fields(item, {"source_token_id", "token_id", "profile", "scope", "restrictions"})
+        wire._text(item["source_token_id"])
+        wire._text(item["token_id"])
+    if proof is not None:
+        if (proof["device_id"] != previous.source_host
+                or proof["native_project_id"] != assignment["native_project_id"]
+                or proof["operation_id"] != operation or proof["source_thread_id"] != predecessor
+                or proof["successor_thread_id"] != identity.thread_id
+                or proof["stage_digest"] != confirmed["stage_digest"]
+                or proof["stage_handoff_sha256"] != confirmed["stage_handoff_sha256"]
+                or (source is not None and proof["source_sha256"] != core._document_hash(source))):
+            raise core.RoutineError("current rotation proofs do not match the confirmed operation")
+        if staged is not None and (proof["stage_digest"] != wire.request_digest(stage)
+                                   or proof["stage_sha256"] != hashlib.sha256(stage).hexdigest()
+                                   or proof["stage_handoff_sha256"] != staged["handoff_sha256"]):
+            raise core.RoutineError("current rotation stage proof does not match the saved stage")
+        if proof["stage_sha256"] != proof["stage_digest"]:
+            raise core.RoutineError("current rotation stage proof digest mismatch")
+
+    target = {key: confirmed[key] for key in wire._KEYS}
+    target.update(native_project_id=confirmed["native_project_id"], thread_id=confirmed["successor_thread_id"],
+                  principal_user_id=confirmed["principal_user_id"], grant_id=confirmed["grant_id"],
+                  bindings=[{key: value for key, value in item.items() if key != "source_token_id"}
+                            for item in confirmed["bindings"]])
+    if not wire._same(target, assignment):
+        raise core.RoutineError("confirmed rotation differs from the independent assignment")
+    source_ids, target_ids = [], []
+    for item in confirmed["bindings"]:
+        wire._fields(item, {"source_token_id", "token_id", "profile", "scope", "restrictions"})
+        wire._text(item["source_token_id"])
+        wire._text(item["token_id"])
+        source_ids.append(item["source_token_id"])
+        target_ids.append(item["token_id"])
+    if (source_ids != sorted(source_ids) or len(set(source_ids)) != len(source_ids)
+            or len(set(target_ids)) != len(target_ids)
+            or set(source_ids) & set(target_ids)):
+        raise core.RoutineError("confirmed rotation has duplicate token ids")
+    if source is not None:
+        if len(source["bindings"]) != len(confirmed["bindings"]):
+            raise core.RoutineError("confirmed rotation source binding count mismatch")
+        for actual, original in zip(confirmed["bindings"], source["bindings"]):
+            if (actual["source_token_id"] != original["token_id"]
+                    or any(not wire._same(actual[key], original[key])
+                           for key in ("profile", "scope", "restrictions"))):
+                raise core.RoutineError("confirmed rotation changed source bindings")
+    if staged is not None:
+        if (not wire._same({key: staged[key] for key in wire._R},
+                           {key: confirmed[key] for key in wire._R})
+                or len(staged["bindings"]) != len(confirmed["bindings"])
+                or [item["source_token_id"] for item in staged["bindings"]] != source_ids):
+            raise core.RoutineError("confirmed rotation differs from the saved stage")
+
+    matches = [item for item in confirmed["bindings"] if item["token_id"] == identity.token_id]
+    label = slot._identity.label
+    if (len(matches) != 1 or label != "key:" + matches[0]["source_token_id"]
+            or matches[0]["source_token_id"] != previous.predecessor_token_id
+            or matches[0]["profile"] != binding["profile"]
+            or not wire._same(matches[0]["scope"], binding["scope"])
+            or not wire._same(matches[0]["restrictions"], binding["restrictions"])):
+        raise core.RoutineError("protected slot does not match the confirmed rotation source token")
+    if staged is not None:
+        staged_keys = [item for item in staged["bindings"]
+                       if item["source_token_id"] == matches[0]["source_token_id"]]
+        if (len(staged_keys) != 1
+                or hashlib.sha256(secret.encode("ascii")).hexdigest() != staged_keys[0]["new_token_hash"]):
+            raise core.RoutineError("protected slot does not match the confirmed rotation source token")
+    if proof is not None and not wire._same(
+            confirmed_proof, dict(proof, confirmed_sha256=core.grant_flow.Rotation._confirmed_digest(confirmed))):
+        raise core.RoutineError("current confirmed rotation proof is missing or changed")
+
+
 def check_r2_device_journal(identity, assignment, binding, slot, secret, operation, *, core, wire):
     """Bind a newly registered or rotated key slot to its exact confirmed journal entry."""
     operation = core._uuid(operation)
@@ -442,11 +665,18 @@ def check_r2_device_journal(identity, assignment, binding, slot, secret, operati
     if "operation_id" not in confirmed or identity.previous is None or identity.previous.id != operation:
         raise core.RoutineError("confirmed rotation does not match the independent assignment")
     predecessor = identity.previous.predecessor_thread
+    stage = _load_r2_device_journal_record(journal, "T", core=core)
+    source_raw = _load_r2_device_journal_record(journal, "source", core=core)
+    if ((stage is not None and type(stage) is not bytes)
+            or (source_raw is not None and type(source_raw) is not bytes)):
+        raise core.RoutineError("confirmed rotation journal evidence is invalid")
+    if stage is None or source_raw is None:
+        _check_r2_rotation_compatibility(identity, assignment, binding, confirmed, stage, source_raw,
+                                         slot, secret, operation, core=core, wire=wire)
+        return
     source_owner = dict(project_id=assignment["project_id"], direction_id=assignment["direction_id"],
                         device_id=identity.previous.source_host, native_project_id=assignment["native_project_id"],
                         thread_id=predecessor, principal_user_id=assignment["principal_user_id"])
-    stage = journal.load("T")
-    source_raw = journal.load("source")
     if type(stage) is not bytes or type(source_raw) is not bytes:
         raise core.RoutineError("confirmed rotation source journal is missing")
     try:
