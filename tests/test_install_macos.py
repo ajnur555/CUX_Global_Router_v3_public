@@ -65,6 +65,7 @@ class MacInstallWorkflowTests(unittest.TestCase):
                 INSTALLER_MODULE._load_and_verify_manifest(root)
 
     def setUp(self):
+        self.previous_kit = os.environ.get("CUX_MACOS_PREVIOUS_KIT")
         self.temporary = tempfile.TemporaryDirectory(prefix="CUX install — Проверка ")
         self.addCleanup(self.temporary.cleanup)
         root = Path(self.temporary.name).resolve()
@@ -158,6 +159,123 @@ class MacInstallWorkflowTests(unittest.TestCase):
     def apply(self, action="apply"):
         plan, digest = self.prepare()
         return INSTALLER_MODULE.apply_plan(plan, digest, ROOT, self.code_home, action=action)
+
+    def authentic_previous_assets(self):
+        if not self.previous_kit:
+            self.skipTest("Set CUX_MACOS_PREVIOUS_KIT to the v3.5.34 kit root.")
+        previous_root = Path(self.previous_kit)
+        manifest = json.loads((previous_root / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest.get("schema_version"), 1)
+        files = manifest.get("files")
+        self.assertIsInstance(files, list)
+        indexed = {entry.get("path"): entry for entry in files if isinstance(entry, dict)}
+        previous = {}
+        shared = INSTALLER_MODULE._transaction["shared"]
+        for skill in ("antigravity-route", "gemini-routing"):
+            source = f"portable-skills/{skill}/SKILL.md"
+            self.assertIn(source, indexed)
+            raw = (previous_root / source).read_bytes()
+            record = indexed[source]
+            self.assertEqual(len(raw), record.get("size"))
+            digest = INSTALLER_MODULE.sha256(raw)
+            self.assertEqual(digest, record.get("sha256"))
+            target = f"skills/{skill}/SKILL.md"
+            self.assertIn(digest, shared.PREVIOUS.get(target, ()))
+            previous[target] = raw
+        return previous
+
+    def write_previous_assets(self, previous):
+        for target, raw in previous.items():
+            path = self.code_home / target
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+            path.chmod(0o644)
+
+    def test_plan_rejects_changed_asset_source_and_target_mapping(self):
+        changes = (
+            ("source", "portable-skills/gemini-routing/SKILL.md"),
+            ("target", "skills/unlisted/SKILL.md"),
+        )
+        for field, value in changes:
+            with self.subTest(field=field):
+                plan, _ = self.prepare()
+                entry = next(item for item in plan["entries"]
+                             if item["target"] == "skills/antigravity-route/SKILL.md")
+                entry[field] = value
+                digest = INSTALLER_MODULE.sha256(INSTALLER_MODULE.plan_bytes(plan))
+                with self.assertRaisesRegex(
+                    INSTALLER_MODULE.InstallError,
+                    "Install plan entries no longer match current source and target state",
+                ):
+                    INSTALLER_MODULE.apply_plan(plan, digest, ROOT, self.code_home)
+                self.assertFalse((self.code_home / "skills").exists())
+                self.assertEqual(list(self.machine.iterdir()), [])
+
+    def test_authentic_v3_5_34_assets_update_and_rollback(self):
+        previous = self.authentic_previous_assets()
+        self.write_previous_assets(previous)
+        plan, digest = self.prepare()
+        entries = {entry["target"]: entry for entry in plan["entries"]}
+        for target, raw in previous.items():
+            self.assertEqual(entries[target]["before_sha256"], INSTALLER_MODULE.sha256(raw))
+            self.assertEqual(entries[target]["source"], "portable-" + target)
+            self.assertNotEqual(raw, (ROOT / ("portable-" + target)).read_bytes())
+            self.assertEqual(stat.S_IMODE((self.code_home / target).stat().st_mode), 0o644)
+
+        updated = INSTALLER_MODULE.apply_plan(
+            plan, digest, ROOT, self.code_home, action="update"
+        )
+        self.assertEqual(updated["status"], "UPDATED")
+        for target in previous:
+            self.assertEqual(stat.S_IMODE((self.code_home / target).stat().st_mode), 0o644)
+        self.assertEqual(
+            INSTALLER_MODULE.verify_transaction(updated["transaction"], self.code_home)["status"],
+            "VERIFIED",
+        )
+        for target in previous:
+            source = ROOT / ("portable-" + target)
+            self.assertEqual((self.code_home / target).read_bytes(), source.read_bytes())
+
+        rolled_back = INSTALLER_MODULE.rollback_transaction(
+            updated["transaction"], updated["transaction_sha256"], self.code_home
+        )
+        self.assertEqual(rolled_back["status"], "ROLLED_BACK")
+        for target, raw in previous.items():
+            path = self.code_home / target
+            self.assertEqual(path.read_bytes(), raw)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+
+    def test_authentic_v3_5_34_assets_reject_changes_and_crossed_targets(self):
+        previous = self.authentic_previous_assets()
+        for target, raw in previous.items():
+            self.write_previous_assets(previous)
+            changed = raw + b"\nunknown bytes\n"
+            (self.code_home / target).write_bytes(changed)
+            with self.assertRaisesRegex(
+                INSTALLER_MODULE.InstallError, "Unconfirmed prior CUX asset"
+            ):
+                self.prepare()
+            for checked_target, expected in previous.items():
+                path = self.code_home / checked_target
+                self.assertEqual(path.read_bytes(), changed if checked_target == target else expected)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+            self.assertEqual(list(self.machine.iterdir()), [])
+
+        for target in previous:
+            crossed = dict(previous)
+            crossed[target] = next(
+                other_raw for other_target, other_raw in previous.items() if other_target != target
+            )
+            self.write_previous_assets(crossed)
+            with self.assertRaisesRegex(
+                INSTALLER_MODULE.InstallError, "Unconfirmed prior CUX asset"
+            ):
+                self.prepare()
+            for checked_target, raw in crossed.items():
+                path = self.code_home / checked_target
+                self.assertEqual(path.read_bytes(), raw)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+            self.assertEqual(list(self.machine.iterdir()), [])
 
     def test_manifest_install_repeat_verify_rollback_and_preservation(self):
         initial_agents = self.agents_path.read_bytes()

@@ -180,7 +180,7 @@ def _describe(entry, home, outputs):
     if raw is None or sha256(raw) != digest:
         raise InstallError(f"Target changed during preparation: {name}")
     if entry["kind"] == "asset":
-        if digest != entry["source_sha256"] and digest not in shared.PREVIOUS.get(entry["source"], ()):
+        if digest != entry["source_sha256"] and digest not in shared.PREVIOUS.get(name, ()):
             raise InstallError(f"Unconfirmed prior CUX asset: {name}")
     entry["insertion"], saved = _inverse(entry, raw, outputs.get(name))
     if _restore(entry, outputs.get(name), saved) != raw:

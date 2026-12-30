@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kit_version": "3.0.0",
-  "generated_at": "2026-12-30T00:31:21+03:00",
+  "generated_at": "2026-12-30T11:07:30+03:00",
   "source_root": "portable-project-relative",
   "files": [
     {"path": ".gitattributes", "sha256": "705fd4d6451a31d36b3df7de96f83f30ac976c9b4a6d1e51671d8e2f33e2d0da", "size": 8},
@@ -160,7 +160,7 @@
     {"path": "scripts/daily-learning-review.ps1", "sha256": "8e6b3a93a0edfe3ce869efb3eb38ef2aec9820af262c5ad59abda14a3f4e73fa", "size": 3768},
     {"path": "scripts/install-macos-config.py", "sha256": "af53eab9c0eff52e47fc08217389a47509d52fb67cdb0c5d9d35573f61d6fba1", "size": 1730},
     {"path": "scripts/install-macos-hooks.py", "sha256": "4b2df09f7e7e68026d87d6ce1cf8a7a4dbed747c35df1919d56c9b82e2e3979b", "size": 6358},
-    {"path": "scripts/install-macos-transaction.py", "sha256": "1b4bd690be3541db1275ae82c9534eed5bade8acdeaad8956de7299584faede2", "size": 22431},
+    {"path": "scripts/install-macos-transaction.py", "sha256": "adc6bdf2d2e3c9e9c7210aef5c159f47b01a6f4e61a49b48e751cf371b7eb59a", "size": 22420},
     {"path": "scripts/install-macos.py", "sha256": "a57ec3e47e164ccadfd8a548dcc4391d64a3a0510384a6792a28ed40b969d089", "size": 30257},
     {"path": "scripts/install.ps1", "sha256": "c3315c9aafe247b95e975690b66f3987caabe169153cb1d1de7ec2528c396dda", "size": 8508},
     {"path": "scripts/prepare-install.ps1", "sha256": "2579841a5310cd859d3407bb69083e0a52f7d4d8fe4b1280002517668ed1d4df", "size": 6289},
@@ -256,7 +256,7 @@
     {"path": "tests/test_cux_zones_pretool_hook.py", "sha256": "e913b767482bc7d9909df8b6159bf4c17d18e09bd32b32b5753ae72e360a58f5", "size": 40827},
     {"path": "tests/test_cux_zones_project_binding.py", "sha256": "1e7caa6b188f74dc047edae70e1e53078e2da2c6f5ff29c91161ecf9e92f449a", "size": 8930},
     {"path": "tests/test_distributions.py", "sha256": "da4edb73685b72ad8567e8d863512d0d2de0b23e03912f45f16f61f728baf3c0", "size": 5634},
-    {"path": "tests/test_install_macos.py", "sha256": "6fa7a1486fdc27b0b10a24deabcfb4132de9ae197e82874080bcb3e7d3bbe523", "size": 30198},
+    {"path": "tests/test_install_macos.py", "sha256": "b03b18a08db9ba3a45b490a5d40d057add548fed74cd5acabfff9176e3758ca4", "size": 36097},
     {"path": "tests/test_install_macos_powershell.py", "sha256": "fd95b6c02a27581b520bdcee3ac8ac1685cdd3a144532148649ab8418fbd3055", "size": 10625},
     {"path": "tests/test_install_macos_pretool.py", "sha256": "10911abd9d770465639ffd470cec1f702ee23635d25f2bae9826300027dd6be4", "size": 3242},
     {"path": "tests/test_public_export.py", "sha256": "25a9e8cf4deacaaac65258daff8540c44a00b830e8adabf2d2fa17c3c88fb227", "size": 21015}
