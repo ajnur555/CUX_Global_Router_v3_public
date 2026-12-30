@@ -65,6 +65,99 @@ class BindingTests(unittest.TestCase):
                     binding.resolve_project_context(session_id=thread_id, transcript_path=str(transcript))
                 self.assertIsNone(binding.shared_owner_for(ctx, "tasks/example/file"))
 
+    def test_local_project_id_is_exact_and_does_not_expand_other_identifiers(self):
+        invalid_ids = (
+            "local-" + "a" * 31,
+            "local-" + "a" * 33,
+            "local-" + "A" * 32,
+            "local-" + "g" * 32,
+            " local-" + "a" * 32,
+            "local-" + "a" * 32 + " ",
+            "local-" + "a" * 32 + "\n",
+            None,
+            7,
+        )
+        local_id = "local-" + "a" * 32
+        with self.assertRaises(binding.BindingError):
+            binding._id(local_id)
+        with self.assertRaises(binding.BindingError):
+            binding._registration_operator({"project_id": local_id, "direction_id": "b" * 32,
+                                            "basis": "decision", "evidence_ref": "decision:1"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            for connection in ("not_connected", "connected"):
+                with self.subTest(connection=connection):
+                    case = base / ("n" if connection == "not_connected" else "c")
+                    root = case / "p"
+                    extra = case / "e"
+                    root.mkdir(parents=True)
+                    extra.mkdir()
+                    home = case / "h"
+                    sessions = home / "sessions" / "2026" / "01" / "01"
+                    sessions.mkdir(parents=True)
+                    thread_id = "00000000-0000-4000-8000-000000000001"
+                    transcript = sessions / ("rollout-test-" + thread_id + ".jsonl")
+                    transcript.write_text(json.dumps({"type": "session_meta", "payload": {
+                        "id": thread_id, "session_id": thread_id, "cwd": str(root),
+                        "runtime_workspace_roots": [str(root), str(extra)]}}) + "\n", encoding="utf-8")
+                    request = {
+                        "thread": {"id": thread_id, "projectId": local_id, "hostId": "local", "cwd": str(root)},
+                        "project": {"projectId": local_id, "hostId": "local", "path": str(root),
+                                    "rootPaths": [str(root)], "catalog_complete": True},
+                        "membership": {"id": thread_id, "projectId": local_id, "hostId": "local",
+                                       "cwd": str(root), "history_complete": True},
+                        "native_ref": "native:readback", "connection": connection,
+                        "device_id": "native-device" if connection == "connected" else None,
+                        "device_ref": "native:device" if connection == "connected" else None,
+                        "owners": [], "registration_operator": None,
+                    }
+                    env = patch.dict(os.environ, {"CODEX_THREAD_ID": thread_id, "CODEX_HOME": str(home)})
+                    with env:
+                        for bad in invalid_ids:
+                            rejected = {**request, "project": {**request["project"], "projectId": bad}}
+                            with self.assertRaises(binding.BindingError):
+                                binding.bind(rejected)
+                        self.assertFalse((root / ".cux").exists())
+
+                        ctx = binding.bind(request)
+                        self.assertEqual(ctx.project_id, local_id)
+                        project_module = binding._project()
+                        relative = binding._relative(ctx.host_id, thread_id)
+                        before = project_module.read_project_artifact(ctx, relative)
+                        thread_mismatch = {
+                            **request,
+                            "thread": {**request["thread"], "projectId": "local-" + "b" * 32},
+                        }
+                        with self.assertRaises(binding.BindingError):
+                            binding.bind(thread_mismatch)
+                        self.assertEqual(project_module.read_project_artifact(ctx, relative), before)
+                        self.assertEqual(binding.bind(request), ctx)
+                        self.assertEqual(project_module.read_project_artifact(ctx, relative), before)
+                        self.assertEqual(binding.resolve_project_context(
+                            session_id=thread_id, transcript_path=str(transcript)), ctx)
+
+                        conflicting_id = "local-" + "b" * 32
+                        conflict = {
+                            **request,
+                            "thread": {**request["thread"], "projectId": conflicting_id},
+                            "project": {**request["project"], "projectId": conflicting_id},
+                            "membership": {**request["membership"], "projectId": conflicting_id},
+                        }
+                        with self.assertRaises(binding.BindingError):
+                            binding.bind(conflict)
+                        self.assertEqual(project_module.read_project_artifact(ctx, relative), before)
+
+                        invalid_record = binding._encode(binding._seal({
+                            **binding._read(ctx),
+                            "project_id": "local-" + "A" * 32,
+                        }))
+                        project_module.atomic_write_project_artifact(ctx, relative, invalid_record)
+                        saved_invalid_record = project_module.read_project_artifact(ctx, relative)
+                        with self.assertRaises(binding.BindingError):
+                            binding.resolve_project_context(session_id=thread_id, transcript_path=str(transcript))
+                        self.assertEqual(project_module.read_project_artifact(ctx, relative), saved_invalid_record)
+
     def test_missing_binding_does_not_create_project_tree(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve() / "project"

@@ -775,36 +775,231 @@ def write_unit(ctx, unit, files, *, expected=None):
         )
 
 
+def _finish_unit_locked(
+    ctx, unit, expected_members=None, expected_thread_id=None, expected_marker_raw=None
+):
+    """Complete a started marker while its unit lock is already held."""
+    _unit(ctx, unit)
+    marker, marker_raw = _read_marker(ctx, unit)
+    if expected_marker_raw is not None and marker_raw != expected_marker_raw:
+        raise MigrationError("started unit marker revision changed before completion")
+    target = marker.get("target")
+    if marker["state"] != "started" or not isinstance(target, dict) or not target:
+        raise MigrationError("no verifiable started transition")
+    if expected_members is not None:
+        sources = marker.get("sources")
+        if (marker.get("thread_id") != expected_thread_id
+                or not isinstance(sources, dict) or set(sources) != expected_members
+                or set(target) != expected_members):
+            raise MigrationError("interrupted handoff identity or composition differs")
+        required = {"HANDOFF.md", "CREATION-RECEIPT.json"}
+        if any(not isinstance(target[name], str)
+               or not re.fullmatch(r"[0-9a-f]{64}", target[name]) for name in required):
+            raise MigrationError("interrupted handoff pair must be present")
+        intent_hash = target["DIRECTION-RECONCILIATION.json"]
+        if intent_hash is not None and (not isinstance(intent_hash, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", intent_hash)):
+            raise MigrationError("interrupted handoff intent is invalid")
+    actual = _read_members(ctx, unit, target)
+    if _hashes(actual) != target:
+        raise MigrationError("interrupted unit is incomplete or differs")
+    marker.update(state="complete", hashes=target)
+    marker.pop("target")
+    _put_marker(ctx, unit, marker,
+                expected_previous=expected_marker_raw if expected_marker_raw is not None else marker_raw)
+    return target
+
+
 def _finish_unit(ctx, unit, expected_members=None, expected_thread_id=None):
     """Finish only a fully present, independently verifiable interrupted write."""
     _unit(ctx, unit)
     with handoff_writers(ctx, unit), project.project_lock(ctx, unit + "/.unit"):
-        _unit(ctx, unit)
-        marker, marker_raw = _read_marker(ctx, unit)
-        target = marker.get("target")
-        if marker["state"] != "started" or not isinstance(target, dict) or not target:
-            raise MigrationError("no verifiable started transition")
-        if expected_members is not None:
+        return _finish_unit_locked(ctx, unit, expected_members, expected_thread_id)
+
+
+def _rotation_members(ctx):
+    return frozenset((ctx.thread_id + ".json", ctx.thread_id + ".sticky.json"))
+
+
+def _rotation_hashes(value, members):
+    if (not isinstance(value, dict) or set(value) != members
+            or any(not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                   for digest in value.values())):
+        raise MigrationError("rotation pair composition or hashes differ")
+    return value
+
+
+def _validate_rotation_files(ctx, files, members):
+    """Apply the RotationStore.read JSON and sticky schema to both raw members."""
+    if set(files) != members:
+        raise MigrationError("rotation pair composition differs")
+    records = []
+    for name in (ctx.thread_id + ".json", ctx.thread_id + ".sticky.json"):
+        raw = files[name]
+        if not isinstance(raw, bytes) or len(raw) > 1024 * 1024:
+            raise MigrationError("invalid rotation state size")
+        try:
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs)
+        except (UnicodeError, ValueError, TypeError) as exc:
+            raise MigrationError("invalid rotation state JSON") from exc
+        if (not isinstance(data, dict) or data.get("session_id") != ctx.thread_id
+                or ("sticky_rotation_required" in data
+                    and type(data["sticky_rotation_required"]) is not bool)
+                or ("sticky_reasons" in data and (not isinstance(data["sticky_reasons"], list)
+                    or any(not isinstance(item, str) or not item for item in data["sticky_reasons"])))):
+            raise MigrationError("invalid rotation state identity or sticky schema")
+        records.append(data)
+    return records
+
+
+def _rotation_complete_started_raw(marker, members):
+    """Rebuild the exact started marker represented by this complete revision."""
+    if (marker.get("state") != "complete" or "target" in marker
+            or marker.get("kind") != "legacy"):
+        raise MigrationError("rotation is not the expected complete legacy revision")
+    target = _rotation_hashes(marker.get("hashes"), members)
+    sources = marker.get("sources")
+    if not isinstance(sources, dict) or set(sources) != members:
+        raise MigrationError("completed rotation source composition differs")
+    source_hashes = {}
+    for name in members:
+        source = sources[name]
+        if (not isinstance(source, dict) or set(source) != {"paths", "sha256"}
+                or not isinstance(source.get("sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", source["sha256"])):
+            raise MigrationError("completed rotation source evidence differs")
+        source_hashes[name] = source["sha256"]
+    if target != source_hashes:
+        raise MigrationError("completed rotation target differs from its sources")
+    _text(marker.get("revision"))
+    _text(marker.get("evidence_ref"))
+    started = dict(marker, state="started", target=target, hashes={})
+    body = _json(started)
+    return _json({"body": started, "sha256": _digest(body)})
+
+
+def continue_rotation(ctx, started_marker_sha256):
+    """Continue only this confirmed session's initial interrupted legacy rotation."""
+    if (not isinstance(started_marker_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", started_marker_sha256)):
+        raise MigrationError("exact started marker revision required")
+    if os.environ.get("CODEX_THREAD_ID") != ctx.thread_id or project.resolve_project_context() != ctx:
+        raise MigrationError("actual confirmed main is required")
+    unit = f"rotation/{ctx.host_id}/{ctx.thread_id}"
+    members = _rotation_members(ctx)
+    _unit(ctx, unit)
+
+    # RotationStore writers take .rotation before the shared unit writer lock.
+    with project.project_lock(ctx, unit + "/.rotation"):
+        with project.project_lock(ctx, unit + "/.unit"):
+            if (os.environ.get("CODEX_THREAD_ID") != ctx.thread_id
+                    or project.resolve_project_context() != ctx):
+                raise MigrationError("confirmed rotation session changed")
+            _unit(ctx, unit)
+            marker, marker_raw = _read_marker(ctx, unit)
+            if marker.get("thread_id") != ctx.thread_id:
+                raise MigrationError("rotation marker belongs to another thread")
+
+            if marker["state"] == "complete":
+                canonical_raw = _json({"body": marker, "sha256": _digest(_json(marker))})
+                if marker_raw != canonical_raw:
+                    raise MigrationError("completed rotation marker is not canonical")
+                started_raw = _rotation_complete_started_raw(marker, members)
+                if _digest(started_raw) != started_marker_sha256:
+                    raise MigrationError("rotation revision changed after the requested start")
+                target = _rotation_hashes(marker.get("hashes"), members)
+                actual = _read_members(ctx, unit, target)
+                if _hashes(actual) != target:
+                    raise MigrationError("completed rotation pair differs")
+                _validate_rotation_files(ctx, actual, members)
+                if (project.read_project_artifact(ctx, _marker(unit)) != marker_raw
+                        or project.resolve_project_context() != ctx):
+                    raise MigrationError("completed rotation changed during readback")
+                _unit(ctx, unit)
+                return target
+
+            if marker["state"] != "started" or marker.get("kind") != "legacy":
+                raise MigrationError("only an interrupted initial legacy rotation can continue")
+            canonical_raw = _json({"body": marker, "sha256": _digest(_json(marker))})
+            if marker_raw != canonical_raw:
+                raise MigrationError("started rotation marker is not canonical")
+            if _digest(marker_raw) != started_marker_sha256:
+                raise MigrationError("rotation started marker revision changed")
             sources = marker.get("sources")
-            if (marker.get("thread_id") != expected_thread_id
-                    or not isinstance(sources, dict) or set(sources) != expected_members
-                    or set(target) != expected_members):
-                raise MigrationError("interrupted handoff identity or composition differs")
-            required = {"HANDOFF.md", "CREATION-RECEIPT.json"}
-            if any(not isinstance(target[name], str)
-                   or not re.fullmatch(r"[0-9a-f]{64}", target[name]) for name in required):
-                raise MigrationError("interrupted handoff pair must be present")
-            intent_hash = target["DIRECTION-RECONCILIATION.json"]
-            if intent_hash is not None and (not isinstance(intent_hash, str)
-                    or not re.fullmatch(r"[0-9a-f]{64}", intent_hash)):
-                raise MigrationError("interrupted handoff intent is invalid")
-        actual = _read_members(ctx, unit, target)
-        if _hashes(actual) != target:
-            raise MigrationError("interrupted unit is incomplete or differs")
-        marker.update(state="complete", hashes=target)
-        marker.pop("target")
-        _put_marker(ctx, unit, marker, expected_previous=marker_raw)
-        return target
+            target = _rotation_hashes(marker.get("target"), members)
+            if (not isinstance(sources, dict) or set(sources) != members
+                    or marker.get("hashes") != {}):
+                raise MigrationError("rotation is not the initial legacy pair")
+            _text(marker.get("revision"))
+            _text(marker.get("evidence_ref"))
+            source_hashes = {}
+            for name in members:
+                source = sources[name]
+                if (not isinstance(source, dict) or set(source) != {"paths", "sha256"}
+                        or not isinstance(source.get("sha256"), str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", source["sha256"])):
+                    raise MigrationError("rotation legacy pair evidence is incomplete")
+                source_hashes[name] = source["sha256"]
+            if target != source_hashes:
+                raise MigrationError("rotation target differs from its original sources")
+
+            original = _legacy(ctx, marker)
+            if (set(original) != members or any(not isinstance(original[name], bytes) for name in members)
+                    or _hashes(original) != target):
+                raise MigrationError("rotation original pair differs from its target")
+            _validate_rotation_files(ctx, original, members)
+
+            # Inspect both destinations before writing either one. Only a read
+            # proving absence permits creation; existing bytes must already match.
+            missing = set()
+            for name in sorted(members):
+                try:
+                    existing = project.read_project_artifact(ctx, _member(unit, name))
+                except FileNotFoundError:
+                    missing.add(name)
+                else:
+                    if existing != original[name]:
+                        raise MigrationError("rotation destination conflicts with its source")
+
+            for name in sorted(missing):
+                if (project.resolve_project_context() != ctx
+                        or project.read_project_artifact(ctx, _marker(unit)) != marker_raw
+                        or _legacy(ctx, marker) != original):
+                    raise MigrationError("rotation context or source changed before write")
+                try:
+                    existing = project.read_project_artifact(ctx, _member(unit, name))
+                except FileNotFoundError:
+                    existing = None
+                if existing is not None:
+                    if existing != original[name]:
+                        raise MigrationError("rotation destination changed before write")
+                    continue
+                project.atomic_write_project_artifact(
+                    ctx, _member(unit, name), original[name], expected_previous=None
+                )
+
+            if (project.resolve_project_context() != ctx
+                    or project.read_project_artifact(ctx, _marker(unit)) != marker_raw
+                    or _legacy(ctx, marker) != original):
+                raise MigrationError("rotation context or source changed before completion")
+            actual = _read_members(ctx, unit, target)
+            if actual != original or _hashes(actual) != target:
+                raise MigrationError("rotation destination pair differs before completion")
+            expected_complete = dict(marker, state="complete", hashes=target)
+            expected_complete.pop("target")
+            _finish_unit_locked(ctx, unit, expected_marker_raw=marker_raw)
+
+            completed, completed_raw = _read_marker(ctx, unit)
+            if (completed != expected_complete
+                    or completed_raw != _json({"body": completed, "sha256": _digest(_json(completed))})
+                    or project.resolve_project_context() != ctx):
+                raise MigrationError("completed rotation marker readback differs")
+            actual = _read_members(ctx, unit, target)
+            if (actual != original or _hashes(actual) != target
+                    or project.read_project_artifact(ctx, _marker(unit)) != completed_raw):
+                raise MigrationError("completed rotation pair readback differs")
+            _unit(ctx, unit)
+            return target
 
 
 def finish_unit(ctx, unit):
@@ -831,6 +1026,13 @@ def main():
     parser.add_argument("--stdin", action="store_true", required=True)
     parser.parse_args()
     request = json.load(sys.stdin, object_pairs_hook=_pairs)
+    if (isinstance(request, dict) and set(request) == {"action", "started_marker_sha256"}
+            and request["action"] == "continue_rotation"):
+        ctx = project.resolve_project_context()
+        hashes = continue_rotation(ctx, request["started_marker_sha256"])
+        unit = f"rotation/{ctx.host_id}/{ctx.thread_id}"
+        print(json.dumps({"status": "finished", "unit": unit, "hashes": hashes}))
+        return
     if (isinstance(request, dict) and set(request) == {"action", "unit"}
             and request["action"] == "finish_handoff"):
         hashes = finish_handoff(project.resolve_project_context(), request["unit"])

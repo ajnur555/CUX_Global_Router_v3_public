@@ -89,6 +89,60 @@ class MigrationTests(unittest.TestCase):
             migration.read_unit(self.ctx, self.unit, allow_new=True)
 
     @unittest.skipUnless(sys.platform == "linux", "native Linux legacy roots")
+    def test_local_project_binding_identity_survives_legacy_unit_migration(self):
+        root = self.base / "local-project"
+        root.mkdir()
+        home = self.base / "local-codex"
+        sessions = home / "sessions" / "2026" / "01" / "01"
+        sessions.mkdir(parents=True)
+        sid = str(uuid.uuid4())
+        project_id = "local-" + "a" * 32
+        transcript = sessions / ("rollout-test-" + sid + ".jsonl")
+        transcript.write_text(json.dumps({"type": "session_meta", "payload": {
+            "id": sid, "session_id": sid, "cwd": str(root), "runtime_workspace_roots": [str(root)]}})
+            + "\n", encoding="utf-8")
+        xdg = self.base / "local-xdg"
+        env = patch.dict(os.environ, {"CODEX_THREAD_ID": sid, "CODEX_HOME": str(home), "XDG_DATA_HOME": str(xdg)})
+        env.start()
+        self.addCleanup(env.stop)
+        ctx = binding.bind({
+            "thread": {"id": sid, "hostId": "local", "cwd": str(root)},
+            "project": {"projectId": project_id, "hostId": "local", "path": str(root),
+                        "rootPaths": [str(root)], "catalog_complete": True},
+            "membership": {"id": sid, "projectId": project_id, "hostId": "local",
+                           "cwd": str(root), "history_complete": True},
+            "native_ref": "isolated-test", "connection": "not_connected", "device_id": None,
+            "device_ref": None, "owners": [], "registration_operator": None,
+        })
+        task = str(uuid.uuid4())
+        unit = f"tasks/{task}/stage"
+        self.unit = unit
+        binding.assign_owner({"object": f"tasks/{task}", "host_id": ctx.host_id,
+                              "exclusive": True, "basis": "isolated test",
+                              "evidence_ref": "isolated test"})
+        old = xdg / "cux" / "tasks" / task / "stage"
+        old.mkdir(parents=True, mode=0o700)
+        for path in (xdg, xdg / "cux", xdg / "cux" / "tasks", old.parent, old):
+            path.chmod(0o700)
+        packet = old / "packet.json"
+        packet.write_bytes(b"packet")
+        packet.chmod(0o600)
+        evidence = self.legacy_evidence({"packet.json": packet})
+
+        migration.attest_unit(ctx, unit, evidence)
+        marker_path = project.project_artifact_path(ctx, migration._marker(unit))
+        marker_before_repeat = marker_path.read_bytes()
+        migration.attest_unit(ctx, unit, evidence)
+        self.assertEqual(marker_path.read_bytes(), marker_before_repeat)
+        self.assertEqual(json.loads(marker_before_repeat)["body"]["project_id"], project_id)
+        expected = {"packet.json": b"packet"}
+        self.assertEqual(migration.read_unit(ctx, unit), expected)
+        self.assertEqual(migration.migrate_unit(ctx, unit), expected)
+        self.assertEqual(migration.read_unit(ctx, unit), expected)
+        self.assertEqual(binding.resolve_project_context(session_id=sid, transcript_path=str(transcript)), ctx)
+        self.assertEqual(ctx.project_id, project_id)
+
+    @unittest.skipUnless(sys.platform == "linux", "native Linux legacy roots")
     def test_linux_handoff_and_rotation_read_exact_files(self):
         xdg = self.base / "xdg"
         env = patch.dict(os.environ, {"XDG_DATA_HOME": str(xdg)})

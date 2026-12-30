@@ -153,7 +153,7 @@ def bind(request):
     thread, project, membership = request["thread"], request["project"], request["membership"]
     if not all(isinstance(item, dict) for item in (thread, project, membership)):
         raise BindingError("native projections required")
-    project_id = _id(project.get("projectId"))
+    project_id = binding_core._project_id(project.get("projectId"))
     native_host = _text(project.get("hostId"))
     root = _path(project.get("path"))
     roots = _roots(project.get("rootPaths"))

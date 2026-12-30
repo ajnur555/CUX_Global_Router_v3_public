@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import errno
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -39,6 +41,8 @@ _WINDOWS_FILE_READ_ATTRIBUTES = 0x00000080
 _WINDOWS_READ_CONTROL = 0x00020000
 _WINDOWS_FILE_ADD_FILE = 0x00000002
 _WINDOWS_FILE_ADD_SUBDIRECTORY = 0x00000004
+_WINDOWS_TOKEN_QUERY = 0x00000008
+_WINDOWS_ADMINISTRATORS_SID = "S-1-5-32-544"
 _UNSPECIFIED_EXPECTED_REVISION = object()
 
 
@@ -146,7 +150,7 @@ def _resolved_project_root(ctx: ProjectContext) -> tuple[Path, Path, str]:
         if _is_reparse_point(component, info):
             raise ProjectArtifactPathError("project_root contains a symlink or reparse point")
         if component == root:
-            _require_current_owner(component, info)
+            _require_current_owner(component, info, confirmed_root=root)
     return root, root / ".cux", host_id
 
 
@@ -168,12 +172,66 @@ def _relative_parts(relative: str) -> tuple[str, ...]:
     return parts
 
 
+def device_key(device_id: object) -> str:
+    """Return the one-component storage key for a confirmed device identifier.
+
+    Existing path-safe IDs keep their original spelling. IDs containing a colon
+    use a reversible UTF-8 encoding whose prefix is outside ``_identifier``'s
+    historical alphabet.
+    """
+    if not isinstance(device_id, str) or not device_id or "\x00" in device_id:
+        raise ProjectArtifactPathError("device_id must be a non-empty confirmed identifier")
+    if ":" not in device_id:
+        parts = _relative_parts(device_id)
+        if len(parts) != 1:
+            raise ProjectArtifactPathError("device_id must be one path component")
+        return device_id
+    segments = device_id.split(":")
+    if ("/" in device_id or "\\" in device_id
+            or any(part != part.strip() or part in {"", ".", ".."} for part in segments)
+            or any(ord(char) < 32 or ord(char) == 127 for char in device_id)):
+        raise ProjectArtifactPathError("device_id is not a canonical single-component identifier")
+    try:
+        key = "~" + device_id.encode("utf-8").hex()
+    except UnicodeEncodeError as exc:
+        raise ProjectArtifactPathError("device_id is not valid UTF-8") from exc
+    if len(key) > 255:
+        raise ProjectArtifactPathError("encoded device_id does not fit one path component")
+    if _relative_parts(key) != (key,):
+        raise ProjectArtifactPathError("encoded device_id is not a canonical path component")
+    return key
+
+
 def _shared_relative(parts: tuple[str, ...]) -> bool:
     if parts and parts[0].casefold() in _SHARED_ROOTS:
         if parts[0] not in _SHARED_ROOTS or len(parts) < 2:
             raise ProjectArtifactPathError("shared task and handoff paths need an exact owner scope")
         return True
     return False
+
+
+_ROUTINE_PROFILE = r"(?:author|reader|coordinator|designer|security)"
+_ROUTINE_WINDOWS_NAME = re.compile(
+    rf"(?:legacy-{_ROUTINE_PROFILE}-binding|primary-(?:{_ROUTINE_PROFILE}-pregrant|[a-f0-9]{{32}})|[a-f0-9]{{64}}|"
+    r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?:\.(?:reader|author|pregrant))?)\.dpapi")
+_ROUTINE_KEYCHAIN_NAME = re.compile(r"[a-f0-9]{64}\.keychain")
+_ROUTINE_VERIFIED_NAME = re.compile(r"primary-[a-f0-9]{32}-verified\.json")
+
+
+def _validate_routine_parts(parts: tuple[str, ...], thread_id: str) -> None:
+    tail = parts[3:]
+    if not tail:
+        return
+    if parts[0] == "credentials":
+        valid = (_ROUTINE_WINDOWS_NAME.fullmatch(tail[0]) or _ROUTINE_KEYCHAIN_NAME.fullmatch(tail[0]))
+        if valid and (len(tail) == 1 or len(tail) == 2 and tail[1] == ".unit"):
+            return
+    else:
+        names = {f"primary-{thread_id}-{event}.json" for event in ("local", "binding", "intent", "denied")}
+        if len(tail) == 1 and (tail[0] in names or tail[0] in {".unit", "primary-anchor"}
+                               or _ROUTINE_VERIFIED_NAME.fullmatch(tail[0])):
+            return
+    raise ProjectArtifactPathError("unexpected Routine artifact name or path")
 
 
 def _validate_scope(ctx: ProjectContext, parts: tuple[str, ...], *, writing: bool) -> None:
@@ -185,13 +243,17 @@ def _validate_scope(ctx: ProjectContext, parts: tuple[str, ...], *, writing: boo
         if root == "project-bindings":
             if len(parts) != 3 or parts[2] != thread_id + ".json":
                 raise ProjectArtifactOwnerError("project binding path belongs to another thread")
-    elif root == "credentials":
+    elif root in {"credentials", "routine-primary"}:
         if device_id is None:
-            raise ProjectArtifactOwnerError("credential path is unavailable without a confirmed device")
-        device_key = _identifier(device_id, "device_id")
-        if (parts[0] != "credentials" or len(parts) < 3
-                or parts[1] != device_key or parts[2] != thread_id):
-            raise ProjectArtifactOwnerError("credential path is outside this confirmed device and thread")
+            raise ProjectArtifactOwnerError("device path is unavailable without a confirmed device")
+        key = device_key(device_id)
+        if root == "credentials" and ":" not in device_id:
+            _identifier(device_id, "device_id")
+        if (parts[0] != root or len(parts) < 3
+                or parts[1] != key or parts[2] != thread_id):
+            raise ProjectArtifactOwnerError("device path is outside this confirmed device and thread")
+        _validate_routine_parts(parts, thread_id)
+        _check_device_path_scope(ctx, root, key, parts)
 
     if project_id == "unresolved":
         allowed_read = (not writing and root == "project-bindings" and len(parts) == 3
@@ -287,8 +349,102 @@ def _windows_current_user_sid() -> str:
     import ctypes
     from ctypes import wintypes
 
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                          ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), _WINDOWS_TOKEN_QUERY,
+                                     ctypes.byref(token)):
+        raise OSError(ctypes.get_last_error(), "current Windows user cannot be verified")
+    try:
+        return _windows_token_user_sid(token, advapi32, kernel32)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def _windows_token_information(token: object, advapi32: object, information_class: int) -> object:
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID,
+                                             wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    needed = wintypes.DWORD()
+    advapi32.GetTokenInformation(token, information_class, None, 0, ctypes.byref(needed))
+    if needed.value == 0:
+        raise OSError(ctypes.get_last_error(), "Windows token information cannot be verified")
+    buffer = ctypes.create_string_buffer(needed.value)
+    if not advapi32.GetTokenInformation(token, information_class, buffer, needed.value,
+                                        ctypes.byref(needed)):
+        raise OSError(ctypes.get_last_error(), "Windows token information cannot be verified")
+    return buffer
+
+
+def _windows_token_user_sid(token: object, advapi32: object, kernel32: object) -> str:
+    import ctypes
+    from ctypes import wintypes
+
     class _SidAndAttributes(ctypes.Structure):
         _fields_ = [("sid", wintypes.LPVOID), ("attributes", wintypes.DWORD)]
+
+    user = _SidAndAttributes.from_buffer(_windows_token_information(token, advapi32, 1))
+    if not user.sid:
+        raise OSError("current Windows user SID is unavailable")
+    return _windows_sid_to_text(user.sid, advapi32, kernel32)
+
+
+def _windows_token_elevation_type(token: object, advapi32: object) -> int:
+    import ctypes
+    from ctypes import wintypes
+
+    value = wintypes.DWORD.from_buffer(_windows_token_information(token, advapi32, 18)).value
+    if value not in (1, 2, 3):
+        raise OSError("Windows token elevation type is unavailable")
+    return value
+
+
+def _windows_token_group_attributes(token: object, advapi32: object, kernel32: object,
+                                    group_sid: str) -> int | None:
+    import ctypes
+    from ctypes import wintypes
+
+    class _SidAndAttributes(ctypes.Structure):
+        _fields_ = [("sid", wintypes.LPVOID), ("attributes", wintypes.DWORD)]
+
+    class _TokenGroups(ctypes.Structure):
+        _fields_ = [("count", wintypes.DWORD), ("groups", _SidAndAttributes * 1)]
+
+    buffer = _windows_token_information(token, advapi32, 2)
+    header = _TokenGroups.from_buffer(buffer)
+    groups_offset = _TokenGroups.groups.offset
+    group_count = header.count
+    if group_count == 0:
+        return None
+    group_size = ctypes.sizeof(_SidAndAttributes)
+    if groups_offset + group_count * group_size > len(buffer):
+        raise OSError("Windows token groups are incomplete")
+    groups = (_SidAndAttributes * group_count).from_buffer(buffer, groups_offset)
+    for group in groups:
+        if not group.sid or not _same_windows_owner(
+                _windows_sid_to_text(group.sid, advapi32, kernel32), group_sid):
+            continue
+        return group.attributes
+    return None
+
+
+def _windows_group_is_enabled(attributes: int | None) -> bool:
+    return (attributes is not None and bool(attributes & 0x00000004)
+            and not bool(attributes & 0x00000010))
+
+
+def _windows_current_user_administrator_token_state() -> tuple[int, int | None, int | None]:
+    import ctypes
+    from ctypes import wintypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -298,26 +454,46 @@ def _windows_current_user_sid() -> str:
     advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD,
                                           ctypes.POINTER(wintypes.HANDLE)]
     advapi32.OpenProcessToken.restype = wintypes.BOOL
-    advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID,
-                                             wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
-    advapi32.GetTokenInformation.restype = wintypes.BOOL
     token = wintypes.HANDLE()
-    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), _WINDOWS_TOKEN_QUERY,
+                                     ctypes.byref(token)):
         raise OSError(ctypes.get_last_error(), "current Windows user cannot be verified")
     try:
-        needed = wintypes.DWORD()
-        advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
-        if needed.value == 0:
-            raise OSError(ctypes.get_last_error(), "current Windows user cannot be verified")
-        buffer = ctypes.create_string_buffer(needed.value)
-        if not advapi32.GetTokenInformation(token, 1, buffer, needed.value, ctypes.byref(needed)):
-            raise OSError(ctypes.get_last_error(), "current Windows user cannot be verified")
-        user = _SidAndAttributes.from_buffer(buffer)
-        if not user.sid:
-            raise OSError("current Windows user SID is unavailable")
-        return _windows_sid_to_text(user.sid, advapi32, kernel32)
+        current_sid = _windows_token_user_sid(token, advapi32, kernel32)
+        elevation_type = _windows_token_elevation_type(token, advapi32)
+        current_group_attributes = _windows_token_group_attributes(
+            token, advapi32, kernel32, _WINDOWS_ADMINISTRATORS_SID
+        )
+        if elevation_type == 3:
+            class _LinkedToken(ctypes.Structure):
+                _fields_ = [("token", wintypes.HANDLE)]
+
+            linked_value = _LinkedToken.from_buffer(
+                _windows_token_information(token, advapi32, 19)
+            ).token
+            if not linked_value:
+                raise OSError("linked Windows token is unavailable")
+            linked_handle = wintypes.HANDLE(linked_value)
+            try:
+                if (_windows_token_user_sid(linked_handle, advapi32, kernel32) != current_sid
+                        or _windows_token_elevation_type(linked_handle, advapi32) != 2):
+                    return elevation_type, current_group_attributes, None
+                linked_group_attributes = _windows_token_group_attributes(
+                    linked_handle, advapi32, kernel32, _WINDOWS_ADMINISTRATORS_SID
+                )
+                return elevation_type, current_group_attributes, linked_group_attributes
+            finally:
+                kernel32.CloseHandle(linked_handle)
+        if elevation_type in (1, 2):
+            return elevation_type, current_group_attributes, current_group_attributes
+        return elevation_type, current_group_attributes, None
     finally:
         kernel32.CloseHandle(token)
+
+
+def _windows_current_user_is_local_administrator() -> bool:
+    _, _, membership_attributes = _windows_current_user_administrator_token_state()
+    return _windows_group_is_enabled(membership_attributes)
 
 
 def _windows_owner_sid(path: Path, info: os.stat_result) -> str:
@@ -359,6 +535,31 @@ def _same_windows_owner(owner_sid: str, current_sid: str) -> bool:
     return owner_sid.casefold() == current_sid.casefold()
 
 
+def _windows_administrator_owner_path(path: Path, confirmed_root: Path | None) -> bool:
+    if not isinstance(path, Path) or not path.is_absolute():
+        return False
+    if not isinstance(confirmed_root, Path) or not confirmed_root.is_absolute():
+        return False
+    if any(part == os.pardir for part in path.parts + confirmed_root.parts):
+        return False
+    try:
+        candidate = os.path.normcase(os.path.abspath(os.fspath(path)))
+        root = os.path.normcase(os.path.abspath(os.fspath(confirmed_root)))
+    except (OSError, TypeError, ValueError):
+        return False
+    return candidate in (root, os.path.normcase(os.path.join(root, ".gitignore")))
+
+
+def _windows_owner_is_accepted(owner_sid: str, current_sid: str, *, path: Path,
+                               confirmed_root: Path | None,
+                               current_user_is_administrator: bool | None = False) -> bool:
+    if _same_windows_owner(owner_sid, current_sid):
+        return True
+    return (_windows_administrator_owner_path(path, confirmed_root)
+            and current_user_is_administrator is True
+            and _same_windows_owner(owner_sid, _WINDOWS_ADMINISTRATORS_SID))
+
+
 def _require_windows_directory_access(path: Path, info: os.stat_result, access: int) -> None:
     if os.name != "nt":
         return
@@ -370,14 +571,26 @@ def _require_windows_directory_access(path: Path, info: os.stat_result, access: 
         raise ProjectArtifactOwnerError("current Windows user cannot safely write this artifact directory") from exc
 
 
-def _require_current_owner(path: Path, info: os.stat_result) -> None:
+def _require_current_owner(path: Path, info: os.stat_result, *,
+                           confirmed_root: Path | None = None) -> None:
     if os.name == "nt":
         try:
             owner_sid = _windows_owner_sid(path, info)
             current_sid = _windows_current_user_sid()
         except OSError as exc:
             raise ProjectArtifactOwnerError("current Windows artifact owner cannot be verified") from exc
-        if not _same_windows_owner(owner_sid, current_sid):
+        is_administrator_owner_path = _windows_administrator_owner_path(path, confirmed_root)
+        try:
+            is_local_administrator = (
+                is_administrator_owner_path
+                and _same_windows_owner(owner_sid, _WINDOWS_ADMINISTRATORS_SID)
+                and _windows_current_user_is_local_administrator()
+            )
+        except OSError as exc:
+            raise ProjectArtifactOwnerError("current Windows artifact owner cannot be verified") from exc
+        if not _windows_owner_is_accepted(
+                owner_sid, current_sid, path=path, confirmed_root=confirmed_root,
+                current_user_is_administrator=is_local_administrator):
             raise ProjectArtifactOwnerError("project artifact path is owned by another user")
     elif hasattr(os, "geteuid") and info.st_uid != os.geteuid():
         raise ProjectArtifactOwnerError("project artifact path is owned by another user")
@@ -387,14 +600,15 @@ def _same_file(first: os.stat_result, second: os.stat_result) -> bool:
     return first.st_dev == second.st_dev and first.st_ino == second.st_ino
 
 
-def _require_regular_file(path: Path, info: os.stat_result) -> os.stat_result:
+def _require_regular_file(path: Path, info: os.stat_result, *,
+                          confirmed_root: Path | None = None) -> os.stat_result:
     if _is_reparse_point(path, info):
         raise ProjectArtifactPathError("artifact file is a symlink or reparse point")
     if not stat.S_ISREG(info.st_mode):
         raise ProjectArtifactPathError("artifact path is not a regular file")
     if info.st_nlink != 1:
         raise ProjectArtifactPathError("artifact file has hard links")
-    _require_current_owner(path, info)
+    _require_current_owner(path, info, confirmed_root=confirmed_root)
     return info
 
 
@@ -414,7 +628,7 @@ def _check_path_components(root: Path, cux_root: Path, target: Path, *, create_p
         root_info = _io_path(root).lstat()
         if _is_reparse_point(root, root_info) or not stat.S_ISDIR(root_info.st_mode):
             raise ProjectArtifactPathError("project root changed before artifact directory creation")
-        _require_current_owner(root, root_info)
+        _require_current_owner(root, root_info, confirmed_root=root)
         _require_windows_directory_access(root, root_info, _WINDOWS_FILE_ADD_SUBDIRECTORY)
         try:
             _io_path(cux_root).mkdir(mode=0o700)
@@ -518,6 +732,96 @@ def read_project_artifact(ctx: ProjectContext, relative: str) -> bytes:
         os.close(descriptor)
 
 
+def _unique_json_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate marker field")
+        result[key] = value
+    return result
+
+
+def _device_unit_marker_owner(ctx: ProjectContext, unit: str) -> str | None:
+    marker_relative = "migrations/" + hashlib.sha256(unit.encode("utf-8")).hexdigest() + ".json"
+    try:
+        raw = read_project_artifact(ctx, marker_relative)
+    except FileNotFoundError:
+        return None
+    try:
+        envelope = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_pairs)
+        if (not isinstance(envelope, dict) or set(envelope) != {"body", "sha256"}
+                or not isinstance(envelope["body"], dict)):
+            raise ValueError("invalid unit marker envelope")
+        body = envelope["body"]
+        canonical = (json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        if (not isinstance(envelope["sha256"], str)
+                or hashlib.sha256(canonical).hexdigest() != envelope["sha256"]
+                or body.get("version") != 1 or body.get("unit") != unit
+                or body.get("project_id") != ctx.project_id or body.get("host_id") != ctx.host_id
+                or body.get("thread_id") != unit.split("/")[2]
+                or body.get("state") not in {"authorized", "started", "complete"}
+                or not isinstance(body.get("device_id"), str)):
+            raise ValueError("unit marker identity or integrity mismatch")
+        return body["device_id"]
+    except (UnicodeError, ValueError, TypeError, KeyError) as exc:
+        raise ProjectArtifactOwnerError("device path has an invalid Routine unit marker") from exc
+
+
+def _check_exact_component_case(parent: Path, expected: str) -> bool:
+    info = _existing_info(parent)
+    if info is None:
+        return False
+    if _is_reparse_point(parent, info) or not stat.S_ISDIR(info.st_mode):
+        raise ProjectArtifactPathError("device path ancestor is not a regular directory")
+    # Let the volume resolve the name. A case-sensitive sibling is independent.
+    if _existing_info(parent / expected) is None:
+        return False
+    if not any(entry.name == expected for entry in _io_path(parent).iterdir()):
+        raise ProjectArtifactOwnerError("device path has a case-insensitive legacy alias")
+    return True
+
+
+def _check_device_path_scope(ctx: ProjectContext, tree: str, key: str,
+                             parts: tuple[str, ...]) -> None:
+    """Check only this exact device unit before its path can be used."""
+    unit_size = 3 if tree == "routine-primary" else 4
+    root, cux_root, _ = _resolved_project_root(ctx)
+    marker_owner = None
+    if len(parts) >= unit_size:
+        unit = "/".join(parts[:unit_size])
+        marker_owner = _device_unit_marker_owner(ctx, unit)
+        if marker_owner is not None and marker_owner != ctx.device_id:
+            raise ProjectArtifactOwnerError("device path is claimed by a different confirmed device")
+    unit_path = cux_root.joinpath(*parts[:3])
+    _check_path_components(root, cux_root, unit_path, create_parent=False)
+    # An authorized unit may have no data directory yet. Its persistent lock
+    # records the spelling used at attestation, even when marker hashes differ.
+    lock_tree = cux_root / "locks" / ctx.host_id / tree
+    _check_path_components(root, cux_root, lock_tree / key, create_parent=False)
+    _check_exact_component_case(lock_tree, key)
+    if not _check_exact_component_case(root, cux_root.name):
+        return
+    if not _check_exact_component_case(cux_root, tree):
+        return
+    tree_path = cux_root / tree
+    if not _check_exact_component_case(tree_path, key):
+        return
+    device_path = tree_path / key
+    if not _check_exact_component_case(device_path, ctx.thread_id):
+        return
+    if len(parts) >= 4 and parts[3] != ".unit":
+        thread_path = device_path / ctx.thread_id
+        if not _check_exact_component_case(thread_path, parts[3]):
+            return
+
+    has_device_member = len(parts) >= unit_size and (tree == "credentials" or len(parts) > unit_size)
+    if ":" in ctx.device_id and marker_owner is None and has_device_member:
+        target = cux_root.joinpath(*parts)
+        info = _existing_info(target)
+        if info is not None:
+            raise ProjectArtifactOwnerError("unmarked device artifact conflicts with a legacy path")
+
+
 def _open_lock_file(path: Path) -> int:
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -599,6 +903,8 @@ def project_lock(
     _, _, _, host_id, _ = _context(ctx)
     parts = _relative_parts(relative)
     _validate_scope(ctx, parts, writing=True)
+    if parts[0] in {"credentials", "routine-primary"} and parts[-1] != ".unit":
+        raise ProjectArtifactPathError("Routine lock requires its unit lock path")
     _require_shared_owner(ctx, relative, parts)
     lock_relative = "/".join(("locks", host_id, *parts[:-1], parts[-1] + ".lock"))
     lock_path = project_artifact_path(
@@ -614,6 +920,9 @@ def project_lock(
         else:
             _lock_descriptor(descriptor, blocking=False)
         try:
+            if parts[0] in {"credentials", "routine-primary"}:
+                # Another first use may have created the lock hierarchy first.
+                _check_device_path_scope(ctx, parts[0], parts[1], parts)
             yield None
         finally:
             _unlock_descriptor(descriptor)
@@ -642,6 +951,17 @@ def atomic_write_project_artifact(
     if (expected_previous is not _UNSPECIFIED_EXPECTED_REVISION
             and expected_previous is not None and not isinstance(expected_previous, bytes)):
         raise TypeError("expected_previous must be bytes or None")
+
+    parts = _relative_parts(relative)
+    _validate_scope(ctx, parts, writing=True)
+    if parts[0].casefold() in {"credentials", "routine-primary"}:
+        _, _, _, _, device_id = _context(ctx)
+        if device_id is not None and ":" in device_id:
+            unit_size = 3 if parts[0] == "routine-primary" else 4
+            owner = (_device_unit_marker_owner(ctx, "/".join(parts[:unit_size]))
+                     if len(parts) >= unit_size else None)
+            if owner != device_id:
+                raise ProjectArtifactOwnerError("device unit must be attested before its first write")
 
     path = project_artifact_path(ctx, relative, create_parent=True)
     parent = path.parent

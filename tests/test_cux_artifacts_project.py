@@ -197,6 +197,62 @@ class ProjectArtifactTests(unittest.TestCase):
         self.assertTrue(artifacts._same_windows_owner("S-1-5-21-1001", "S-1-5-21-1001"))
         self.assertFalse(artifacts._same_windows_owner("S-1-5-21-1002", "S-1-5-21-1001"))
 
+    def test_windows_administrator_owner_exception_is_path_and_membership_scoped(self):
+        root = Path(os.path.abspath("confirmed-project"))
+        administrator_sid = "S-1-5-32-544"
+        current_sid = "S-1-5-21-1001"
+        allowed_paths = (("root", root), ("root .gitignore", root / ".gitignore"))
+        denied_paths = (
+            (".cux", root / ".cux"),
+            (".cux child", root / ".cux" / "state.json"),
+            ("nested ignore", root / "nested" / ".gitignore"),
+            ("other root", root.parent / "other-project"),
+            ("traversal", root / "nested" / ".." / ".gitignore"),
+        )
+
+        for label, path in allowed_paths:
+            with self.subTest(path=label):
+                self.assertFalse(artifacts._windows_owner_is_accepted(
+                    administrator_sid, current_sid,
+                    path=path,
+                    confirmed_root=root,
+                    current_user_is_administrator=False,
+                ))
+                self.assertFalse(artifacts._windows_owner_is_accepted(
+                    administrator_sid, current_sid,
+                    path=path,
+                    confirmed_root=root,
+                    current_user_is_administrator=None,
+                ))
+
+        for label, path in denied_paths:
+            with self.subTest(path=label):
+                self.assertFalse(artifacts._windows_owner_is_accepted(
+                    administrator_sid, current_sid,
+                    path=path,
+                    confirmed_root=root,
+                    current_user_is_administrator=None,
+                ))
+
+        self.assertTrue(artifacts._windows_owner_is_accepted(
+            current_sid, current_sid,
+            path=root / ".cux" / "state.json",
+            confirmed_root=root,
+            current_user_is_administrator=None,
+        ))
+        self.assertFalse(artifacts._windows_owner_is_accepted(
+            "S-1-5-21-1002", current_sid,
+            path=root,
+            confirmed_root=root,
+            current_user_is_administrator=None,
+        ))
+        self.assertFalse(artifacts._windows_owner_is_accepted(
+            administrator_sid, current_sid,
+            path=root,
+            confirmed_root=None,
+            current_user_is_administrator=None,
+        ))
+
     def test_hard_linked_regular_file_is_rejected(self):
         with self.bound_context() as (ctx, _, _):
             path = artifacts.atomic_write_project_artifact(ctx, "state/linked.json", b"one")

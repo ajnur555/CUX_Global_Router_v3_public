@@ -79,7 +79,9 @@ def _verified_root(project, value: Path) -> Path:
             info = project._io_path(component).lstat()
             if project._is_reparse_point(component, info):
                 raise ProjectGitPolicyError("confirmed project root contains a link")
-        project._require_current_owner(root, project._io_path(root).lstat())
+        project._require_current_owner(
+            root, project._io_path(root).lstat(), confirmed_root=root
+        )
     except ProjectGitPolicyError:
         raise
     except (OSError, ValueError, RuntimeError) as exc:
@@ -120,7 +122,7 @@ def _repository_root(project, root: Path) -> Path:
     return repository_root
 
 
-def _read_file(project, path: Path) -> tuple[os.stat_result | None, bytes | None]:
+def _read_file(project, path: Path, root: Path) -> tuple[os.stat_result | None, bytes | None]:
     io_path = project._io_path(path)
     try:
         before = io_path.lstat()
@@ -131,7 +133,7 @@ def _read_file(project, path: Path) -> tuple[os.stat_result | None, bytes | None
     try:
         if project._is_reparse_point(path, before):
             raise ProjectGitPolicyError("project .gitignore contains a link")
-        project._require_regular_file(path, before)
+        project._require_regular_file(path, before, confirmed_root=root)
         descriptor = os.open(
             io_path,
             os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0),
@@ -209,7 +211,7 @@ def _append_root_rule(project, root: Path, before: os.stat_result | None, origin
             current = io_path.lstat()
             if project._is_reparse_point(path, current) or not project._same_file(created, current):
                 raise ProjectGitPolicyError("project .gitignore changed during creation")
-            project._require_regular_file(path, current)
+            project._require_regular_file(path, current, confirmed_root=root)
             _write_all(descriptor, rule + b"\n")
             os.fsync(descriptor)
         except ProjectGitPolicyError:
@@ -231,7 +233,7 @@ def _append_root_rule(project, root: Path, before: os.stat_result | None, origin
             if (project._is_reparse_point(path, current) or not project._same_file(before, current)
                     or not project._same_file(before, opened)):
                 raise ProjectGitPolicyError("project .gitignore changed during binding")
-            project._require_regular_file(path, current)
+            project._require_regular_file(path, current, confirmed_root=root)
             os.lseek(descriptor, 0, os.SEEK_SET)
             chunks = []
             while True:
@@ -281,9 +283,9 @@ def ensure_project_cux_excluded(project_root: Path, *, project, repair: bool = F
         raise ProjectGitPolicyError("project .cux contains tracked Git paths")
 
     ignore_path = root / ".gitignore"
-    before, original = _read_file(project, ignore_path)
+    before, original = _read_file(project, ignore_path, root)
     active = _root_ignore_is_active(root, repository_root)
-    current, current_data = _read_file(project, ignore_path)
+    current, current_data = _read_file(project, ignore_path, root)
     if before is None:
         if current is not None:
             raise ProjectGitPolicyError("project .gitignore changed during Git check")

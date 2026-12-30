@@ -18,10 +18,7 @@ import cux_macos_keychain as macos_keychain
 from cux_routine_client_device_grants import RoutineError
 
 
-_PROFILE = r"(?:author|reader|coordinator|designer|security)"
-_WINDOWS_NAME = re.compile(
-    rf"(?:legacy-{_PROFILE}-binding|primary-(?:{_PROFILE}-pregrant|[a-f0-9]{{32}})|[a-f0-9]{{64}}|"
-    r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?:\.(?:reader|author|pregrant))?)\.dpapi")
+_WINDOWS_NAME = project._ROUTINE_WINDOWS_NAME
 
 
 def context(identity=None, *, actor=None, error=RoutineError):
@@ -42,12 +39,14 @@ def context(identity=None, *, actor=None, error=RoutineError):
 
 
 def _root(ctx, kind):
-    return f"{kind}/{ctx.device_id}/{ctx.thread_id}"
+    return f"{kind}/{project.device_key(ctx.device_id)}/{ctx.thread_id}"
 
 
 def credential_path(actor, name, *, identity=None, create_parent=False, error=RoutineError):
     ctx = context(identity, actor=actor, error=error)
     try:
+        if project._relative_parts(name) != (name,):
+            raise ValueError("credential name must be one component")
         return project.project_artifact_path(ctx, _root(ctx, "credentials") + "/" + name,
                                              create_parent=create_parent)
     except (OSError, ValueError) as exc:
@@ -57,6 +56,8 @@ def credential_path(actor, name, *, identity=None, create_parent=False, error=Ro
 def record_path(identity, name, *, create_parent=False, error=RoutineError):
     ctx = context(identity, error=error)
     try:
+        if project._relative_parts(name) != (name,) or name == ".unit":
+            raise ValueError("record name must be one component")
         return project.project_artifact_path(ctx, _root(ctx, "routine-primary") + "/" + name,
                                              create_parent=create_parent)
     except (OSError, ValueError) as exc:
@@ -80,11 +81,11 @@ def _check_names(ctx, unit, members):
     if unit == _root(ctx, "routine-primary"):
         extra = set(members) - primary_members(ctx).keys()
         if (not primary_members(ctx).keys() <= members.keys() or len(extra) > 1
-                or any(not re.fullmatch(r"primary-[a-f0-9]{32}-verified\.json", n) for n in extra)):
+                or any(not project._ROUTINE_VERIFIED_NAME.fullmatch(n) for n in extra)):
             raise RoutineError("unexpected primary composition")
     elif (len(parts) != 4 or unit != _root(ctx, "credentials") + "/" + parts[-1]
           or set(members) != {"."} or not (
-              sys.platform == "darwin" and re.fullmatch(r"[0-9a-f]{64}\.keychain", parts[-1])
+              sys.platform == "darwin" and project._ROUTINE_KEYCHAIN_NAME.fullmatch(parts[-1])
               or sys.platform == "win32" and _WINDOWS_NAME.fullmatch(parts[-1]))):
         raise RoutineError("unexpected Routine credential unit")
     project.project_artifact_path(ctx, unit)
@@ -197,6 +198,7 @@ def attest_unit(ctx, unit, evidence):
 
 
 def _read(ctx, unit, *, keychain=None, retiring=False):
+    _check_names(ctx, unit, primary_members(ctx) if unit == _root(ctx, "routine-primary") else {".": None})
     marker, snapshot = migration._read_marker(ctx, unit)
     _check_sources(ctx, unit, marker["kind"], marker["sources"])
     migration._text(marker["evidence_ref"])

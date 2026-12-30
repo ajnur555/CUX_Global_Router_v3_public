@@ -36,6 +36,12 @@ def _id(value):
     return text
 
 
+def _project_id(value):
+    if isinstance(value, str) and re.fullmatch(r"local-[0-9a-f]{32}", value):
+        return value
+    return _id(value)
+
+
 def _text(value):
     if not isinstance(value, str) or not value.strip() or len(value) > 1024 or any(c in value for c in "\r\n\x00"):
         raise BindingError("invalid evidence")
@@ -238,7 +244,7 @@ def _verify(body, session, host_id):
             or not set(map(os.path.normcase, body["project_roots"])).issubset(
                 set(map(os.path.normcase, session["runtime_roots"])) )):
         raise BindingError("binding project roots changed")
-    _id(body.get("project_id"))
+    _project_id(body.get("project_id"))
     _text(body.get("native_host_id"))
     _text(body.get("native_ref"))
     if not isinstance(body.get("owners"), dict):
