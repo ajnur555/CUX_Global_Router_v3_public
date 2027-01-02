@@ -128,9 +128,11 @@
         "cux-v3/tools/cux_inventory_*.py",
         "cux-v3/tools/cux_zones.py",
         "cux-v3/tools/cux_zones_*.py",
+        "cux-v3/tools/cux_trace.py",
         "tests/test_cux_stream_guard.py",
         "tests/test_cux_stream_guard_*.py",
         "tests/test_cux_inventory*.py",
+        "tests/test_cux_trace.py",
         "tests/test_cux_zones*.py"
       ],
       "legacy_freeze": [
@@ -157,6 +159,7 @@
     "telemetry": {
       "clean_zone": [
         "cux-v3/tools/validate-task-state.ps1",
+        "cux-v3/tools/cux_pulse.py",
         "scripts/validate-task-state.ps1",
         "scripts/daily-learning-review.ps1",
         "scripts/record-routing.ps1",
@@ -164,6 +167,7 @@
         "shared-state/README.md",
         "tests/check-routing-v2.py",
         "tests/run-routing-v2-tests.ps1",
+        "tests/test_cux_pulse.py",
         "public-overrides/tests/check-routing-v2.py"
       ],
       "legacy_freeze": []
