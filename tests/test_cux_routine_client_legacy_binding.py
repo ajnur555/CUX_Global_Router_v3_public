@@ -30,7 +30,7 @@ class LinuxLegacyBindingTests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         self.tmp = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.stack.enter_context(patch.dict(os.environ, {"XDG_DATA_HOME": str(self.tmp)}))
-        self.item = identity()
+        self.item = replace(identity(), native_project_id="local-" + "d" * 32)
         previous_cwd = Path.cwd()
         self.addCleanup(os.chdir, previous_cwd)
         self.stack.enter_context(patch.dict(os.environ, CODEX_HOME=str(self.tmp / "codex"),

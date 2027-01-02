@@ -9,6 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cux-v3" / "tools"))
 import cux_windows_dpapi as dpapi
 import cux_routine_client_device_grants as wire
+from cux_routine_evidence_legacy import LEGACY_DCS1_ENTROPY_CONTEXT_PREFIX
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows CurrentUser DPAPI required")
@@ -28,7 +29,10 @@ class WindowsDpapiTests(unittest.TestCase):
                         entropy=b"different-entropy")
 
     def test_synthetic_designer_and_separate_standard_slot(self):
-        context = b"CUX/DEV-Center/example-appointment/example-thread/example-workspace"
+        context = (LEGACY_DCS1_ENTROPY_CONTEXT_PREFIX +
+                   "example-appointment/example-thread/example-workspace").encode("ascii")
+        self.assertEqual(hashlib.sha256(context).hexdigest(),
+                         "9adb7c6ac8aead4e64047e902063b4b86e6eda6bcfad6360670f9f1d30449221")
         entropy = hashlib.sha256(context).digest()
         historical = b"dcs1." + b"a" * 64
         self.assertIsNotNone(re.fullmatch(rb"dcs1\.[0-9a-f]{64}", historical))

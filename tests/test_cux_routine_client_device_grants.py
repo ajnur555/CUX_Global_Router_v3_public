@@ -387,6 +387,20 @@ class G8ReceiptProjectionTests(unittest.TestCase):
 
 
 class DeviceGrantTests(unittest.TestCase):
+    def test_native_project_id_accepts_complete_local_or_canonical_uuid_only(self):
+        local = "local-" + "a" * 32
+        native_uuid = "11111111-1111-4111-8111-aaaaaaaaaaaa"
+        for value in (local, native_uuid):
+            with self.subTest(value=value):
+                self.assertEqual(grants._native_project_id(value), value)
+                grants._identity({"native_project_id": value}, {"native_project_id"})
+        invalid = ("local-" + "a" * 31, local + "a", "local-" + "a" * 31 + "g",
+                   "local-" + "A" * 32, " " + local, local + "x", local + "\n",
+                   "local", native_uuid.upper())
+        for value in invalid:
+            with self.subTest(invalid=value), self.assertRaises(grants.RoutineError):
+                grants._identity({"native_project_id": value}, {"native_project_id"})
+
     def test_unmarked_legacy_stage_requires_created_revision_evidence(self):
         source = str(uuid.uuid4())
         operation = str(uuid.uuid5(uuid.UUID(source), "a" * 64))
@@ -494,8 +508,9 @@ class DeviceGrantTests(unittest.TestCase):
         keys = ["a" * 32, "b" * 32]
         pairs = sorted((hashlib.sha256(key.encode("ascii")).hexdigest(), key) for key in keys)
         identity = {"project_id": "project", "direction_id": "direction", "device_id": "device",
-                    "native_project_id": "native", "thread_id": "thread", "principal_user_id": "user"}
-        restrictions = {"project_id": "project", "device_id": "device", "native_project_id": "native",
+                    "native_project_id": str(uuid.uuid4()), "thread_id": "thread", "principal_user_id": "user"}
+        restrictions = {"project_id": "project", "device_id": "device",
+                        "native_project_id": identity["native_project_id"],
                         "approval_ref": "approval", "deny": [], "not_before": None,
                         "expires_at": None, "conditions": {"flag": 1}}
         document = {**identity, "request_id": str(uuid.uuid4()), "approval_ref": "approval",
@@ -518,7 +533,7 @@ class DeviceGrantTests(unittest.TestCase):
 
     def test_utc_boundary_spellings_preserve_request_bytes_and_digest(self):
         identity = {"project_id": "project", "direction_id": "direction", "device_id": "device",
-                    "native_project_id": "native", "thread_id": "thread", "principal_user_id": "user"}
+                    "native_project_id": str(uuid.uuid4()), "thread_id": "thread", "principal_user_id": "user"}
         cases = (("2030-01-01T00:00:00Z", "2031-01-01T00:00:00Z"),
                  ("2030-01-01T00:00:00+00:00", "2031-01-01T00:00:00+00:00"),
                  ("2030-01-01T00:00:00Z", "2031-01-01T00:00:00+00:00"),
@@ -526,7 +541,7 @@ class DeviceGrantTests(unittest.TestCase):
         for not_before, expires_at in cases:
             with self.subTest(not_before=not_before, expires_at=expires_at):
                 restrictions = {"project_id": "project", "device_id": "device",
-                                "native_project_id": "native", "approval_ref": "approval", "deny": [],
+                                "native_project_id": identity["native_project_id"], "approval_ref": "approval", "deny": [],
                                 "not_before": not_before, "expires_at": expires_at, "conditions": {}}
                 document = {**identity, "request_id": str(uuid.uuid4()), "approval_ref": "approval",
                             "bindings": [{"profile": "author", "scope": ["records.read"],
@@ -552,11 +567,11 @@ class DeviceGrantTests(unittest.TestCase):
 
     def test_utc_restrictions_reject_nonzero_offsets_and_invalid_ranges(self):
         identity = {"project_id": "project", "direction_id": "direction", "device_id": "device",
-                    "native_project_id": "native", "thread_id": "thread", "principal_user_id": "user"}
+                    "native_project_id": str(uuid.uuid4()), "thread_id": "thread", "principal_user_id": "user"}
 
         def document(not_before, expires_at):
             restrictions = {"project_id": "project", "device_id": "device",
-                            "native_project_id": "native", "approval_ref": "approval", "deny": [],
+                            "native_project_id": identity["native_project_id"], "approval_ref": "approval", "deny": [],
                             "not_before": not_before, "expires_at": expires_at, "conditions": {}}
             return {**identity, "request_id": str(uuid.uuid4()), "approval_ref": "approval",
                     "bindings": [{"profile": "author", "scope": ["records.read"],
@@ -1302,8 +1317,12 @@ class DeviceGrantTransportTests(unittest.TestCase):
                 with self.assertRaises(core.RoutineError):
                     transport.request("me", ["a" * 43], identity=identity)
                 request = send.call_args.args[0]
-                self.assertEqual(request.full_url,
-                    "https://dev.<PRIVATE_DOMAIN>/api/project/device-grants/me?project_id=project&direction_id=direction&device_id=device")
+                path, separator, params = request.selector.partition("?")
+                self.assertEqual(request.type, "https")
+                self.assertEqual(path, "/api/project/device-grants/me")
+                self.assertEqual(separator, "?")
+                self.assertEqual(params, "project_id=project&direction_id=direction&device_id=device")
+                self.assertEqual(request.full_url, core._ORIGIN + request.selector)
                 self.assertEqual(json.loads(request.get_header("X-panel-grant-keys")), ["a" * 43])
                 send.assert_called_once()
 

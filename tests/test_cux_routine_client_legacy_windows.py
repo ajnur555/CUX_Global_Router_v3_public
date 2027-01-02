@@ -24,6 +24,7 @@ sys.path.insert(0, str(_PRIVATE / "cux-v3" / "tools"))
 import cux_routine_client as core
 import cux_routine_client_device_grants as grants
 import cux_routine_evidence as evidence
+from cux_routine_evidence_legacy import LEGACY_DCS1_ENTROPY_CONTEXT_PREFIX
 from test_cux_routine_client_device_grants import bind_actor, machine_root
 
 
@@ -152,7 +153,8 @@ class WindowsHistoricalSourceTests(unittest.TestCase):
         workspace_id = str(uuid.uuid4())
         source_path = root / "historical.dpapi"
         if source_kind == "designer-dcs1-v1":
-            entropy_context = "CUX/DEV-Center/{}/{}/{}".format(
+            entropy_context = "{}{}/{}/{}".format(
+                LEGACY_DCS1_ENTROPY_CONTEXT_PREFIX,
                 appointment_id, item.thread_id, workspace_id)
             entropy = hashlib.sha256(entropy_context.encode("ascii")).digest()
             clear = (bad_clear if bad_clear is not None else source_key).encode("ascii")

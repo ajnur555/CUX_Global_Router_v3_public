@@ -37,7 +37,7 @@ def primary_account(identity, operation, core):
             or any(type(v) is not str or not v.strip() for v in core.asdict(identity).values())):
         raise core.RoutineError("invalid primary pre-grant binding")
     core._uuid(identity.thread_id)
-    core._uuid(identity.native_project_id)
+    core._native_project_id(identity.native_project_id)
     return core._document_hash(dict(purpose="primary-pregrant", identity=core.asdict(identity)))
 
 

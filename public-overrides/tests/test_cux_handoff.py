@@ -23,6 +23,8 @@ SUCCESSOR = "22222222-2222-4222-8222-222222222222"
 OTHER = "33333333-3333-4333-8333-333333333333"
 THIRD = "44444444-4444-4444-8444-444444444444"
 PROJECT = "project-alpha"
+HANDOFF_ROOT_KIND = next(key for key in artifacts._PRIVATE_ARTIFACT_ROOTS if key.endswith("_handoffs"))
+HANDOFF_ROOT = artifacts._PRIVATE_ARTIFACT_ROOTS[HANDOFF_ROOT_KIND]
 SUCCESSOR_TITLE = "CUX session v1.2"
 NATIVE_IDENTITY = {"host_id": "local", "project_id": PROJECT, "cwd": "F:\\GPT"}
 MIGRATION_SOURCE_IDENTITY = {
@@ -744,7 +746,7 @@ class HandoffTests(unittest.TestCase):
             for rejected in (
                 local / "CUXevil" / "tasks" / "request.json",
                 local / "CUX" / "tasks-sibling" / "request.json",
-                local / "CUX" / "Handoffs" / SOURCE / "request.json",
+                local.joinpath(*HANDOFF_ROOT) / SOURCE / "request.json",
             ):
                 with self.subTest(path=str(rejected)), self.assertRaises(handoff.HandoffError):
                     handoff._validate_request_file(rejected, local_app_data=str(local))
@@ -762,9 +764,8 @@ class HandoffTests(unittest.TestCase):
 
     def test_verified_codex_redirects_preserve_exact_relative_path(self):
         local = self.base / "local"
-        nominal = local / "CUX" / "Handoffs"
-        private = (local / "Packages" / artifacts._CODEX_PACKAGE_FAMILY_NAME
-                   / "LocalCache" / "Local" / "CUX" / "Handoffs")
+        nominal = local.joinpath(*HANDOFF_ROOT)
+        private = Path(local, "Packages", artifacts._CODEX_PACKAGE_FAMILY_NAME, "LocalCache", "Local", *HANDOFF_ROOT)
         real_resolve = artifacts._resolve_path
         for redirect_at in (nominal, nominal / SOURCE):
             api = FakeWindowsApi(local, family=artifacts._CODEX_PACKAGE_FAMILY_NAME)
@@ -787,13 +788,13 @@ class HandoffTests(unittest.TestCase):
                 self.assertEqual(handoff._windows_handoff_root(SOURCE), private / SOURCE)
                 self.assertEqual(handoff._safe_root(nominal / SOURCE), private / SOURCE)
                 self.assertEqual(artifacts._validate_allowlisted_artifact_path(
-                    nominal / SOURCE / "HANDOFF.md", root_kind="cux_handoffs",
+                    nominal / SOURCE / "HANDOFF.md", root_kind=HANDOFF_ROOT_KIND,
                     local_app_data=str(local)), private / SOURCE / "HANDOFF.md")
             api.assert_all_closed(expect_open=True)
 
     def test_verified_codex_existing_nominal_data_is_not_relocated(self):
         local = self.base / "local"
-        nominal = local / "CUX" / "Handoffs" / SOURCE
+        nominal = local.joinpath(*HANDOFF_ROOT) / SOURCE
         nominal.mkdir(parents=True)
         (nominal / "HANDOFF.md").write_text("existing", encoding="utf-8")
         api = FakeWindowsApi(local, family=artifacts._CODEX_PACKAGE_FAMILY_NAME)
@@ -805,16 +806,15 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(handoff._windows_handoff_root(SOURCE), nominal)
             self.assertEqual(handoff._safe_root(nominal), nominal)
             private = (local / "Packages" / artifacts._CODEX_PACKAGE_FAMILY_NAME
-                       / "LocalCache" / "Local" / "CUX" / "Handoffs" / SOURCE)
+                       / "LocalCache" / "Local" / HANDOFF_ROOT[0] / HANDOFF_ROOT[1] / SOURCE)
             self.assertEqual(handoff._safe_root(private), private)
         self.assertEqual((nominal / "HANDOFF.md").read_text(encoding="utf-8"), "existing")
         api.assert_all_closed(expect_open=True)
 
     def test_redirected_parent_keeps_existing_nominal_handoff(self):
         local = self.base / "local"
-        nominal = local / "CUX" / "Handoffs"
-        private = (local / "Packages" / artifacts._CODEX_PACKAGE_FAMILY_NAME
-                   / "LocalCache" / "Local" / "CUX" / "Handoffs")
+        nominal = local.joinpath(*HANDOFF_ROOT)
+        private = Path(local, "Packages", artifacts._CODEX_PACKAGE_FAMILY_NAME, "LocalCache", "Local", *HANDOFF_ROOT)
         receipt = nominal / SOURCE / "CREATION-RECEIPT.json"
         receipt.parent.mkdir(parents=True)
         receipt.write_text('{"state":"existing"}', encoding="utf-8")
@@ -863,13 +863,13 @@ class HandoffTests(unittest.TestCase):
 
     def test_private_root_rejects_other_redirects_and_tail_changes_before_io(self):
         local = self.base / "local"
-        nominal = local / "CUX" / "Handoffs"
+        nominal = local.joinpath(*HANDOFF_ROOT)
         private = (local / "Packages" / artifacts._CODEX_PACKAGE_FAMILY_NAME
-                   / "LocalCache" / "Local" / "CUX" / "Handoffs")
+                   / "LocalCache" / "Local" / HANDOFF_ROOT[0] / HANDOFF_ROOT[1])
         real_resolve = artifacts._resolve_path
         cases = ((nominal, local / "elsewhere" / "Handoffs"),
                  (nominal, local / "Packages" / "Other.App_family" / "LocalCache" / "Local"
-                  / "CUX" / "Handoffs"),
+                  / HANDOFF_ROOT[0] / HANDOFF_ROOT[1]),
                  (nominal / SOURCE, private / OTHER))
         for source, target in cases:
             api = FakeWindowsApi(local, family=artifacts._CODEX_PACKAGE_FAMILY_NAME)
@@ -913,7 +913,7 @@ class HandoffTests(unittest.TestCase):
     def test_durable_handoff_root_uses_only_verified_codex_private_equivalent(self):
         local = self.base / "local"
         expected = (
-            local / "CUX" / "Handoffs" / SOURCE
+            local.joinpath(*HANDOFF_ROOT) / SOURCE
         )
         api = FakeWindowsApi(local, family=artifacts._CODEX_PACKAGE_FAMILY_NAME)
         with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}), \
@@ -933,21 +933,21 @@ class HandoffTests(unittest.TestCase):
                 patch.object(artifacts.os, "getpid", return_value=700):
             self.assertEqual(
                 handoff._windows_handoff_root(SOURCE),
-                local / "CUX" / "Handoffs" / SOURCE,
+                local.joinpath(*HANDOFF_ROOT) / SOURCE,
             )
 
     def test_durable_handoff_root_blocks_foreign_package_and_reparse_before_write(self):
         local = self.base / "local"
         private_root = (
             local / "Packages" / artifacts._CODEX_PACKAGE_FAMILY_NAME / "LocalCache" / "Local"
-            / "CUX" / "Handoffs"
+            / HANDOFF_ROOT[0] / HANDOFF_ROOT[1]
         )
         cases = (
             FakeWindowsApi(local, family="Foreign.App_1234567890abc"),
             FakeWindowsApi(
                 local,
                 family=artifacts._CODEX_PACKAGE_FAMILY_NAME,
-                reparse_paths=(local / "CUX" / "Handoffs" / SOURCE,),
+                reparse_paths=(local.joinpath(*HANDOFF_ROOT) / SOURCE,),
             ),
         )
         for api in cases:
@@ -968,7 +968,7 @@ class HandoffTests(unittest.TestCase):
         local = self.base / "local"
         handoffs = (
             local / "Packages" / artifacts._CODEX_PACKAGE_FAMILY_NAME / "LocalCache" / "Local"
-            / "CUX" / "Handoffs"
+            / HANDOFF_ROOT[0] / HANDOFF_ROOT[1]
         )
         api = FakeWindowsApi(local, family=artifacts._CODEX_PACKAGE_FAMILY_NAME)
         with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}), \

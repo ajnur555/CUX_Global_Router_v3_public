@@ -24,6 +24,7 @@ class ProjectContext:
     thread_id: str
     host_id: str
     device_id: str | None
+    project_roots: tuple[str, ...] = ()
 
 
 def _id(value):
@@ -223,7 +224,8 @@ def _read(ctx, read_artifact):
 
 def _context(body):
     return ProjectContext(project_root=Path(body["project_root"]), project_id=body["project_id"],
-                          thread_id=body["thread_id"], host_id=body["host_id"], device_id=body["device_id"])
+                          thread_id=body["thread_id"], host_id=body["host_id"], device_id=body["device_id"],
+                          project_roots=tuple(body["project_roots"]))
 
 
 def _verify(body, session, host_id):
@@ -235,14 +237,24 @@ def _verify(body, session, host_id):
     if (body.get("version") != 1 or body.get("thread_id") != session["thread_id"]
             or body.get("host_id") != host_id or body.get("session_sha256") != session["session_sha256"]
             or body.get("runtime_roots") != session["runtime_roots"]
-            or not _same_path(body.get("cwd", ""), session["cwd"])
-            or not _same_path(body.get("project_root", ""), session["cwd"])
-            or not _same_path(_path(body.get("project_root")), session["cwd"])
-            or _roots(body.get("project_roots")) != body.get("project_roots")):
+            or not _same_path(body.get("cwd", ""), session["cwd"])):
         raise BindingError("binding does not match the current session or machine")
-    if (not any(_same_path(body["project_root"], item) for item in body["project_roots"])
-            or not set(map(os.path.normcase, body["project_roots"])).issubset(
-                set(map(os.path.normcase, session["runtime_roots"])) )):
+    raw_project_roots = body.get("project_roots")
+    project_root_value = body.get("project_root")
+    runtime_roots = set(map(os.path.normcase, session["runtime_roots"]))
+    if (not isinstance(raw_project_roots, list) or not raw_project_roots
+            or not all(isinstance(item, str) for item in raw_project_roots)
+            or not isinstance(project_root_value, str)):
+        raise BindingError("binding project roots changed")
+    raw_project_root_keys = list(map(os.path.normcase, raw_project_roots))
+    project_root_key = os.path.normcase(project_root_value)
+    if (len(set(raw_project_root_keys)) != len(raw_project_root_keys)
+            or not set(raw_project_root_keys).issubset(runtime_roots)
+            or project_root_key not in raw_project_root_keys
+            or os.path.normcase(session["cwd"]) not in raw_project_root_keys):
+        raise BindingError("binding project roots changed")
+    project_roots_value = _roots(raw_project_roots)
+    if project_roots_value != raw_project_roots:
         raise BindingError("binding project roots changed")
     _project_id(body.get("project_id"))
     _text(body.get("native_host_id"))
@@ -262,17 +274,33 @@ def _verify(body, session, host_id):
     return _context(body)
 
 
+def _find_binding(read_artifact, session, host_id):
+    """Find one exact host/thread binding among roots confirmed by this session."""
+    matches = []
+    for root in session["runtime_roots"]:
+        candidate = ProjectContext(project_root=Path(root), project_id="unresolved",
+                                   thread_id=session["thread_id"], host_id=host_id, device_id=None)
+        try:
+            body = _read(candidate, read_artifact)
+        except FileNotFoundError:
+            continue
+        ctx = _verify(body, session, host_id)
+        if not _same_path(str(ctx.project_root), root):
+            raise BindingError("binding is stored outside its confirmed project root")
+        matches.append((ctx, body))
+    if len(matches) > 1:
+        raise BindingError("project binding is ambiguous")
+    return matches[0] if matches else None
+
+
 def resolve_project_context(read_artifact, *, session_id=None, transcript_path=None, runtime_id=None):
-    """Read only the exact candidate at session_meta.cwd, or fail closed."""
+    """Resolve one exact host/thread binding from this session's confirmed roots."""
     session = _session(session_id, transcript_path, runtime_id)
     host_id = _machine_id()
-    # This candidate is not an authority: the existing binding must confirm it.
-    provisional = ProjectContext(project_root=Path(session["cwd"]), project_id="unresolved",
-                                 thread_id=session["thread_id"], host_id=host_id, device_id=None)
-    try:
-        return _verify(_read(provisional, read_artifact), session, host_id)
-    except FileNotFoundError as exc:
-        raise BindingError("binding unavailable") from exc
+    match = _find_binding(read_artifact, session, host_id)
+    if match is None:
+        raise BindingError("binding unavailable")
+    return match[0]
 
 
 def _owner_entry(value, host_id):

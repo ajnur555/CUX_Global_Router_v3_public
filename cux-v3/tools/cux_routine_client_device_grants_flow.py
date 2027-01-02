@@ -29,7 +29,7 @@ def _assignment(value):
     wire._fields(value, wire._B | {"grant_id", "bindings"})
     wire._identity(value, wire._B | {"grant_id"})
     wire._uuid(value["thread_id"])
-    wire._uuid(value["native_project_id"])
+    wire._native_project_id(value["native_project_id"])
     bindings = value["bindings"]
     _check(type(bindings) is list and bindings)
     for binding in bindings:

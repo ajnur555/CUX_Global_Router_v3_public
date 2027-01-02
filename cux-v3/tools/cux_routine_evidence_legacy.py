@@ -8,6 +8,9 @@ from dataclasses import asdict
 from types import SimpleNamespace
 
 
+LEGACY_DCS1_ENTROPY_CONTEXT_PREFIX = "CUX/DEV-Center/"
+
+
 def _snapshot(identity, assignment, expected_operation, expected_sha256, expected_revision, core):
     prepared = core.prepared_source(identity.thread_id, identity.native_project_id, identity.direction_id)
     if prepared != {"operation_id": expected_operation, "handoff_sha256": expected_sha256}:
@@ -87,7 +90,8 @@ def source_secret(data, identity, legacy_source, *, core):
         return core._dpapi(data, protect=False)
     source_kind = legacy_source["source_kind"]
     if source_kind == "designer-dcs1-v1":
-        context = "CUX/DEV-Center/{}/{}/{}".format(
+        context = "{}{}/{}/{}".format(
+            LEGACY_DCS1_ENTROPY_CONTEXT_PREFIX,
             legacy_source["appointment_id"], identity.thread_id, legacy_source["workspace_id"])
         clear = core.windows_dpapi.dpapi(data, protect=False, error=core.RoutineError,
                                          entropy=hashlib.sha256(context.encode("ascii")).digest())
@@ -173,7 +177,7 @@ def _materialize(identity, assignment, independent_identity, owner_evidence, pat
         raise core.RoutineError("independent identity required")
     core._storage_account(identity, "source")
     core._uuid(identity.thread_id)
-    core._uuid(identity.native_project_id)
+    core._native_project_id(identity.native_project_id)
     if (identity.created_epoch > 2**53 - 1 or
             (identity.issuer_grant_id is not None and
              (type(identity.issuer_grant_id) is not str or not identity.issuer_grant_id.strip()))):

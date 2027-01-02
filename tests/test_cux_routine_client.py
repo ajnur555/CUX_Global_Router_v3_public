@@ -14,8 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cux-v3" / "tools")
 import cux_routine_client as routine
 import test_cux_routine_client_device_grants as projects
 import test_cux_routine_client_storage as storage_tests
-def local_context(directory, role="source", *, case=None, previous=None, title="Task v1.2", direction="direction"):
-    source, successor, project = (str(uuid.uuid4()) for _ in range(3))
+def local_context(directory, role="source", *, case=None, previous=None, title="Task v1.2", direction="direction", native_project_id=None):
+    source, successor, project = str(uuid.uuid4()), str(uuid.uuid4()), native_project_id or str(uuid.uuid4())
     if previous:
         source, project = previous["successor_thread_id"], previous["native_project_id"]
     digest = "a" * 64
@@ -93,7 +93,7 @@ class RoutineTests(unittest.TestCase):
                     transport = patches.enter_context(patch.object(routine, "_Transport"))
                     patches.enter_context(patch.object(routine, "_project_check"))
                     for turn in range(2):
-                        ctx, binding = local_context(directory, "successor", case=self, previous=previous_binding)
+                        ctx, binding = local_context(directory, "successor", case=self, previous=previous_binding, native_project_id="local-" + "a" * 32)
                         if previous_binding:
                             for field in ("project_id", "native_project_id", "direction_id", "subject_id",
                                           "device_id", "profile", "api_only", "courier_continuity"):
@@ -144,26 +144,26 @@ class RoutineTests(unittest.TestCase):
             ctx, expected = local_context(directory, "successor", case=self)
             identity = identity_for(ctx, expected, successor=True)
             path = routine._recipient_path(identity.thread_id, ctx.receipt["operation_id"])
-            def dpapi(value, *, protect):
-                return b"ciphertext" if protect else saved[0]
             saved = []
             def encrypt(value, *, protect):
                 if protect:
                     saved.append(value)
-                return dpapi(value, protect=protect)
+                return b"ciphertext" if protect else saved[0]
             with patch.object(routine, "_dpapi", side_effect=encrypt):
                 store = storage_tests.attest_slot(routine, identity, "recipient",
                     operation=ctx.receipt["operation_id"], path=path)
                 store.create(b"x" * 43)
                 self.assertEqual(store.read(), b"x" * 43)
                 self.assertNotIn(b"x" * 43, path.read_bytes())
-                for field in ("device_id", "direction_id", "thread_id", "profile", "project_id"):
-                    changed = replace(identity, **{field: "reader" if field == "profile" else "other"})
-                    other = routine.ProtectedStorage(changed, "recipient", operation=ctx.receipt["operation_id"], path=path)
+                for field in ("device_id", "direction_id", "thread_id", "profile", "project_id", "native_project_id"):
+                    value = "reader" if field == "profile" else "local-" + "a" * 32 if field == "native_project_id" else "other"
+                    changed = replace(identity, **{field: value})
                     with self.subTest(field=field), self.assertRaises(routine.RoutineError):
+                        other = routine.ProtectedStorage(changed, "recipient", operation=ctx.receipt["operation_id"], path=path)
                         other.read()
                 with self.assertRaises(routine.RoutineError):
                     store.create(b"y" * 43)
+                self.assertEqual(store.read(), b"x" * 43)
 
     @unittest.skipUnless(sys.platform == "darwin", "native macOS Keychain")
     def test_keychain_exact_account_and_failure_are_closed(self):
@@ -236,7 +236,7 @@ class RoutineTests(unittest.TestCase):
         transport._opener.open.return_value.__exit__ = Mock(return_value=False)
         self.assertEqual(transport._request("context"), (200, {}))
         request = transport._opener.open.call_args.args[0]
-        self.assertEqual(request.full_url, "https://dev.<PRIVATE_DOMAIN>/api/project")
+        self.assertEqual((request.type, request.selector, request.full_url), ("https", "/api/project", routine._ORIGIN + "/api/project"))
         with self.assertRaises(routine.RoutineError):
             transport._request("https://other.invalid")
         with self.assertRaises(routine.RoutineError):

@@ -27,6 +27,12 @@ def _uuid(value):
     return value
 
 
+def _native_project_id(value):
+    if type(value) is str and re.fullmatch(r"local-[0-9a-f]{32}", value, re.ASCII):
+        return value
+    return _uuid(value)
+
+
 def _unique_fields(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -137,6 +143,8 @@ def _identity(value, fields):
     if "creation_attempt" in fields and (type(value["creation_attempt"]) is not int
                                           or value["creation_attempt"] < 1):
         raise RoutineError("invalid creation attempt")
+    if "native_project_id" in fields:
+        _native_project_id(value["native_project_id"])
     for key in ("request_id", "operation_id"):
         if key in fields:
             _uuid(value[key])

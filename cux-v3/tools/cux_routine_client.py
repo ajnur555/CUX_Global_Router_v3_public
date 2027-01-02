@@ -32,7 +32,7 @@ import cux_routine_client_store as routine_store
 import cux_routine_client_device_grants_storage as grant_storage
 import cux_routine_client_device_grants_flow as grant_flow
 from cux_routine_client_device_grants import (
-    RoutineError, _NoRedirect, _unique_fields, _uuid, _document_hash,
+    RoutineError, _NoRedirect, _unique_fields, _uuid, _native_project_id, _document_hash,
     _COORDINATOR_SCOPES, _READER_SCOPES, _CONTRIBUTOR_SCOPES, _NAMED_SCOPES)
 import cux_windows_dpapi as windows_dpapi
 from cux_native_epoch import MAX_RECORD_BYTES, parse_native_session_meta
@@ -995,7 +995,7 @@ class OrdinaryRoles:
             item = getattr(self, role)
             _storage_account(item, "source")
             _uuid(item.thread_id)
-            _uuid(item.native_project_id)
+            _native_project_id(item.native_project_id)
             _require(item.profile == role and item.api_only is True
                      and item.courier_continuity is False and _hex_id(item.token_id)
                      and item.created_epoch >= 1_500_000_000
@@ -1049,7 +1049,7 @@ def _roles_path(root, operation, event):
 def _roles_context(assignments, native_project_id, actor):
     _require(isinstance(assignments, OrdinaryRoles))
     source = assignments.reader
-    ctx = created_context(source.thread_id, _uuid(native_project_id), source.direction_id, actor)
+    ctx = created_context(source.thread_id, _native_project_id(native_project_id), source.direction_id, actor)
     _require(type(ctx.created_epoch) is int and source.created_epoch < ctx.created_epoch
              and isinstance(ctx.receipt.get("successor_title"), str)
              and 0 < len(ctx.receipt["successor_title"].strip()) <= 240
@@ -1285,7 +1285,7 @@ class RoleSetSource(_RoleSetTransfer):
         _require(isinstance(assignments, OrdinaryRoles))
         self._assignments = assignments
         item = assignments.reader
-        self._args = (item.thread_id, _uuid(native_project_id), item.direction_id)
+        self._args = (item.thread_id, _native_project_id(native_project_id), item.direction_id)
         self._prior = None
         if resume_operation is None:
             self._prepared = prepared_source(*self._args)
@@ -1429,7 +1429,7 @@ def _named_evidence(ctx, identity, native, previous, staged, entry, pin, scopes)
                  and identity.courier_continuity is False and identity.previous is None
                  and identity.previous_known is True and ctx.role == "successor"
                  and ctx.actor == identity.thread_id == local["successor_thread_id"]
-                 and _uuid(identity.native_project_id) == local["project_id"]
+                 and _native_project_id(identity.native_project_id) == local["project_id"]
                  and type(identity.created_epoch) is int and identity.created_epoch == ctx.created_epoch
                  and type(identity.device_id) is str and identity.device_id.strip()
                  and type(local["successor_title"]) is str and local["successor_title"].strip())
@@ -1502,7 +1502,7 @@ class NamedPreGrant(grant_flow.NamedTarget):
         _named_check(ctx.role == "successor" and ctx.actor == handoff._current_thread_id()
                      and _uuid(self.target_thread_id) == ctx.actor == local["successor_thread_id"]
                      and _uuid(self.source_thread_id) == local["source_thread_id"]
-                     and _uuid(self.native_project_id) == local["project_id"]
+                     and _native_project_id(self.native_project_id) == local["project_id"]
                      and _uuid(self.operation_id) == local["operation_id"]
                      and self.direction_id == local["canonical_direction"]
                      and all(_hex_id(k) for k in (self.project_id, self.direction_id, self.principal_user_id))
@@ -1531,7 +1531,7 @@ class NamedPreGrant(grant_flow.NamedTarget):
 
     def prepare_verifier(self, *, native):
         """Create once under the ownership lock. Only the public verifier is returned."""
-        ctx = created_context(_uuid(self.source_thread_id), _uuid(self.native_project_id),
+        ctx = created_context(_uuid(self.source_thread_id), _native_project_id(self.native_project_id),
                               self.direction_id, "successor")
         with _before_write(ctx):
             slot, pin = self._checked_slot(ctx, native)
@@ -1572,7 +1572,7 @@ class NamedRecipient(grant_flow.NamedGrants):
     def __init__(self, identity, *, native, previous, staged, entry, issuer_receipt_sha256, scopes,
                  canonical_direction):
         _named_check(isinstance(identity, AssignmentIdentity) and type(previous) is dict)
-        self._ctx = created_context(_uuid(previous.get("thread_id")), _uuid(identity.native_project_id),
+        self._ctx = created_context(_uuid(previous.get("thread_id")), _native_project_id(identity.native_project_id),
                                     canonical_direction, "successor")
         self._facts = deepcopy((identity, native, previous, staged, entry, issuer_receipt_sha256, scopes))
         self._intent = _named_evidence(self._ctx, *self._facts)

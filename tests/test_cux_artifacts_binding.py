@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -48,6 +49,7 @@ class BindingTests(unittest.TestCase):
                         binding.bind(bad)
                     self.assertFalse((root / ".cux").exists())
                 ctx = binding.bind(request)
+                self.assertEqual(ctx.project_roots, (str(root),))
                 self.assertEqual(binding.resolve_project_context(session_id=thread_id, transcript_path=str(transcript)), ctx)
                 self.assertEqual(binding.bind(request), ctx)
                 self.assertIsNone(binding.shared_owner_for(ctx, "tasks/example/file"))
@@ -59,11 +61,106 @@ class BindingTests(unittest.TestCase):
                 with self.assertRaises(binding.BindingError):
                     binding.assign_owner({**owner, "host_id": "host-other"})
                 self.assertEqual(binding.bind(request), ctx)
+                project_module = binding._project()
+                relative = binding._relative(ctx.host_id, thread_id)
+                before_move = project_module.read_project_artifact(ctx, relative)
+                moved = {**request, "project": {**request["project"], "path": str(extra),
+                                                   "rootPaths": [str(root), str(extra)]}}
+                with self.assertRaises(binding.BindingError):
+                    binding.bind(moved)
+                self.assertEqual(project_module.read_project_artifact(ctx, relative), before_move)
+                self.assertFalse((extra / ".cux").exists())
                 header["payload"]["runtime_workspace_roots"] = [str(root)]
                 transcript.write_text(json.dumps(header) + "\n", encoding="utf-8")
                 with self.assertRaises(binding.BindingError):
                     binding.resolve_project_context(session_id=thread_id, transcript_path=str(transcript))
                 self.assertIsNone(binding.shared_owner_for(ctx, "tasks/example/file"))
+
+    def test_main_root_and_cwd_can_be_either_confirmed_root_in_a_fresh_process(self):
+        for main_index in (0, 1):
+            with self.subTest(main_index=main_index), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp).resolve()
+                roots = [base / "workspace-a", base / "workspace-b"]
+                neighbor = base / "neighbor"
+                for root in (*roots, neighbor):
+                    root.mkdir()
+                project_root = roots[main_index]
+                cwd = roots[1 - main_index]
+                home = base / "codex"
+                sessions = home / "sessions" / "2026" / "01" / "01"
+                sessions.mkdir(parents=True)
+                thread_id = "00000000-0000-4000-8000-000000000011"
+                project_id = "00000000-0000-4000-8000-000000000012"
+                transcript = sessions / ("rollout-test-" + thread_id + ".jsonl")
+                runtime_roots = [str(root) for root in roots] + [str(neighbor)]
+                header = {"type": "session_meta", "payload": {
+                    "id": thread_id, "session_id": thread_id, "cwd": str(cwd),
+                    "runtime_workspace_roots": runtime_roots}}
+                transcript.write_text(json.dumps(header) + "\n", encoding="utf-8")
+                request = {
+                    "thread": {"id": thread_id, "hostId": "local", "cwd": str(cwd)},
+                    "project": {"projectId": project_id, "hostId": "local", "path": str(project_root),
+                                "rootPaths": [str(root) for root in roots], "catalog_complete": True},
+                    "membership": {"id": thread_id, "projectId": project_id, "hostId": "local",
+                                   "cwd": str(cwd), "history_complete": True},
+                    "native_ref": "native:readback", "connection": "not_connected",
+                    "device_id": None, "device_ref": None, "owners": [],
+                    "registration_operator": None,
+                }
+                with patch.dict(os.environ, {"CODEX_THREAD_ID": thread_id, "CODEX_HOME": str(home)}):
+                    missing_main = {**header, "payload": {**header["payload"],
+                                                               "runtime_workspace_roots": [str(cwd)]}}
+                    transcript.write_text(json.dumps(missing_main) + "\n", encoding="utf-8")
+                    with self.assertRaises(binding.BindingError):
+                        binding.bind(request)
+                    self.assertFalse((project_root / ".cux").exists())
+
+                    transcript.write_text(json.dumps(header) + "\n", encoding="utf-8")
+                    ctx = binding.bind(request)
+                    self.assertEqual(ctx.project_root, project_root)
+                    self.assertEqual(ctx.project_roots, tuple(sorted(
+                        (str(root) for root in roots), key=os.path.normcase)))
+                    self.assertTrue((project_root / ".cux" / "project-bindings" / ctx.host_id /
+                                     (thread_id + ".json")).is_file())
+                    self.assertFalse((cwd / ".cux").exists())
+                    artifact_path = project_root / ".cux" / "project-bindings" / ctx.host_id / (thread_id + ".json")
+                    before_move = artifact_path.read_bytes()
+                    self.assertEqual(binding.resolve_project_context(
+                        session_id=thread_id, transcript_path=str(transcript)), ctx)
+
+                    script = (
+                        "import sys; sys.path.insert(0, sys.argv[1]); "
+                        "import cux_artifacts_binding as binding; "
+                        "print(binding.resolve_project_context(session_id=sys.argv[2], "
+                        "transcript_path=sys.argv[3]).project_root)"
+                    )
+                    completed = subprocess.run(
+                        [sys.executable, "-I", "-B", "-c", script,
+                         str(Path(binding.__file__).resolve().parent), thread_id, str(transcript)],
+                        cwd=cwd, env=os.environ.copy(), check=True, capture_output=True,
+                        text=True, timeout=20)
+                    self.assertEqual(Path(completed.stdout.strip()), project_root)
+
+                    expanded = {**request, "project": {**request["project"],
+                                "path": str(neighbor),
+                                "rootPaths": [str(root) for root in roots] + [str(neighbor)]}}
+                    with self.assertRaises(binding.BindingError):
+                        binding.bind(expanded)
+                    self.assertEqual(artifact_path.read_bytes(), before_move)
+                    self.assertFalse((neighbor / ".cux").exists())
+
+                    relative = binding._relative(ctx.host_id, thread_id)
+                    duplicate = dict(binding._read(ctx), project_root=str(neighbor))
+                    duplicate["project_roots"] = sorted(
+                        [*duplicate["project_roots"], str(neighbor)], key=os.path.normcase)
+                    neighbor_artifact = neighbor / ".cux" / relative
+                    neighbor_artifact.parent.mkdir(parents=True)
+                    neighbor_artifact.write_bytes(binding._encode(binding._seal(duplicate)))
+                    with self.assertRaises(binding.BindingError):
+                        binding.resolve_project_context(session_id=thread_id, transcript_path=str(transcript))
+                    neighbor_artifact.write_bytes(b"{")
+                    with self.assertRaises(binding.BindingError):
+                        binding.resolve_project_context(session_id=thread_id, transcript_path=str(transcript))
 
     def test_local_project_id_is_exact_and_does_not_expand_other_identifiers(self):
         invalid_ids = (

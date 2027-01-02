@@ -34,7 +34,7 @@ def _read(ctx):
 
 
 def resolve_project_context(*, session_id=None, transcript_path=None, runtime_id=None):
-    """Read only the exact candidate at session_meta.cwd, or fail closed."""
+    """Resolve the unique verified host/thread binding among confirmed runtime_roots, or fail closed."""
     return binding_core.resolve_project_context(
         _project().read_project_artifact, session_id=session_id,
         transcript_path=transcript_path, runtime_id=runtime_id,
@@ -112,13 +112,10 @@ def resolve_zone_project_context(event):
             raise BindingError("worker project roots differ from its main session")
 
     host_id = _machine_id()
-    provisional = ProjectContext(project_root=Path(session["cwd"]), project_id="unresolved",
-                                 thread_id=session["thread_id"], host_id=host_id, device_id=None)
-    try:
-        ctx = _verify(_read(provisional), session, host_id)
-    except FileNotFoundError as exc:
-        raise BindingError("binding unavailable") from exc
-    return ctx, session
+    match = binding_core._find_binding(_project().read_project_artifact, session, host_id)
+    if match is None:
+        raise BindingError("binding unavailable")
+    return match[0], session
 
 
 def _verify_zone_task_owner(ctx, session, relative):
@@ -157,15 +154,19 @@ def bind(request):
     native_host = _text(project.get("hostId"))
     root = _path(project.get("path"))
     roots = _roots(project.get("rootPaths"))
+    runtime_roots = set(map(os.path.normcase, session["runtime_roots"]))
     if (thread.get("id") != session["thread_id"] or thread.get("hostId") != native_host
             or membership.get("id") != session["thread_id"] or membership.get("hostId") != native_host
             or membership.get("projectId") != project_id or project.get("catalog_complete") is not True
             or membership.get("history_complete") is not True
             or ("projectId" in thread and thread["projectId"] != project_id)
-            or not _same_path(_path(thread.get("cwd")), root) or not _same_path(session["cwd"], root)
-            or not _same_path(_path(membership.get("cwd")), root)
+            or not _same_path(_path(thread.get("cwd")), session["cwd"])
+            or not _same_path(_path(membership.get("cwd")), session["cwd"])
             or not any(_same_path(root, item) for item in roots)
-            or not set(map(os.path.normcase, roots)).issubset(set(map(os.path.normcase, session["runtime_roots"])) )):
+            or not any(_same_path(session["cwd"], item) for item in roots)
+            or os.path.normcase(root) not in runtime_roots
+            or os.path.normcase(session["cwd"]) not in runtime_roots
+            or not set(map(os.path.normcase, roots)).issubset(runtime_roots)):
         raise BindingError("native identity, roots or membership mismatch")
     connection = request["connection"]
     if connection not in ("connected", "not_connected"):
@@ -192,10 +193,16 @@ def bind(request):
     rel = _relative(host_id, session["thread_id"])
     project_module = _project()
     def check_existing():
-        try:
-            existing = _read(ctx)
-        except FileNotFoundError:
+        match = binding_core._find_binding(project_module.read_project_artifact, session, host_id)
+        if match is None:
             return False
+        existing_ctx, existing = match
+        existing_roots = existing_ctx.project_roots
+        if (not any(_same_path(root, item) for item in existing_roots)
+                or not any(_same_path(session["cwd"], item) for item in existing_roots)
+                or any(not any(_same_path(item, existing_root) for existing_root in existing_roots)
+                       for item in roots)):
+            raise BindingError("existing binding roots conflict")
         old_identity = {key: value for key, value in existing.items() if key != "owners"}
         new_identity = {key: value for key, value in body.items() if key != "owners"}
         if old_identity != new_identity or any(existing.get("owners", {}).get(key) != value

@@ -29,6 +29,7 @@ import cux_artifacts as artifacts
 import cux_routine_client as core
 import cux_routine_client_device_grants as grants
 import cux_routine_evidence as evidence
+from cux_routine_evidence_legacy import LEGACY_DCS1_ENTROPY_CONTEXT_PREFIX
 
 
 def digest(value):
@@ -174,7 +175,9 @@ def first(root, kind):
     c = Context(root)
     try:
         source_id, successor_id = str(uuid.uuid4()), str(uuid.uuid4())
-        c.project_id, c.direction_id = str(uuid.uuid4()), "issuer.rotate"
+        native_project_id = ("local-" + uuid.uuid4().hex
+                             if kind == "designer-dcs1-v1" else str(uuid.uuid4()))
+        c.project_id, c.direction_id = native_project_id, "issuer.rotate"
         profile = "designer" if kind == "designer-dcs1-v1" else "author"
         api, device, principal = str(uuid.uuid4()), "test-device", str(uuid.uuid4())
         token, grant = "token-" + str(uuid.uuid4()), "grant-" + str(uuid.uuid4())
@@ -191,7 +194,9 @@ def first(root, kind):
         key = _synthetic_source_key(kind)
         source_path = c.root / "historical.dpapi"
         if kind == "designer-dcs1-v1":
-            entropy = hashlib.sha256(f"CUX/DEV-Center/{appointment}/{source_id}/{workspace}".encode("ascii")).digest()
+            context = "{}{}/{}/{}".format(
+                LEGACY_DCS1_ENTROPY_CONTEXT_PREFIX, appointment, source_id, workspace)
+            entropy = hashlib.sha256(context.encode("ascii")).digest()
             protected = core.windows_dpapi.dpapi(key.encode("ascii"), protect=True,
                                                  error=core.RoutineError, entropy=entropy)
         else:

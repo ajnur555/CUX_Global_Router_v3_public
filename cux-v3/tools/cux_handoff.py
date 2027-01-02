@@ -29,6 +29,7 @@ if sys.flags.isolated:
         sys.path.insert(0, _tools_dir)
 
 import cux_routine_client_creation as routine_creation
+import cux_handoff_cwd as handoff_cwd
 import cux_handoff_direction as prepared_direction
 import cux_handoff_runtime as handoff_runtime
 from cux_handoff_context import HandoffError, _UUID, _epoch_ms, _private_fs, _uuid
@@ -80,10 +81,10 @@ _OPTIONAL_FIELDS = {"transferred_waits", "successor_access_preflight", "successo
 _OPTIONAL_TRANSITION_FIELDS = {
     "successor_profile": {"successor_thinking"},
     "accept_ownership": {"operation_id"},
-    "mark_pending_creation": {"native_identity", "successor_profile", "native_list"},
+    "mark_pending_creation": {"native_identity", "successor_profile", "native_list", "cwd_migration"},
     "mark_creation_unknown": {"operation_id"},
     "record_creation_error": {"completion_kind"},
-    "record_created": {"operation_id", "reconciliation_ref"},
+    "record_created": {"operation_id", "reconciliation_ref", "cwd_migration", "native_list"},
     "reconcile_creation": {"cwd_migration", "archived_project_proof"},
     "record_post_dedup": {"archived_project_proof"},
 }
@@ -97,7 +98,7 @@ _TRANSITIONS = {
     "successor_profile": _COMMON | {"successor_thinking"},
     "reconcile_prepared_direction": _COMMON | prepared_direction.REQUEST_FIELDS,
     "refresh_checkpoint": _PREPARE_FIELDS,
-    "mark_pending_creation": _COMMON | _DRAIN_GATE_FIELDS | {"successor_access_preflight", "native_identity", "successor_profile", "native_list"},
+    "mark_pending_creation": _COMMON | _DRAIN_GATE_FIELDS | {"successor_access_preflight", "native_identity", "successor_profile", "native_list", "cwd_migration"},
     "release_ownership": _COMMON | _DRAIN_GATE_FIELDS | {"checkpoint_sha256", "successor_thread_id", "project_id"},
     "accept_ownership": _COMMON | {"successor_thread_id", "project_id", "release_id", "handoff_sha256", "operation_id"},
     "mark_creation_unknown": _COMMON | {"operation_id"},
@@ -106,7 +107,7 @@ _TRANSITIONS = {
     "reconcile_creation": _COMMON | {"native_list", "cwd_migration", "archived_project_proof"},
     "record_post_dedup": _COMMON | {"native_list", "archived_orphans", "archived_project_proof"},
     "mark_project_connected": _COMMON | {"successor_thread_id", "project_id", "canonical_direction", "project_readback_confirmed", "tool_ref"},
-    "record_created": _COMMON | {"successor_thread_id", "successor_id_kind", "project_id", "tool_ref", "operation_id", "reconciliation_ref"},
+    "record_created": _COMMON | {"successor_thread_id", "successor_id_kind", "project_id", "tool_ref", "operation_id", "reconciliation_ref", "cwd_migration", "native_list"},
     "record_archived": _COMMON | {"archived_thread_id", "tool_ref", "release_id"},
     "record_navigated": _COMMON | {"navigated_thread_id", "tool_ref"},
     "bootstrap_status": _COMMON | {"successor_thread_id", "project_id", "operation_id", "handoff_sha256"},
@@ -570,52 +571,17 @@ def _project_correction(value: object, receipt: dict) -> dict:
 
 
 def _cwd_migration(value: object) -> dict:
-    fields = {
-        "source_cwd", "successor_cwd", "host_id", "project_id", "operation_id",
-        "successor_thread_id", "project_list_tool_ref",
-    }
-    if not isinstance(value, dict) or set(value) != fields:
-        raise HandoffError("cwd_migration must contain the exact source, successor, project, operation, candidate, and list_projects fields")
-    normalized = {
-        "source_cwd": _text(value["source_cwd"], "cwd_migration.source_cwd", 1024),
-        "successor_cwd": _text(value["successor_cwd"], "cwd_migration.successor_cwd", 1024),
-        "host_id": _text(value["host_id"], "cwd_migration.host_id", 256),
-        "project_id": _text(value["project_id"], "cwd_migration.project_id", 256),
-        "operation_id": _uuid(value["operation_id"], "cwd_migration.operation_id"),
-        "successor_thread_id": _uuid(value["successor_thread_id"], "cwd_migration.successor_thread_id"),
-        "project_list_tool_ref": _text(value["project_list_tool_ref"], "cwd_migration.project_list_tool_ref", 512),
-    }
-    if "list_projects" not in normalized["project_list_tool_ref"].lower():
-        raise HandoffError("cwd_migration project reference must identify a native list_projects readback")
-    return normalized
+    return handoff_cwd.normalize(value, _text, _uuid)
 
 
 def _validate_cwd_migration(value: dict, *, source_id: str, project_id: str,
-                            identity: dict, attempt: dict) -> dict:
-    migration = _cwd_migration(value)
-    if attempt.get("creation_attempt") != 2:
-        raise HandoffError("cwd_migration is accepted only for an existing second-attempt candidate")
-    if migration["source_cwd"] != identity.get("cwd"):
-        raise HandoffError("cwd_migration source_cwd does not exactly match the confirmed source identity")
-    if migration["host_id"] != identity.get("host_id"):
-        raise HandoffError("cwd_migration host does not match the confirmed source identity")
-    source_drive, _ = ntpath.splitdrive(migration["source_cwd"])
-    successor_drive, _ = ntpath.splitdrive(migration["successor_cwd"])
-    if (migration["host_id"] != "local"
-            or not ntpath.isabs(migration["source_cwd"])
-            or not ntpath.isabs(migration["successor_cwd"])
-            or source_drive.upper() not in {"D:", "E:"}
-            or successor_drive.upper() != "F:"
-            or ntpath.normcase(ntpath.normpath(migration["successor_cwd"]))
-            == ntpath.normcase(ntpath.normpath(migration["source_cwd"]))):
-        raise HandoffError("cwd_migration is limited to distinct local Windows absolute D:/E: to F: project paths")
-    if migration["project_id"] != project_id or migration["project_id"] != identity.get("project_id"):
-        raise HandoffError("cwd_migration project does not match the checkpoint project")
-    if migration["operation_id"] != attempt.get("operation_id"):
-        raise HandoffError("cwd_migration operation does not match the active second attempt")
-    if migration["successor_thread_id"] == source_id:
-        raise HandoffError("cwd_migration candidate must be a distinct thread")
-    return migration
+                            identity: dict, attempt: dict, expected_intent: dict | None = None,
+                            require_source: bool = True) -> dict:
+    return handoff_cwd.validate(
+        value, source_id=source_id, project_id=project_id, identity=identity, attempt=attempt,
+        expected_intent=expected_intent, text=_text, uuid=_uuid,
+        context_reader=handoff_runtime.project.resolve_project_context, require_source=require_source,
+    )
 
 
 def _merge_local_creation_evidence(scans: list[dict], *, guardian_scan: dict) -> dict:
@@ -1953,7 +1919,7 @@ def _fresh_guardian_allow(local: dict, *, source_id: str, project_id: str,
     )
 
 def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | None = None,
-                        archived_project_proof: dict | None = None) -> dict:
+                        archived_project_proof: dict | None = None, *, direct: bool = False) -> dict:
     attempt_number = int(receipt.get("creation_attempt", 0))
     attempts = receipt.get("creation_attempts")
     if not isinstance(attempts, list) or not attempts or len(attempts) != attempt_number:
@@ -1961,26 +1927,33 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
     if attempt_number < 1:
         raise HandoffError("creation reconciliation requires an attempt")
     terminal = receipt.get("state") == "creation_error"
+    if direct and (receipt.get("state") != "pending_creation" or attempt_number != 1 or cwd_migration is None):
+        raise HandoffError("direct migrated creation proof requires the pending first attempt")
     if terminal and (attempts[-1].get("completion_kind") not in {"rpc_error", "rpc_timeout"}
                      or attempts[-1].get("terminal_result", "creation_error") != "creation_error"):
         raise HandoffError("recorded terminal RPC outcome is required")
-    if not terminal and attempt_number == 1 and receipt.get("manual_reconciliation_required") is True:
+    if not direct and not terminal and attempt_number == 1 and receipt.get("manual_reconciliation_required") is True:
         return {"status": "creation_unknown", "stop_to_human": True,
                 "operation_id": receipt.get("operation_id"), "creation_attempt": attempt_number}
     attempt = attempts[-1]
     if terminal:
         attempt.setdefault("terminal_result", "creation_error")
-    unknown_at = attempt.get("failed_at_epoch_ms") if terminal else attempt.get("unknown_at_epoch_ms")
-    if type(unknown_at) is not int:
-        raise HandoffError("creation_unknown has no durable timestamp")
     now_ms = time.time_ns() // 1_000_000
-    if (not terminal and (now_ms - unknown_at < _CREATE_RECONCILE_DELAY_MS
-            or native_list["observed_at_epoch_ms"] - unknown_at < _CREATE_RECONCILE_DELAY_MS)
-            or native_list["observed_at_epoch_ms"] > now_ms):
-        raise HandoffError("creation reconciliation requires a native observation at least 15 seconds after creation_unknown")
-    if terminal and (native_list["observed_at_epoch_ms"] - attempt["started_at_epoch_ms"] < 60_000
-                     or native_list["observed_at_epoch_ms"] < unknown_at):
-        raise HandoffError("terminal attempt requires a fresh observation after 60 seconds")
+    if direct:
+        if (native_list["observed_at_epoch_ms"] < attempt.get("started_at_epoch_ms", 0)
+                or native_list["observed_at_epoch_ms"] > now_ms):
+            raise HandoffError("direct migrated creation requires a fresh native readback after the attempt started")
+    else:
+        unknown_at = attempt.get("failed_at_epoch_ms") if terminal else attempt.get("unknown_at_epoch_ms")
+        if type(unknown_at) is not int:
+            raise HandoffError("creation_unknown has no durable timestamp")
+        if (not terminal and (now_ms - unknown_at < _CREATE_RECONCILE_DELAY_MS
+                or native_list["observed_at_epoch_ms"] - unknown_at < _CREATE_RECONCILE_DELAY_MS)
+                or native_list["observed_at_epoch_ms"] > now_ms):
+            raise HandoffError("creation reconciliation requires a native observation at least 15 seconds after creation_unknown")
+        if terminal and (native_list["observed_at_epoch_ms"] - attempt["started_at_epoch_ms"] < 60_000
+                         or native_list["observed_at_epoch_ms"] < unknown_at):
+            raise HandoffError("terminal attempt requires a fresh observation after 60 seconds")
     previous = receipt.get("creation_reconciliations")
     if not isinstance(previous, list):
         previous = []
@@ -2014,10 +1987,13 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
     migration = None
     source_local = None
     target_local = None
+    if attempt_number == 1 and receipt.get("cwd_migration_intent") is not None and cwd_migration is None:
+        raise HandoffError("first-attempt cwd migration intent requires two-root candidate reconciliation")
     if cwd_migration is not None:
         migration = _validate_cwd_migration(
             cwd_migration, source_id=receipt["source_thread_id"],
             project_id=receipt["project_id"], identity=identity, attempt=attempt,
+            expected_intent=receipt.get("cwd_migration_intent") if attempt_number == 1 else None,
         )
         source_local = _scan_local_creation_evidence(
             source_id=receipt["source_thread_id"],
@@ -2060,6 +2036,9 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
         local = _merge_local_creation_evidence(
             [source_local, target_local], guardian_scan=source_local,
         )
+        if attempt_number == 1 and any(scan.get("guardian_decision_complete") is not True for scan in (source_local, target_local)):
+            return {"status": "reconciliation_incomplete", "stop_to_human": False,
+                    "retry_action": "reconcile_creation", "reason": "relevant Guardian decision evidence is incomplete"}
         proof_scans = [
             (source_local, identity["cwd"]),
             (target_local, migration["successor_cwd"]),
@@ -2222,6 +2201,8 @@ def _reconcile_creation(receipt: dict, native_list: dict, cwd_migration: dict | 
                     "reconciliation_ref": proof["reconciliation_id"], "receipt": receipt}
         attempt["result"] = "created"
         attempt["successor_thread_id"] = canonical
+        if direct:
+            attempt["direct_confirmed"] = True
         receipt.update(
             state="created",
             successor_thread_id=canonical,
@@ -2413,32 +2394,7 @@ def _post_dedup_valid(receipt: dict) -> bool:
 
 
 def _current_cwd_migration(receipt: dict) -> dict | None:
-    reconciliations = receipt.get("creation_reconciliations")
-    latest = reconciliations[-1] if isinstance(reconciliations, list) and reconciliations else None
-    if not isinstance(latest, dict) or "cwd_migration" not in latest:
-        return None
-    attempts = receipt.get("creation_attempts")
-    identity = receipt.get("native_identity")
-    if not isinstance(attempts, list) or len(attempts) != 2 or not isinstance(identity, dict):
-        raise HandoffError("cwd migration reconciliation has no valid second-attempt identity")
-    migration = _validate_cwd_migration(
-        latest["cwd_migration"], source_id=receipt.get("source_thread_id", ""),
-        project_id=receipt.get("project_id", ""), identity=identity, attempt=attempts[-1],
-    )
-    native = latest.get("native")
-    local = latest.get("local")
-    if (latest.get("result") != "successor_found"
-            or latest.get("creation_attempt") != 2
-            or latest.get("operation_id") != attempts[-1].get("operation_id")
-            or migration["successor_thread_id"] != receipt.get("successor_thread_id")
-            or not isinstance(native, dict)
-            or migration["successor_thread_id"] not in native.get("candidate_thread_ids", [])
-            or native.get("complete") is not True
-            or not isinstance(local, dict)
-            or migration["successor_thread_id"] not in local.get("candidate_thread_ids", [])
-            or local.get("complete") is not True):
-        raise HandoffError("cwd migration reconciliation no longer matches the durable successor")
-    return migration
+    return handoff_cwd.current(receipt, validate_migration=_validate_cwd_migration)
 
 
 def _record_post_dedup(receipt: dict, native_list: dict, archived_orphans: list[dict],
@@ -3008,6 +2964,9 @@ def _read_receipt(path: Path) -> dict:
 
 
 def _validate_checkpoint(handoff_path: Path, receipt: dict, source_id: str) -> bytes:
+    if (receipt.get("creation_attempt") == 1 and receipt.get("cwd_migration_intent") is not None
+            and receipt.get("state") in {"created", "archived", "navigated"} and _current_cwd_migration(receipt) is None):
+        raise HandoffError("created cwd migration has no saved confirmation")
     return prepared_direction.validate_checkpoint(handoff_path, receipt, source_id, globals())
 
 
@@ -3278,8 +3237,12 @@ def _check_request(request: object) -> tuple[dict, str]:
             normalized_request = dict(request)
         if action in {"reconcile_creation", "record_post_dedup", "confirm_existing_successor"}:
             normalized_request["native_list"] = _normalized_native_list(request["native_list"])
-        if action == "reconcile_creation" and "cwd_migration" in request:
+        if action in {"mark_pending_creation", "reconcile_creation", "record_created"} and "cwd_migration" in request:
             normalized_request["cwd_migration"] = _cwd_migration(request["cwd_migration"])
+        if action == "record_created" and ("cwd_migration" in request) != ("native_list" in request):
+            raise HandoffError("record_created requires cwd_migration and native_list together")
+        if action == "record_created" and "cwd_migration" in request:
+            normalized_request["native_list"] = _normalized_native_list(request["native_list"])
         if action in {"reconcile_creation", "record_post_dedup"} and "archived_project_proof" in request:
             normalized_request["archived_project_proof"] = _normalized_archived_project_proof(
                 request["archived_project_proof"],
@@ -3655,6 +3618,23 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 _uuid(receipt.get("operation_id"), "prepared operation_id")
                 if attempt_number == 1 else str(uuid.uuid4())
             )
+            migration_intent = None
+            if attempt_number == 1:
+                if receipt.get("cwd_migration_intent") is not None and "cwd_migration" not in data:
+                    raise HandoffError("saved first-attempt cwd migration intent must be repeated before creation")
+                if "cwd_migration" in data:
+                    if identity is None:
+                        raise HandoffError("cwd migration intent requires the confirmed source native identity")
+                    migration_intent = handoff_cwd.intent(
+                        data["cwd_migration"], source_id=source_id, project_id=receipt["project_id"],
+                        identity=identity, operation_id=operation_id, text=_text, uuid=_uuid,
+                        context_reader=handoff_runtime.project.resolve_project_context,
+                    )
+                    if (receipt.get("cwd_migration_intent") is not None
+                            and not handoff_cwd.same_intent(migration_intent, receipt["cwd_migration_intent"])):
+                        raise HandoffError("cwd migration intent changed before the first creation attempt")
+            elif "cwd_migration" in data:
+                raise HandoffError("cwd migration intent is accepted only before the first creation attempt")
             owner_thread_id = _current_thread_id()
             try:
                 if attempt_number == 1:
@@ -3678,6 +3658,8 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             receipt["pre_creation_assertions"] = required
             receipt["creation_attempt"] = attempt_number
             receipt["operation_id"] = operation_id
+            if migration_intent is not None:
+                receipt["cwd_migration_intent"] = migration_intent
             if attempt_number == 1:
                 receipt["first_create_started_at_epoch_ms"] = min([started_at] + [item["started_at_epoch_ms"] for item in receipt.get("aborted_timeout_attempts", [])])
             attempts.append({
@@ -3907,6 +3889,9 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
                 raise HandoffError("record_created operation_id does not match the active attempt")
             if (int(receipt.get("creation_attempt", 0)) >= 2 or receipt.get("aborted_timeout_attempts")) and "operation_id" not in request:
                 raise HandoffError("attempt 2 or reset record_created requires its durable operation_id")
+            direct_migration = int(receipt.get("creation_attempt", 0)) == 1 and receipt.get("cwd_migration_intent") is not None
+            if "cwd_migration" in data and not direct_migration:
+                raise HandoffError("direct cwd migration requires a saved first-attempt intent")
             if state == "created" and receipt.get("successor_thread_id") == successor:
                 _release_create_lock(source_id, receipt.get("operation_id"), root_override)
                 return {"status": state, "idempotent": True, "archive_ready": _archive_ready(receipt), "receipt": receipt}
@@ -3915,6 +3900,20 @@ def handle(request: object, *, root_override: str | os.PathLike[str] | None = No
             attempts = receipt.get("creation_attempts")
             if not isinstance(attempts, list) or not attempts or attempts[-1].get("operation_id") != receipt.get("operation_id"):
                 raise HandoffError("durable creation attempt is missing; reconcile manually")
+            if direct_migration:
+                if state != "pending_creation" or "cwd_migration" not in data:
+                    raise HandoffError("first-attempt cwd migration must be proved directly or through reconcile_creation")
+                if _current_thread_id() != source_id or data["cwd_migration"].get("successor_thread_id") != successor:
+                    raise HandoffError("direct cwd migration must match the source and confirmed successor")
+                result = _reconcile_creation(receipt, data["native_list"], data["cwd_migration"], direct=True)
+                if result.get("status") != "created":
+                    if result.get("retry_action") == "reconcile_creation":
+                        result["retry_action"] = "record_created"
+                    return result
+                receipt["tool_ref"] = tool_ref
+                _atomic_json(receipt_path, receipt)
+                _release_create_lock(source_id, receipt.get("operation_id"), root_override)
+                return {"status": "created", "archive_ready": _archive_ready(receipt), "receipt": receipt}
             reconciliation_ref = request.get("reconciliation_ref")
             if state in {"creation_unknown", "creation_error"} and int(receipt.get("creation_attempt", 0)) >= 2:
                 reconciliations = receipt.get("creation_reconciliations")
