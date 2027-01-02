@@ -1,5 +1,7 @@
+# SPDX-License-Identifier: MPL-2.0
 """Regression tests for the public export content gate."""
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -9,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 
@@ -21,6 +23,42 @@ import cux_artifacts_binding as binding
 SPEC = importlib.util.spec_from_file_location("public_export", SCRIPT)
 EXPORT = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(EXPORT)
+
+PUBLIC_LICENSE_SIZE = 16726
+PUBLIC_LICENSE_SHA256 = "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04"
+
+
+def public_license_source():
+    configured = os.environ.get("CUX_PUBLIC_LICENSE")
+    path = (Path(configured).expanduser() if configured else
+            Path(__file__).resolve().parents[2] / "public" / "public-overrides" / "LICENSE")
+    if path.is_symlink() or not path.is_file():
+        raise AssertionError(f"verified public LICENSE source is unavailable: {path}")
+    data = path.read_bytes()
+    if len(data) != PUBLIC_LICENSE_SIZE or hashlib.sha256(data).hexdigest() != PUBLIC_LICENSE_SHA256:
+        raise AssertionError("public LICENSE source does not match the approved Mozilla text")
+    return path, data
+
+
+def public_export_source(root):
+    source = root / ".cux" / "tasks" / "test-task" / "private"
+    files = {
+        "cux-zones.json": (SCRIPT.parents[1] / "cux-zones.json").read_text(encoding="utf-8"),
+        "docs/ARCHITECTURE_MAP.md": "# map\n",
+        "cux-v3/policies/TASK_SEPARATION.md": "# policy\n",
+        "cux-v3/templates/TASK_CARD.md": "# card\n",
+        "cux-v3/templates/FEATURE_FLAGS_AND_SHADOW.md": "# flags\n",
+        "cux-v3/tools/cux_stream_guard.py": "\ndef guard():\n    return True\n",
+        "cux-v3/tools/example.py": "def public():\n    return 'ok'\n",
+        "cux-v3/data/sample.json": '{"unchanged": true}\n',
+    }
+    tracked = []
+    for relative, content in files.items():
+        path = source / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        tracked.append((relative, "100644"))
+    return source, files, tracked
 
 
 def project_environment(root):
@@ -382,16 +420,20 @@ class PublicExportScanTests(unittest.TestCase):
             source = root / ".cux" / "tasks" / "test-task" / "private"
             source.mkdir(parents=True)
             output = root / "public"
+            _, license_data = public_license_source()
+            license_override = output / "public-overrides" / "LICENSE"
+            license_override.parent.mkdir(parents=True)
+            license_override.write_bytes(license_data)
             stderr = io.StringIO()
             key = "password"
             leak_value = "abcdefgh" + "1234"
             source_files = {
-                "cux-zones.json": "{}\n",
+                "cux-zones.json": (SCRIPT.parents[1] / "cux-zones.json").read_text(encoding="utf-8"),
                 "docs/ARCHITECTURE_MAP.md": "# map\n",
                 "cux-v3/policies/TASK_SEPARATION.md": "# policy\n",
                 "cux-v3/templates/TASK_CARD.md": "# card\n",
                 "cux-v3/templates/FEATURE_FLAGS_AND_SHADOW.md": "# flags\n",
-                "cux-v3/tools/cux_stream_guard.py": "pass\n",
+                "cux-v3/tools/cux_stream_guard.py": "\npass\n",
                 "tests/leak.py": f"{key} = {leak_value!r}\n",
             }
             tracked = []
@@ -408,7 +450,8 @@ class PublicExportScanTests(unittest.TestCase):
                     redirect_stderr(stderr):
                 result = EXPORT.main(["--source", str(source), "--output", str(output), "--dry-run"])
             self.assertEqual(result, 1)
-            self.assertIn("tests/leak.py: secret_value: line=1", stderr.getvalue())
+            # Leak Gate scans the staged file after its SPDX header is inserted.
+            self.assertEqual(stderr.getvalue(), "tests/leak.py: secret_value: line=2\n")
             rows = events_path.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(rows), 1)
             event = json.loads(rows[0])
@@ -422,6 +465,93 @@ class PublicExportScanTests(unittest.TestCase):
             report = json.loads(xray.stdout)
             self.assertEqual(report["tools"], {"build-public-export": 1})
             self.assertEqual(report["gates"], {"LEAK_GATE": 1})
+
+    def test_public_license_is_exported_once_and_private_data_stays_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source, source_files, tracked = public_export_source(root)
+            output = root / "public"
+            _, license_data = public_license_source()
+            license_override = output / "public-overrides" / "LICENSE"
+            license_override.parent.mkdir(parents=True)
+            license_override.write_bytes(license_data)
+            env, _ = project_environment(root)
+            stdout = io.StringIO()
+            with patch.object(EXPORT, "_verify_source", return_value="a" * 40), \
+                    patch.object(EXPORT, "_run_git", return_value="2026-12-27T00:00:00Z"), \
+                    patch.object(EXPORT, "_tracked_source_files", return_value=tracked), \
+                    patch.dict(os.environ, env), \
+                    redirect_stdout(stdout):
+                result = EXPORT.main(["--source", str(source), "--output", str(output)])
+                self.assertEqual(result, 0)
+                source_code = source / "cux-v3" / "tools" / "example.py"
+                source_data = source / "cux-v3" / "data" / "sample.json"
+                self.assertEqual(source_code.read_text(encoding="utf-8"), source_files["cux-v3/tools/example.py"])
+                self.assertEqual(source_data.read_text(encoding="utf-8"), source_files["cux-v3/data/sample.json"])
+
+                exported_license = output / "LICENSE"
+                self.assertEqual(exported_license.read_bytes(), license_data)
+                self.assertEqual((output / "public-overrides" / "LICENSE").read_bytes(), license_data)
+                self.assertEqual(len(license_data), PUBLIC_LICENSE_SIZE)
+                self.assertEqual(hashlib.sha256(license_data).hexdigest(), PUBLIC_LICENSE_SHA256)
+                manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+                license_entry = next(item for item in manifest["files"] if item["path"] == "LICENSE")
+                self.assertEqual(license_entry, {
+                    "path": "LICENSE", "size": PUBLIC_LICENSE_SIZE, "sha256": PUBLIC_LICENSE_SHA256,
+                })
+                self.assertNotIn("public-overrides/LICENSE", {item["path"] for item in manifest["files"]})
+
+                exported_code = output / "cux-v3" / "tools" / "example.py"
+                first_export = exported_code.read_bytes()
+                self.assertEqual(first_export.count(b"SPDX-License-Identifier: MPL-2.0"), 1)
+                guard_source = source_files["cux-v3/tools/cux_stream_guard.py"].encode("utf-8")
+                exported_guard = output / "cux-v3" / "tools" / "cux_stream_guard.py"
+                first_guard = exported_guard.read_bytes()
+                self.assertEqual(first_guard, b"# SPDX-License-Identifier: MPL-2.0\n" + guard_source[1:])
+                self.assertEqual(len(first_guard.splitlines()), len(guard_source.splitlines()))
+                self.assertEqual((source / "cux-v3" / "tools" / "cux_stream_guard.py").read_bytes(), guard_source)
+                self.assertEqual((output / "cux-v3" / "data" / "sample.json").read_bytes(),
+                                 source_files["cux-v3/data/sample.json"].encode("utf-8"))
+
+                result = EXPORT.main(["--source", str(source), "--output", str(output)])
+                self.assertEqual(result, 0)
+                self.assertEqual(exported_code.read_bytes(), first_export)
+                self.assertEqual(exported_guard.read_bytes(), first_guard)
+                self.assertEqual(exported_code.read_bytes().count(b"SPDX-License-Identifier: MPL-2.0"), 1)
+                self.assertIn("no-change", stdout.getvalue())
+
+    def test_missing_or_substituted_public_license_preserves_existing_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / ".cux" / "tasks" / "test-task" / "private"
+            source.mkdir(parents=True)
+            output = root / "public"
+            output.mkdir()
+            sentinel = output / "previous-release.txt"
+            sentinel.write_bytes(b"previous public output")
+            _, approved_data = public_license_source()
+            license_override = output / "public-overrides" / "LICENSE"
+            license_override.parent.mkdir()
+            tampered = approved_data[:-1] + bytes((approved_data[-1] ^ 1,))
+            env, _ = project_environment(root)
+
+            for content in (None, b"", tampered):
+                with self.subTest(content=content):
+                    if content is None:
+                        license_override.unlink(missing_ok=True)
+                    else:
+                        license_override.write_bytes(content)
+                    stderr = io.StringIO()
+                    with patch.object(EXPORT, "_verify_source", return_value="a" * 40), \
+                            patch.object(EXPORT, "_run_git", return_value="2026-12-27T00:00:00Z"), \
+                            patch.dict(os.environ, env), \
+                            redirect_stderr(stderr):
+                        result = EXPORT.main(["--source", str(source), "--output", str(output)])
+                    self.assertEqual(result, 2)
+                    self.assertIn("public MPL license", stderr.getvalue())
+                    self.assertEqual(sentinel.read_bytes(), b"previous public output")
+                    self.assertEqual(sorted(path.name for path in output.iterdir()), [sentinel.name, "public-overrides"])
+                    self.assertEqual(license_override.read_bytes() if license_override.exists() else None, content)
 
 
 if __name__ == "__main__":

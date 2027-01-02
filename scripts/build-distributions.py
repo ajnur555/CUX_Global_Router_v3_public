@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
 """Build portable Windows and macOS archives from a public CUX export."""
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import zipfile
 
 
 REQUIRED = {
+    "LICENSE",
     "cux-zones.json",
     "docs/ARCHITECTURE_MAP.md",
     "cux-v3/policies/TASK_SEPARATION.md",
@@ -25,6 +27,9 @@ REQUIRED = {
     "cux-v3/tools/cux_stream_guard.py",
 }
 ARCHIVES = ("CUX-Windows.zip", "CUX-macOS.tar.gz")
+LICENSE_PATH = "LICENSE"
+MPL_LICENSE_SIZE = 16726
+MPL_LICENSE_SHA256 = "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04"
 
 
 def portable_path(value: object) -> str:
@@ -83,6 +88,13 @@ def load_export(root: Path) -> dict[str, bytes]:
         if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"Manifest size or SHA-256 mismatch: {relative}")
         files[relative] = data
+    if LICENSE_PATH not in REQUIRED:
+        raise ValueError("The public MPL license is not required by the distribution builder")
+    license_data = files.get(LICENSE_PATH)
+    if license_data is None:
+        raise ValueError("Required public MPL license is absent from the export manifest")
+    if len(license_data) != MPL_LICENSE_SIZE or hashlib.sha256(license_data).hexdigest() != MPL_LICENSE_SHA256:
+        raise ValueError("Required public MPL license does not match the approved Mozilla text")
     missing = REQUIRED - files.keys()
     if missing:
         raise ValueError("Required CUX assets absent: " + ", ".join(sorted(missing)))

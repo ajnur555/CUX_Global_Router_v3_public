@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
 """Build and validate a reproducible public CUX source snapshot."""
 
 from __future__ import annotations
 
 import argparse
 import ast
+import fnmatch
 import hashlib
 import io
 import json
@@ -27,7 +29,14 @@ MANIFEST_NAME = "manifest.json"
 BUILDER_RELATIVE_PATH = "scripts/build-public-export.py"
 OVERRIDES_NAME = "public-overrides"
 KIT_VERSION = "3.0.0"
+LICENSE_PATH = "LICENSE"
+LICENSE_OVERRIDE_PATH = "public-overrides/LICENSE"
+MPL_LICENSE_SIZE = 16726
+MPL_LICENSE_SHA256 = "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04"
+SPDX_IDENTIFIER = "SPDX-License-Identifier: MPL-2.0"
+SPDX_SUFFIXES = {".py": "#", ".ps1": "#", ".psm1": "#", ".mjs": "//", ".toml": "#"}
 REQUIRED_TASK_ASSETS = frozenset({
+    LICENSE_PATH,
     "cux-zones.json",
     "docs/ARCHITECTURE_MAP.md",
     "cux-v3/policies/TASK_SEPARATION.md",
@@ -191,7 +200,7 @@ def _contains_service_path(root: Path) -> bool:
 def _is_allowed_source_path(relative: str) -> bool:
     if _is_service_path(relative):
         return False
-    if relative in ROOT_FILES or relative in {"cux-v3/registry.json", "docs/ARCHITECTURE_MAP.md"}:
+    if relative in ROOT_FILES or relative in {"cux-v3/registry.json", "cux-v3/LICENSES.md", "docs/ARCHITECTURE_MAP.md"}:
         return True
     if relative.startswith("agents/"):
         return relative.endswith(".toml")
@@ -207,7 +216,7 @@ def _is_allowed_source_path(relative: str) -> bool:
 def _is_allowed_override_path(relative: str) -> bool:
     if _is_service_path(relative):
         return False
-    if relative == MANIFEST_NAME:
+    if relative in {MANIFEST_NAME, LICENSE_PATH}:
         return True
     if relative == ".git" or relative.startswith(".git/"):
         return False
@@ -419,6 +428,187 @@ def _preserve_builder(builder: Path, output: Path, stage: Path) -> None:
     destination = stage / PurePosixPath(relative)
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(builder, destination)
+
+
+def _read_public_license(path: Path, label: str) -> bytes:
+    if path.is_symlink() or not path.is_file():
+        raise BuildError(f"Required public MPL license is absent or not a regular file: {label}")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise BuildError(f"Required public MPL license cannot be read: {label}") from exc
+    if len(data) != MPL_LICENSE_SIZE or hashlib.sha256(data).hexdigest() != MPL_LICENSE_SHA256:
+        raise BuildError(f"Required public MPL license does not match the approved Mozilla text: {label}")
+    return data
+
+
+def _verify_staged_public_license(stage: Path, expected: bytes) -> None:
+    template = _read_public_license(stage / OVERRIDES_NAME / LICENSE_PATH, LICENSE_OVERRIDE_PATH)
+    root = _read_public_license(stage / LICENSE_PATH, LICENSE_PATH)
+    if template != expected or root != expected:
+        raise BuildError("The staged public MPL license differs from the verified override")
+    selected = {path.relative_to(stage).as_posix() for path in _release_files(stage)}
+    if LICENSE_PATH not in selected:
+        raise BuildError("The public MPL license is not selected for the release manifest")
+
+
+def _legacy_frozen_patterns(stage: Path) -> tuple[str, ...]:
+    try:
+        mapping = json.loads((stage / "cux-zones.json").read_text(encoding="utf-8-sig"))
+        zones = mapping["zones"]
+        if not isinstance(zones, dict):
+            raise ValueError
+        patterns = []
+        for zone in zones.values():
+            if not isinstance(zone, dict):
+                raise ValueError
+            frozen = zone.get("legacy_freeze", [])
+            if not isinstance(frozen, list) or not all(isinstance(item, str) for item in frozen):
+                raise ValueError
+            patterns.extend(frozen)
+    except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise BuildError("The public CUX zone map has no valid legacy-freeze list") from exc
+    return tuple(patterns)
+
+
+def _is_test_fixture(relative: str) -> bool:
+    parts = PurePosixPath(relative).parts
+    return any(
+        parts[index].casefold() == "tests" and parts[index + 1].casefold() == "fixtures"
+        for index in range(len(parts) - 1)
+    )
+
+
+def _spdx_header(data: bytes, suffix: str, frozen: bool = False) -> bytes:
+    bom = b"\xef\xbb\xbf" if data.startswith(b"\xef\xbb\xbf") else b""
+    try:
+        text = data[len(bom) :].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise BuildError("A changed public source file is not UTF-8") from exc
+    lines = text.splitlines(keepends=True)
+    comment = re.escape(SPDX_SUFFIXES[suffix])
+    marker = re.compile(
+        rf"^[ \t]*{comment}[ \t]*SPDX-License-Identifier: MPL-2\.0[ \t]*(?:\r\n|\r|\n)?$"
+    )
+    existing = sum(marker.fullmatch(line) is not None for line in lines)
+    if existing > 1:
+        raise BuildError("A public source file contains duplicate MPL SPDX headers")
+    if existing == 1:
+        return data
+
+    newline = "\r\n" if "\r\n" in text else "\r" if "\r" in text else "\n"
+    insertion = 0
+    if lines and lines[0].startswith("#!"):
+        insertion = 1
+    if suffix == ".py":
+        coding_cookie = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*[-\w.]+")
+        for index, line in enumerate(lines[:2]):
+            if coding_cookie.match(line):
+                insertion = max(insertion, index + 1)
+    elif suffix in {".ps1", ".psm1"}:
+        has_requires = False
+        leading = 0
+        for index, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                break
+            has_requires = has_requires or re.match(r"^[ \t]*#requires\b", line, re.IGNORECASE) is not None
+            leading = index + 1
+        if has_requires:
+            insertion = max(insertion, leading)
+
+    if frozen:
+        # Replace a leading blank line only; never alter code or grow a frozen file.
+        for index in range(insertion, len(lines)):
+            if not lines[index].strip():
+                ending = "\r\n" if lines[index].endswith("\r\n") else "\n" if lines[index].endswith("\n") else "\r" if lines[index].endswith("\r") else ""
+                lines[index] = f"{SPDX_SUFFIXES[suffix]} {SPDX_IDENTIFIER}{ending}"
+                return bom + "".join(lines).encode("utf-8")
+            if not lines[index].lstrip().startswith(SPDX_SUFFIXES[suffix]):
+                break
+        raise BuildError("A changed frozen public source has no safe leading blank line for its SPDX notice")
+    if insertion and not lines[insertion - 1].endswith(("\n", "\r")):
+        lines[insertion - 1] += newline
+    lines.insert(insertion, f"{SPDX_SUFFIXES[suffix]} {SPDX_IDENTIFIER}{newline}")
+    return bom + "".join(lines).encode("utf-8")
+
+
+def _mark_changed_public_sources(stage: Path, output: Path) -> None:
+    published = _file_map(output) if output.is_dir() else {}
+    frozen = _legacy_frozen_patterns(stage)
+    tracked = changed = None
+    if (output / ".git").exists():
+        listing = subprocess.run(["git", "-C", str(output), "ls-files", "-z"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        diff = subprocess.run(["git", "-C", str(output), "diff", "--name-only", "-z", "HEAD"],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        if listing.returncode or diff.returncode:
+            raise BuildError("Cannot inspect the published Git baseline")
+        tracked = set(listing.stdout.decode("utf-8").split("\0"))
+        changed = set(diff.stdout.decode("utf-8").split("\0"))
+    for relative, data in _file_map(stage).items():
+        suffix = PurePosixPath(relative).suffix.casefold()
+        if suffix not in SPDX_SUFFIXES or _is_test_fixture(relative):
+            continue
+        old = published.get(relative)
+        if tracked is not None and (relative not in tracked or relative in changed):
+            result = subprocess.run(
+                ["git", "-C", str(output), "show", f"HEAD:{relative}"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            )
+            old = result.stdout if result.returncode == 0 else None
+        if old == data:
+            continue
+        path = stage / PurePosixPath(relative)
+        marked = _spdx_header(data, suffix, any(fnmatch.fnmatchcase(relative, pattern) for pattern in frozen))
+        if marked != data:
+            path.write_bytes(marked)
+
+
+def _write_data_notices(stage: Path, output: Path) -> None:
+    directories = (
+        "cux-v3", "cux-v3/schemas", "cux-v3/schemas/v3", "cux-v3/templates",
+        "templates", "tests/fixtures", "public-overrides/tests/fixtures",
+    )
+    begin = "<!-- CUX MPL data notice: begin -->"
+    end = "<!-- CUX MPL data notice: end -->"
+    for relative in directories:
+        directory = stage / PurePosixPath(relative)
+        if not directory.is_dir():
+            continue
+        names = sorted(path.name for path in directory.iterdir()
+                       if path.is_file() and (path.suffix.lower() == ".json" or
+                          (relative == "templates" and path.name == "quality-log.example.txt")))
+        if relative == "cux-v3":
+            names = [name for name in names if name == "registry.json"]
+        if not names:
+            continue
+        notice = directory / "LICENSES.md"
+        old = notice.read_text(encoding="utf-8") if notice.exists() else ""
+        prior = output / PurePosixPath(relative) / "LICENSES.md"
+        if prior.is_file():
+            previous = prior.read_text(encoding="utf-8")
+            if begin in previous or end in previous:
+                if previous.count(begin) != 1 or previous.count(end) != 1 or previous.index(begin) > previous.index(end):
+                    raise BuildError("Invalid managed MPL data notice")
+                previous = previous[:previous.index(begin)] + previous[previous.index(end) + len(end):]
+            if previous.strip() and previous.strip() not in old:
+                old += ("\n\n" if old and not old.endswith("\n\n") else "") + previous.strip() + "\n"
+        if begin in old or end in old:
+            if old.count(begin) != 1 or old.count(end) != 1 or old.index(begin) > old.index(end):
+                raise BuildError("Invalid managed MPL data notice")
+            start, finish = old.index(begin), old.index(end) + len(end)
+            prefix, suffix = old[:start], old[finish:]
+        else:
+            prefix, suffix = old + ("\n\n" if old and not old.endswith("\n\n") else ""), "\n"
+        license_path = "../" * len(PurePosixPath(relative).parts) + "LICENSE"
+        block = (begin + "\nThe following neighboring files are subject to MPL 2.0:\n\n" +
+                 "".join(f"- `{name}`\n" for name in names) +
+                 "\nThis Source Code Form is subject to the terms of the Mozilla Public\n"
+                 "License, v. 2.0. If a copy of the MPL was not distributed with this\n"
+                 "file, You can obtain one at https://mozilla.org/MPL/2.0/.\n\n" +
+                 f"Full license: [{license_path}]({license_path}).\n" + end)
+        notice.write_text(prefix + block + suffix, encoding="utf-8", newline="\n")
 
 
 def _is_placeholder(value: str) -> bool:
@@ -792,6 +982,7 @@ def build(args: argparse.Namespace) -> int:
     source_timestamp = _run_git(source, "show", "-s", "--format=%cI", source_sha)
     if args.require_private_published:
         _verify_private_published(source, args.private_remote, args.private_branch, source_sha)
+    expected_license = _read_public_license(output / OVERRIDES_NAME / LICENSE_PATH, LICENSE_OVERRIDE_PATH)
 
     tracked = _tracked_source_files(source)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -802,6 +993,9 @@ def build(args: argparse.Namespace) -> int:
         _copy_overrides(output, stage)
         builder_path = Path(__file__).resolve()
         _preserve_builder(builder_path, output, stage)
+        _mark_changed_public_sources(stage, output)
+        _write_data_notices(stage, output)
+        _verify_staged_public_license(stage, expected_license)
         missing = REQUIRED_TASK_ASSETS - {path.relative_to(stage).as_posix() for path in _release_files(stage)}
         if missing:
             raise BuildError("Required CUX assets are absent from public export: " + ", ".join(sorted(missing)))
