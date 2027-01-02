@@ -9,6 +9,7 @@
         "CURRENT_TASK_UPDATE_RU.md",
         "GITHUB_WORKFLOW_RU.md",
         "INSTALL.md",
+        "LICENSE",
         "MANUAL_MODE.md",
         "README.md",
         "RELEASE_EFFICIENCY_RU.md",
@@ -18,6 +19,7 @@
         "cux-v3/templates/**",
         "cux-v3/schemas/**",
         "cux-v3/registry.json",
+        "cux-v3/LICENSES.md",
         "templates/**",
         "docs/**",
         "cux-zones.json",
@@ -26,6 +28,7 @@
         "public-overrides/cux-v3/policies/**",
         "public-overrides/AGENTS.md",
         "public-overrides/INSTALL.md",
+        "public-overrides/LICENSE",
         "public-overrides/README.md",
         "public-overrides/developer-instructions.txt",
         "public-overrides/cux-v3/templates/**",
@@ -194,6 +197,7 @@
         "tests/test_cux_isolated_cli.py",
         "tests/test_cux_isolated_cli_*.py",
         "tests/run-e2e-*.ps1",
+        "public-overrides/tests/fixtures/LICENSES.md",
         "public-overrides/tests/fixtures/handoff.sensitive.json"
       ],
       "legacy_freeze": [
